@@ -401,7 +401,8 @@ pub struct AppState {
     pub window: Cell<WindowFacts>,
     /// Saved choices; `None` in demos and tests, which never touch the disk.
     prefs: Option<Prefs>,
-    pub sidebar_open: bool,
+    /// Resizable, collapsible desktop sidebar pane state.
+    pub sidebar: rune_kit::shell::PaneState,
     pub mobile_pane: MobilePane,
     pub filter_mode: FilterMode,
     pub selected_tag: Option<String>,
@@ -547,6 +548,9 @@ impl AppState {
             Some("light") => self.dark = false,
             _ => self.follow_system_theme = true,
         }
+        if let Some(w) = prefs.get::<f64>("sidebar_width") {
+            self.sidebar.set_width(w as f32);
+        }
         self.prefs = Some(prefs);
     }
 
@@ -604,7 +608,8 @@ impl AppState {
             follow_system_theme: false,
             window: Cell::default(),
             prefs: None,
-            sidebar_open: true,
+            sidebar: rune_kit::shell::PaneState::new(crate::theme::SIDEBAR_WIDTH)
+                .range(crate::theme::SIDEBAR_MIN_WIDTH, crate::theme::SIDEBAR_MAX_WIDTH),
             mobile_pane: MobilePane::List,
             filter_mode: FilterMode::All,
             selected_tag: None,
@@ -2035,6 +2040,8 @@ impl AppState {
             self.tag_popover_open = false;
         } else if self.slash_menu.is_some() {
             self.dismiss_slash_menu();
+        } else if !self.window.get().mobile && self.sidebar.is_peeking() {
+            self.sidebar.end_peek();
         } else if self.confirm_empty_trash || self.confirm_purge_active {
             self.confirm_empty_trash = false;
             self.confirm_purge_active = false;
@@ -2188,7 +2195,7 @@ impl AppState {
     /// Shows a tab from anywhere: over any overlay, and with the sidebar hidden.
     pub fn go_to_filter(&mut self, mode: FilterMode) {
         self.close_overlays();
-        self.sidebar_open = true;
+        self.set_sidebar_open(true);
         self.set_filter_mode(mode);
         if self.window.get().mobile {
             self.return_to_list();
@@ -2330,7 +2337,7 @@ impl AppState {
         if self.filter_mode == FilterMode::Trash {
             self.filter_mode = FilterMode::All;
         }
-        self.sidebar_open = true;
+        self.set_sidebar_open(true);
         self.refresh_lists();
         self.reconcile_active();
         if self.window.get().mobile {
@@ -2360,9 +2367,28 @@ impl AppState {
         }
     }
 
+    pub fn sidebar_open(&self) -> bool {
+        self.sidebar.is_open()
+    }
+
+    pub fn set_sidebar_open(&mut self, open: bool) {
+        self.sidebar.set_open(open);
+        if !open {
+            self.tag_popover_open = false;
+        }
+    }
+
     pub fn toggle_sidebar(&mut self) {
-        self.sidebar_open = !self.sidebar_open;
+        self.sidebar.toggle();
         self.tag_popover_open = false;
+    }
+
+    pub fn save_sidebar_width(&mut self, width: f32) {
+        if let Some(prefs) = self.prefs.as_mut()
+            && let Err(err) = prefs.set("sidebar_width", &(width as f64))
+        {
+            eprintln!("[blood-notes] {err}");
+        }
     }
 
     pub fn on_title_changed(&mut self, tx: &mut Tx) {
@@ -5804,7 +5830,7 @@ impl AppState {
             PaletteEntry::Tag(tc) => {
                 self.filter_mode = FilterMode::All;
                 self.selected_tag = Some(tc.tag);
-                self.sidebar_open = true;
+                self.set_sidebar_open(true);
                 self.refresh_lists();
                 self.reconcile_active();
                 if self.window.get().mobile {

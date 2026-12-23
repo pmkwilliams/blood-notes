@@ -8,7 +8,7 @@ use crate::icons;
 use crate::state::{AppState, FilterMode, resting_text_len};
 use crate::sync_worker::SyncStatus;
 use crate::theme::{
-    HEADER_HEIGHT, HEADER_HEIGHT_MOBILE, MOBILE_GUTTER, Palette, SIDEBAR_WIDTH, TOUCH_TARGET,
+    FRAME_INSET, HEADER_HEIGHT, HEADER_HEIGHT_MOBILE, MOBILE_GUTTER, Palette, TOUCH_TARGET,
     radius, space, ty,
 };
 use crate::ui::{
@@ -36,27 +36,22 @@ fn icon_gutter(mobile: bool) -> f32 {
 }
 
 pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
-    let mut rail = col()
-        .key("sidebar-rail")
-        .h_full()
-        .fill(if mobile { t.canvas } else { t.sidebar })
-        .min_h(0.0);
+    let mut rail = col().h_full().min_h(0.0);
 
     if mobile {
-        rail = rail.w_full();
-    } else {
         rail = rail
-            .w(SIDEBAR_WIDTH)
-            .shrink_by(0.0)
-            .border_sides([0.0, 1.0, 0.0, 0.0], t.border);
-    }
-
-    rail = rail.child(header_row(s, t, mobile, titlebar_inset));
-    if mobile && s.mobile_search_visible() {
-        rail = rail.child(mobile_search_bar(s, t));
-    }
-    if !mobile {
-        rail = rail.child(desktop_view_row(s, t));
+            .key("sidebar-rail")
+            .w_full()
+            .fill(t.canvas)
+            .child(header_row(s, t, true, titlebar_inset));
+        if s.mobile_search_visible() {
+            rail = rail.child(mobile_search_bar(s, t));
+        }
+    } else {
+        // Desktop sits inside `SplitView`'s sidebar pane, which owns `sidebar-rail`, the
+        // deep shell background, the 56pt titlebar band + spring-traveling `sidebar-toggle`,
+        // horizontal `sidebar_padding(12, 10)`, and the inner-edge resize grip.
+        rail = rail.w_full().child(desktop_view_row(s, t));
     }
     rail.children(active_filters(s, t, mobile))
         .child(note_list_scroll(s, t, mobile))
@@ -167,70 +162,59 @@ fn view_menu_trigger(s: &AppState, t: Palette, mobile: bool) -> El {
     group
 }
 
-fn header_row(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
-    if mobile {
-        let on_macos_window = titlebar_inset > 0.0;
-        return row()
-            .key("sidebar-header")
-            .w_full()
-            .h(if on_macos_window {
-                HEADER_HEIGHT
-            } else {
-                HEADER_HEIGHT_MOBILE
-            })
-            .shrink_by(0.0)
-            .pl(if on_macos_window {
-                titlebar_inset + 16.0
-            } else {
-                gutter(true)
-            })
-            .pr(icon_gutter(true))
-            .justify_between()
-            .center_y()
-            .window_drag()
-            .child(view_menu_trigger(s, t, true))
-            .child(chrome_button(
-                "btn-mobile-search-toggle",
-                &icons::SEARCH,
-                "Search notes",
-                true,
-                t,
-                |s: &mut AppState, tx: &mut rune::Tx| s.toggle_mobile_search(tx),
-            ));
-    }
-
-    // Desktop 46pt titlebar aligned with editor-toolbar. On macOS windowed mode (`titlebar_inset > 0`),
-    // the leading inset belongs to the native traffic lights so nothing ever overlaps them.
-    let left_slot = if titlebar_inset > 0.0 {
-        el().w(titlebar_inset).h(1.0).shrink_by(0.0)
-    } else {
-        row()
-            .gap(6.0)
-            .center_y()
-            .child(brand_mark(9.0, t))
-            .child(text("Blood Notes").font(ty::brand(false)).color(t.ink))
-    };
-
-    row()
+fn header_row(s: &AppState, t: Palette, _mobile: bool, titlebar_inset: f32) -> El {
+    let on_macos_window = titlebar_inset > 0.0;
+    let mut header = row()
         .key("sidebar-header")
         .w_full()
-        .h(HEADER_HEIGHT)
-        .shrink_by(0.0)
-        .pl(if titlebar_inset > 0.0 {
-            8.0
+        .h(if on_macos_window {
+            HEADER_HEIGHT + FRAME_INSET
         } else {
-            gutter(false) + inset(false)
+            HEADER_HEIGHT_MOBILE
         })
-        .pr(icon_gutter(false))
+        .shrink_by(0.0)
+        .pl(if on_macos_window {
+            titlebar_inset + 14.0
+        } else {
+            gutter(true)
+        })
+        .pr(icon_gutter(true))
         .justify_between()
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .window_drag()
-        .child(left_slot)
+        .window_drag();
+    if on_macos_window {
+        header = header.pt(FRAME_INSET);
+    }
+    header
+        .child(view_menu_trigger(s, t, true))
+        .child(chrome_button(
+            "btn-mobile-search-toggle",
+            &icons::SEARCH,
+            "Search notes",
+            true,
+            t,
+            |s: &mut AppState, tx: &mut rune::Tx| s.toggle_mobile_search(tx),
+        ))
+}
+
+/// Quiet, borderless desktop view switcher (`All Notes ▾`) paired with Search / New Note / New List
+/// directly beneath the `SplitView` titlebar band, aligned on the rail's 10pt text inset.
+fn desktop_view_row(s: &AppState, t: Palette) -> El {
+    row()
+        .key("desktop-view-row")
+        .w_full()
+        .h(36.0)
+        .shrink_by(0.0)
+        .pl(inset(false))
+        .gap(6.0)
+        .justify_between()
+        .center_y()
+        .child(view_menu_trigger(s, t, false).shrink().min_w(0.0))
         .child(
             row()
                 .gap(2.0)
                 .center_y()
+                .shrink_by(0.0)
                 .child(chrome_button(
                     "sidebar-search-trigger",
                     &icons::SEARCH,
@@ -254,30 +238,8 @@ fn header_row(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El
                     false,
                     t,
                     |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("list", Some(tx)),
-                ))
-                .child(chrome_button(
-                    "sidebar-collapse-btn",
-                    &icons::SIDEBAR,
-                    "Hide sidebar (⌘\\)",
-                    false,
-                    t,
-                    |s: &mut AppState| s.toggle_sidebar(),
                 )),
         )
-}
-
-/// Quiet, borderless desktop view switcher (`All Notes ▾`) aligned on the rail's 22pt text gutter.
-fn desktop_view_row(s: &AppState, t: Palette) -> El {
-    row()
-        .key("desktop-view-row")
-        .w_full()
-        .h(38.0)
-        .shrink_by(0.0)
-        .pl(gutter(false) + inset(false))
-        .pr(gutter(false))
-        .pt(4.0)
-        .center_y()
-        .child(view_menu_trigger(s, t, false))
 }
 
 /// The inline search field, up while it is in use. Desktop searches in the `⌘K` palette.
@@ -337,7 +299,6 @@ fn active_filters(s: &AppState, t: Palette, mobile: bool) -> Option<El> {
         row()
             .key("active-filters")
             .w_full()
-            .px(gutter(false))
             .pt(4.0)
             .gap(6.0)
             .shrink_by(0.0)
@@ -554,7 +515,7 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
     }
 
     // Anchored under `btn-view-menu` at Align::Start so on desktop it covers the note rows'
-    // exact column (`x = 12..260`) with zero exposed sliver.
+    // exact padded column (`sidebar.width() - 22pt`) with zero exposed sliver at any resize width.
     let to_rows = if mobile { 0.0 } else { -(inset(false) - 8.0) };
     popover_surface(t)
         .key("tag-popover")
@@ -562,7 +523,7 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
         .w(if mobile {
             264.0
         } else {
-            SIDEBAR_WIDTH - 2.0 * gutter(false)
+            (s.sidebar.width() - 22.0).max(198.0)
         })
         .offset(to_rows, 0.0)
         .max_h(if mobile { 380.0 } else { 360.0 })
@@ -590,7 +551,6 @@ fn note_list_scroll(s: &AppState, t: Palette, mobile: bool) -> El {
     let mut list = col()
         .key("note-list-scroll")
         .w_full()
-        .px(if mobile { 0.0 } else { gutter(false) })
         .pt(if mobile { 4.0 } else { 6.0 })
         .pb(20.0)
         .gap(if mobile { 0.0 } else { 2.0 });
@@ -954,8 +914,6 @@ fn desktop_footer(s: &AppState, t: Palette) -> El {
     row()
         .key("sidebar-footer")
         .w_full()
-        .pl(gutter(false))
-        .pr(icon_gutter(false))
         .py(8.0)
         .shrink_by(0.0)
         .justify_between()

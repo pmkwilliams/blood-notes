@@ -4,8 +4,8 @@
 use crate::bridge::{BlockItem, NoteDetail, format_relative_time};
 use crate::state::{AppState, block_input_key, resting_text_len};
 use crate::theme::{
-    EDITOR_MAX_WIDTH, HEADER_HEIGHT, HEADER_HEIGHT_MOBILE, MOBILE_GUTTER, Palette, TOUCH_TARGET,
-    radius, space, ty,
+    EDITOR_MAX_WIDTH, FRAME_INSET, HEADER_HEIGHT, HEADER_HEIGHT_MOBILE, MOBILE_GUTTER, Palette,
+    TOUCH_TARGET, radius, space, ty,
 };
 use crate::icons;
 use crate::ui::{
@@ -109,6 +109,21 @@ fn handle_doc_key(s: &mut AppState, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
             }
             _ => {}
         }
+    }
+    // Keep Shift+Tab at indent level 0 inside a list from moving focus out of the note document
+    // onto chrome controls like `sidebar-toggle`.
+    if ev.key == Key::Tab
+        && ev.mods.shift
+        && !ev.mods.cmd
+        && !ev.mods.ctrl
+        && !ev.mods.alt
+        && matches!(
+            s.doc_edit.active_block(),
+            Block::Bullet(0) | Block::Numbered(0)
+        )
+        && s.doc_edit.focus == s.doc_edit.anchor
+    {
+        return true;
     }
     false
 }
@@ -279,8 +294,10 @@ pub fn page(
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(t.canvas)
-        .child(editor_toolbar(s, note, t, mobile, titlebar_inset));
+        .fill(t.canvas);
+    if mobile {
+        pane = pane.child(editor_toolbar(s, note, t, true, titlebar_inset));
+    }
     if s.detached_deleted_note {
         pane = pane.child(deleted_banner(t, mobile));
     } else if note.trashed {
@@ -472,57 +489,41 @@ fn trash_banner(s: &AppState, t: Palette, mobile: bool) -> El {
         )
 }
 
-pub fn editor_toolbar(
-    s: &AppState,
-    note: &NoteDetail,
-    t: Palette,
-    mobile: bool,
-    titlebar_inset: f32,
-) -> El {
-    let mut left = row().center_y();
-    if mobile {
-        left = left.child(back_button(t, titlebar_inset > 0.0));
-    } else if !s.sidebar_open {
-        left = left.child(collapsed_sidebar_buttons(t));
-    }
-
-    let mut actions = row().gap(space::S1).center_y();
-    if !note.trashed {
-        let pin_h = if mobile { space::S8 } else { 28.0 };
-        actions = actions.child(
-            el().key("btn-toggle-pin")
-                .label(if note.pinned { "Unpin note" } else { "Pin note" })
-                .h(if mobile { TOUCH_TARGET } else { 28.0 })
-                .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
-                .center()
-                .hover_group()
-                .press_group()
-                .cursor(Cursor::Pointer)
-                .on_press(|s: &mut AppState| s.toggle_pin_active())
+fn pin_button(note: &NoteDetail, t: Palette, mobile: bool) -> El {
+    let pin_h = if mobile { space::S8 } else { 28.0 };
+    el().key("btn-toggle-pin")
+        .label(if note.pinned { "Unpin note" } else { "Pin note" })
+        .h(if mobile { TOUCH_TARGET } else { 28.0 })
+        .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
+        .center()
+        .hover_group()
+        .press_group()
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut AppState| s.toggle_pin_active())
+        .child(
+            row()
+                .h(pin_h)
+                .px(9.0)
+                .gap(6.0)
+                .center_y()
+                .radius(radius::MD)
+                .continuous_corners()
+                .group_press_scale(0.96)
+                .press_motion(press_down(), press_up())
+                .group_fill(t.surface_hover)
+                .children(note.pinned.then(|| {
+                    el().size(5.0, 5.0).radius(radius::PILL).fill(t.accent_red)
+                }))
                 .child(
-                    row()
-                        .h(pin_h)
-                        .px(9.0)
-                        .gap(6.0)
-                        .center_y()
-                        .radius(radius::MD)
-                        .continuous_corners()
-                        .group_press_scale(0.96)
-                        .press_motion(press_down(), press_up())
-                        .group_fill(t.surface_hover)
-                        .children(note.pinned.then(|| {
-                            el().size(5.0, 5.0).radius(radius::PILL).fill(t.accent_red)
-                        }))
-                        .child(
-                            text(if note.pinned { "Pinned" } else { "Pin" })
-                                .font(ty::toolbar(mobile))
-                                .color(if note.pinned { t.ink } else { t.ink_muted })
-                                .group_color(t.ink),
-                        ),
+                    text(if note.pinned { "Pinned" } else { "Pin" })
+                        .font(ty::toolbar(mobile))
+                        .color(if note.pinned { t.ink } else { t.ink_muted })
+                        .group_color(t.ink),
                 ),
-        );
-    }
+        )
+}
 
+fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
     let mut more = chrome_button(
         "btn-overflow-menu",
         &icons::MORE_HORIZONTAL,
@@ -535,18 +536,71 @@ pub fn editor_toolbar(
     if s.overflow_open {
         more = more.fill(if mobile { t.surface } else { t.surface_hover });
     }
-    actions = actions.child(more);
+    more
+}
 
-    let leading = if (mobile || !s.sidebar_open) && titlebar_inset > 0.0 {
-        titlebar_inset + 12.0
+/// Desktop toolbar rendered inside the framed, bordered `SplitView` body card.
+/// `SplitView` places and animates `sidebar-toggle` automatically; when the sidebar is collapsed,
+/// Search and New Note sit cleanly to its right.
+pub fn desktop_toolbar(s: &AppState, t: Palette) -> rune_kit::shell::Toolbar {
+    let mut tb = rune_kit::shell::Toolbar::new();
+    if !s.sidebar_open() {
+        tb = tb
+            .leading(chrome_button(
+                "toolbar-search-btn",
+                &icons::SEARCH,
+                "Search notes (⌘K)",
+                false,
+                t,
+                |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
+            ))
+            .leading(chrome_button(
+                "toolbar-new-note-btn",
+                &icons::NOTE_PLUS,
+                "New note (⌘N)",
+                false,
+                t,
+                |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
+            ));
+    }
+    if let Some(note) = &s.active_note {
+        if !note.trashed {
+            tb = tb.trailing(pin_button(note, t, false));
+        }
+        tb = tb.trailing(more_button(s, t, false));
+    }
+    tb
+}
+
+pub fn editor_toolbar(
+    s: &AppState,
+    note: &NoteDetail,
+    t: Palette,
+    mobile: bool,
+    titlebar_inset: f32,
+) -> El {
+    let mut left = row().center_y();
+    if mobile {
+        left = left.child(back_button(t, titlebar_inset > 0.0));
+    }
+
+    let mut actions = row().gap(space::S1).center_y();
+    if !note.trashed {
+        actions = actions.child(pin_button(note, t, mobile));
+    }
+    actions = actions.child(more_button(s, t, mobile));
+
+    let leading = if mobile && titlebar_inset > 0.0 {
+        titlebar_inset + 14.0
     } else {
         0.0
     };
     toolbar_bar(t, mobile, leading).child(left).child(actions)
 }
 
-/// The empty top bar of the main pane; its hairline lines up with the sidebar header's.
+/// The top bar of the mobile / narrow-window editor pane.
 pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32) -> El {
+    let on_macos_window = mobile && leading_inset > 0.0;
     let left_pad = if leading_inset > 0.0 {
         leading_inset
     } else if mobile {
@@ -554,10 +608,12 @@ pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32) -> El {
     } else {
         12.0
     };
-    row()
+    let mut bar = row()
         .key("editor-toolbar")
         .w_full()
-        .h(if mobile && leading_inset == 0.0 {
+        .h(if on_macos_window {
+            HEADER_HEIGHT + FRAME_INSET
+        } else if mobile {
             HEADER_HEIGHT_MOBILE
         } else {
             HEADER_HEIGHT
@@ -568,7 +624,11 @@ pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32) -> El {
         .justify_between()
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .window_drag()
+        .window_drag();
+    if on_macos_window {
+        bar = bar.pt(FRAME_INSET);
+    }
+    bar
 }
 
 /// `‹ Notes`, optically nudged left on phones so the chevron tip aligns flush with the title
@@ -590,37 +650,6 @@ pub fn back_button(t: Palette, has_titlebar_inset: bool) -> El {
         btn = btn.ml(-6.0);
     }
     btn
-}
-
-/// What the hidden sidebar's header offered: show it again, search, and a new note.
-pub fn collapsed_sidebar_buttons(t: Palette) -> El {
-    row()
-        .gap(2.0)
-        .center_y()
-        .child(chrome_button(
-            "sidebar-open-btn",
-            &icons::SIDEBAR,
-            "Show sidebar (⌘\\)",
-            false,
-            t,
-            |s: &mut AppState| s.toggle_sidebar(),
-        ))
-        .child(chrome_button(
-            "toolbar-search-btn",
-            &icons::SEARCH,
-            "Search notes (⌘K)",
-            false,
-            t,
-            |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
-        ))
-        .child(chrome_button(
-            "toolbar-new-note-btn",
-            &icons::NOTE_PLUS,
-            "New note (⌘N)",
-            false,
-            t,
-            |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
-        ))
 }
 
 /// `···` overflow menu for both desktop and mobile. Mounted at the root, anchored under

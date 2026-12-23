@@ -15,8 +15,7 @@ pub mod ui;
 
 use crate::command_palette::command_palette_view;
 use crate::editor::{
-    back_button, collapsed_sidebar_buttons, editor_view, overflow_menu, slash_menu_popover,
-    toolbar_bar,
+    back_button, desktop_toolbar, editor_view, overflow_menu, slash_menu_popover, toolbar_bar,
 };
 use crate::sidebar::{sidebar_view, tag_popover};
 use crate::state::{
@@ -24,14 +23,18 @@ use crate::state::{
 };
 use crate::sync_modal::sync_modal_view;
 use crate::theme::{
-    BUNDLED_FONTS, FONT_FAMILIES, HEADER_HEIGHT, MOBILE_BREAKPOINT, Palette, radius, ty,
+    BUNDLED_FONTS, FONT_FAMILIES, FRAME_INSET, HEADER_HEIGHT, MOBILE_BREAKPOINT, Palette, radius,
+    ty,
 };
 use crate::todo_list::todo_list_view;
 use crate::ui::{ghost_button, toast_view};
 use rune::{
-    App, AppSpec, BackGestureEvent, Color, Cursor, Cx, El, Key, KeyEvent, TextEdit, Titlebar, Tx,
-    col, el, row, text,
+    App, AppSpec, BackGestureEvent, Color, Cursor, Cx, El, Key, KeyEvent, Spring, TextEdit,
+    Titlebar, Tx, col, el, row, text,
 };
+use rune_kit::ControlSize;
+use rune_kit::shell::{self, PaneMotion, SidebarPeek, SidebarToggle, SplitView};
+use std::time::Duration;
 
 /// The panes, inside the safe areas and above the soft keyboard.
 const CONTENT_KEY: &str = "app-content";
@@ -56,11 +59,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             todo_list_view(s, note, t, mobile, titlebar_inset)
         }
         Some(note) => editor_view(s, note, t, mobile, titlebar_inset),
-        None => empty_canvas_view(s, t, mobile, titlebar_inset),
+        None => empty_canvas_view(t, mobile, titlebar_inset),
     };
 
     let editor_visible = !mobile || s.mobile_pane == MobilePane::Editor;
-    let content = if mobile {
+    let body = if mobile {
         // The list stays mounted behind the editor, so Back finds it scrolled where it was.
         let mut stack = col()
             .w_full()
@@ -70,40 +73,100 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if editor_visible {
             stack = stack.child(main_pane.grow(1.0).min_h(0.0));
         }
-        stack
-    } else {
-        let mut split = row().w_full().h_full().min_h(0.0);
-        if s.sidebar_open {
-            split = split.child(sidebar_view(s, t, false, titlebar_inset));
+        let mut col_body = col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .pt(top)
+            .pr(right)
+            .pb(bottom_pad)
+            .pl(left);
+        if s.is_temporary_session {
+            col_body = col_body.child(temporary_session_bar(
+                editor_visible && s.active_note.is_some(),
+                t,
+                true,
+            ));
         }
-        split.child(main_pane.grow(1.0).min_w(0.0))
-    };
+        if s.save_error.is_some() {
+            col_body = col_body.child(save_error_bar(t, true));
+        }
+        col_body.child(stack.key(CONTENT_KEY).grow(1.0).min_h(0.0))
+    } else {
+        // Desktop uses the Geist `SplitView` app shell: deep outer canvas, resizable/collapsible
+        // sidebar with edge peek, spring-traveling `sidebar-toggle` icon, and a framed, padded,
+        // 1px-bordered rounded body card with its toolbar inside.
+        let mut main_body = col().w_full().h_full().min_h(0.0);
+        if s.is_temporary_session {
+            main_body = main_body.child(temporary_session_bar(
+                s.active_note.is_some(),
+                t,
+                false,
+            ));
+        }
+        if s.save_error.is_some() {
+            main_body = main_body.child(save_error_bar(t, false));
+        }
+        main_body = main_body.child(main_pane.grow(1.0).min_h(0.0));
 
-    let mut body = col()
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .pt(top)
-        .pr(right)
-        .pb(bottom_pad)
-        .pl(left);
-    if s.is_temporary_session {
-        body = body.child(temporary_session_bar(
-            editor_visible && s.active_note.is_some(),
-            t,
-            mobile,
-        ));
-    }
-    if s.save_error.is_some() {
-        body = body.child(save_error_bar(t, mobile));
-    }
-    body = body.child(content.key(CONTENT_KEY).grow(1.0).min_h(0.0));
+        let kit = t.kit();
+        let split = SplitView::new(main_body)
+            .sidebar(
+                &s.sidebar,
+                |s: &mut AppState| &mut s.sidebar,
+                sidebar_view(s, t, false, titlebar_inset),
+            )
+            .toolbar(desktop_toolbar(s, t))
+            .titlebar_inset(titlebar_inset)
+            .frame_inset(FRAME_INSET)
+            .toolbar_in_panel()
+            .sidebar_padding(12.0, 10.0)
+            .sidebar_toggle(
+                SidebarToggle::new()
+                    .size(ControlSize::Large)
+                    .past_lights(14.0)
+                    .edge(16.0)
+                    .gap(6.0)
+                    .in_header()
+                    .shortcut("⌘\\"),
+            )
+            .pane_motion(
+                PaneMotion::new()
+                    .spring(Spring::new(0.3, 0.0))
+                    .scale_with_width(480.0, 0.15, 0.3)
+                    .fade_tail(0.15),
+            )
+            .sidebar_peek(
+                SidebarPeek::new()
+                    .edge(16.0, Duration::from_millis(40))
+                    .toggle_delay(Duration::from_millis(80))
+                    .below(HEADER_HEIGHT + FRAME_INSET)
+                    .hold(15.0, Duration::from_millis(100))
+                    .spring(Spring::new(0.18, 0.0)),
+            )
+            .reduced_motion(cx.is_reduced_motion())
+            .pane_keys("sidebar-rail", "main-pane", "inspector-pane")
+            .grip_keys("sidebar-grip", "inspector-grip")
+            .sidebar_toggle_key("sidebar-toggle")
+            .on_sidebar_width_change(|s: &mut AppState, w| s.save_sidebar_width(w))
+            .build(&kit);
+
+        col()
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .pt(top)
+            .pr(right)
+            .pb(bottom_pad)
+            .pl(left)
+            .child(split.key(CONTENT_KEY).grow(1.0).min_h(0.0))
+    };
 
     let mut root = el()
         .key("blood-notes-root")
         .w_full()
         .h_full()
-        .fill(t.canvas)
+        .fill(if mobile { t.canvas } else { t.sidebar })
         .on_key_preview(handle_global_key)
         .child(body);
 
@@ -130,7 +193,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let list_visible = if mobile {
         s.mobile_pane == MobilePane::List
     } else {
-        s.sidebar_open
+        s.sidebar_open() || s.sidebar.is_peeking()
     };
     if list_visible && s.tag_popover_open {
         root = root.child(tag_popover(s, t, mobile).anchored_in(CONTENT_KEY));
@@ -242,19 +305,7 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
     ))
 }
 
-fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
-    let leading = if (mobile || !s.sidebar_open) && titlebar_inset > 0.0 {
-        titlebar_inset + 12.0
-    } else {
-        0.0
-    };
-    let mut header = toolbar_bar(t, mobile, leading);
-    if mobile {
-        header = header.child(back_button(t, leading > 0.0));
-    } else if !s.sidebar_open {
-        header = header.child(collapsed_sidebar_buttons(t));
-    }
-
+fn empty_canvas_view(t: Palette, mobile: bool, titlebar_inset: f32) -> El {
     let center_box = col()
         .grow(1.0)
         .w_full()
@@ -319,12 +370,16 @@ fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32
                 )
         }));
 
-    col()
-        .w_full()
-        .h_full()
-        .fill(t.canvas)
-        .child(header)
-        .child(center_box)
+    let mut canvas = col().w_full().h_full().fill(t.canvas);
+    if mobile {
+        let leading = if titlebar_inset > 0.0 {
+            titlebar_inset + 14.0
+        } else {
+            0.0
+        };
+        canvas = canvas.child(toolbar_bar(t, true, leading).child(back_button(t, leading > 0.0)));
+    }
+    canvas.child(center_box)
 }
 
 /// Global keyboard shortcuts. Runs before the focused field sees a key, so anything not meant
@@ -333,6 +388,10 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = ev.mods;
     let plain = !mods.cmd && !mods.ctrl && !mods.alt && !mods.shift;
     let dialog_open = s.palette_open || s.sync_modal_open;
+    if !dialog_open && shell::is_sidebar_toggle(ev) {
+        s.toggle_sidebar();
+        return true;
+    }
     // Shift (or Caps Lock) may deliver the letter in either case.
     let shortcut = match &ev.key {
         Key::Escape => return s.go_back(),
@@ -490,14 +549,14 @@ fn handle_back_gesture(s: &mut AppState, ev: BackGestureEvent, _: &mut Tx) -> bo
 fn scene_desktop_dark_note(s: &mut AppState) {
     *s = AppState::new_demo();
     s.dark = true;
-    s.sidebar_open = true;
+    s.set_sidebar_open(true);
     s.select_note("note-arch");
 }
 
 fn scene_desktop_light_list(s: &mut AppState) {
     *s = AppState::new_demo();
     s.dark = false;
-    s.sidebar_open = true;
+    s.set_sidebar_open(true);
     s.completed_expanded = true;
     s.select_note("list-market");
 }
@@ -505,7 +564,7 @@ fn scene_desktop_light_list(s: &mut AppState) {
 fn scene_desktop_dark_palette(s: &mut AppState) {
     *s = AppState::new_demo();
     s.dark = true;
-    s.sidebar_open = true;
+    s.set_sidebar_open(true);
     s.select_note("note-arch");
     s.open_palette(None);
 }
@@ -513,7 +572,7 @@ fn scene_desktop_dark_palette(s: &mut AppState) {
 fn scene_desktop_light_palette(s: &mut AppState) {
     *s = AppState::new_demo();
     s.dark = false;
-    s.sidebar_open = true;
+    s.set_sidebar_open(true);
     s.select_note("note-arch");
     s.open_palette(None);
 }
@@ -521,7 +580,7 @@ fn scene_desktop_light_palette(s: &mut AppState) {
 fn scene_desktop_dark_collapsed(s: &mut AppState) {
     *s = AppState::new_demo();
     s.dark = true;
-    s.sidebar_open = false;
+    s.set_sidebar_open(false);
     s.select_note("note-arch");
 }
 
@@ -541,7 +600,7 @@ fn scene_desktop_dark_slash(s: &mut AppState) {
 fn scene_desktop_dark_trash(s: &mut AppState) {
     *s = AppState::new_demo();
     s.dark = true;
-    s.sidebar_open = true;
+    s.set_sidebar_open(true);
     for id in ["note-coffee", "note-arch"] {
         s.select_note(id);
         s.trash_active();
@@ -633,7 +692,9 @@ pub fn build_app_spec() -> AppSpec<AppState> {
 
 fn build_app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
-        .titlebar(Titlebar::new(HEADER_HEIGHT))
+        // Traffic lights centred vertically on the 48pt toolbar inside the 8pt-inset framed card
+        // (y = 8 + (48 - 14)/2 = 25pt), matching Rune's Geist SplitView app shell.
+        .titlebar(Titlebar::new(HEADER_HEIGHT + FRAME_INSET).traffic_lights(16.0, 25.0))
         .on_key_capture(handle_global_key)
         .on_back_gesture(handle_back_gesture)
         .on_open_url(|s: &mut AppState, url: &str, _| s.handle_open_url(url))

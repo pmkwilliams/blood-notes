@@ -37,10 +37,15 @@ pub mod space {
 /// Breakpoint below which Blood Notes switches to Android/mobile single-pane layout.
 pub const MOBILE_BREAKPOINT: f32 = 720.0;
 
-/// Desktop sidebar rail width.
+/// Desktop sidebar rail default width and resize bounds.
 pub const SIDEBAR_WIDTH: f32 = 288.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
 
-/// Desktop sidebar header and editor toolbar height, so their bottom hairlines meet.
+/// Outer window padding around the framed, bordered body pane on desktop.
+pub const FRAME_INSET: f32 = 8.0;
+
+/// Desktop sidebar header and editor toolbar height.
 pub const HEADER_HEIGHT: f32 = 48.0;
 
 /// Mobile header height for both panes.
@@ -96,13 +101,13 @@ impl Palette {
         Self {
             dark: false,
             canvas: Color::srgb(0xffffff),
-            sidebar: Color::srgb(0xf9f9f9),
-            surface: Color::srgb(0xf4f4f4),
-            surface_hover: Color::srgb(0xebebeb),
+            sidebar: Color::srgb(0xf4f4f5),
+            surface: Color::srgb(0xededef),
+            surface_hover: Color::srgb(0xe4e4e7),
             ink: Color::srgb(0x171717),
             ink_muted: Color::srgb(0x4d4d4d),
-            ink_subtle: Color::srgb(0x616161),
-            border: Color::srgb(0xe8e8e8),
+            ink_subtle: Color::srgb(0x575757),
+            border: Color::srgb(0xe4e4e7),
             border_strong: Color::srgba(0x00000024),
             checkbox_border: Color::srgba(0x00000070),
             primary_bg: Color::srgb(0x171717),
@@ -120,14 +125,14 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            canvas: Color::srgb(0x0a0a0a),
+            canvas: Color::srgb(0x0d0d0d),
             sidebar: Color::srgb(0x000000),
             surface: Color::srgb(0x171717),
-            surface_hover: Color::srgb(0x242424),
+            surface_hover: Color::srgb(0x222222),
             ink: Color::srgb(0xededed),
             ink_muted: Color::srgb(0xa1a1a1),
             ink_subtle: Color::srgb(0x8a8a8a),
-            border: Color::srgb(0x1f1f1f),
+            border: Color::srgb(0x222222),
             border_strong: Color::srgba(0xffffff26),
             checkbox_border: Color::srgba(0xffffff5c),
             primary_bg: Color::srgb(0xededed),
@@ -140,6 +145,41 @@ impl Palette {
             modal_bg: Color::srgb(0x141414),
             selection_bg: Color::srgba(0xdc1f3a36),
         }
+    }
+
+    /// Maps the Geist-Blood palette onto a `rune_kit::Kit` for the desktop `SplitView` shell.
+    pub fn kit(&self) -> rune_kit::Kit {
+        let mut k = rune_kit::Kit::neutral(self.dark);
+        k.c.page = self.sidebar;
+        k.c.bg_deep = self.sidebar;
+        k.c.bg_base = self.canvas;
+        k.c.layer_01 = self.surface;
+        k.c.layer_02 = self.surface_hover;
+        k.c.border_muted = self.border;
+        k.c.border_base = self.border;
+        k.c.border_strong = self.border_strong;
+        k.c.border_focus = self.ink_subtle;
+        k.c.text_base = self.ink;
+        k.c.text_muted = self.ink_muted;
+        k.c.text_faint = self.ink_subtle;
+        k.c.icon_base = self.ink;
+        k.c.icon_muted = self.ink_muted;
+        k.c.icon_faint = self.ink_subtle;
+        k.c.hover = self.surface_hover;
+        k.c.pressed = self.surface_hover;
+        k.c.bg_accent = self.accent_red;
+        k.c.text_accent = self.accent_red;
+        k.c.icon_accent = self.accent_red;
+        k.radius.lg = 10.0;
+        k.elevation.floating = vec![self.popover_shadow(), self.popover_contact_shadow()];
+        k.ty.ui = ty::UI;
+        k.ty.ui_medium = ty::UI_MEDIUM;
+        k.ty.small = ty::SMALL;
+        k.ty.small_medium = ty::SMALL_MEDIUM;
+        k.ty.body = ty::BODY;
+        k.ty.body_medium = ty::BODY_MEDIUM;
+        k.ty.mono = ty::MONO_XS;
+        k
     }
 
     pub fn modal_contact_shadow(&self) -> Shadow {

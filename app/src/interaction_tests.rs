@@ -922,7 +922,7 @@ fn the_tag_popover_lists_every_tag_and_dismisses() {
                 popover[0] + popover[2] <= SIDEBAR_WIDTH,
                 "view & tag popover must stay inside the sidebar rail: {popover:?}"
             );
-            assert_eq!(popover[2], SIDEBAR_WIDTH - 24.0);
+            assert_eq!(popover[2], SIDEBAR_WIDTH - 22.0);
             assert!(popover[3] <= 360.0);
         } else {
             assert_eq!(popover[2], 264.0);
@@ -1019,32 +1019,39 @@ fn collapsing_the_sidebar_and_back() {
     let mut rt = real_app("note-arch", DESKTOP);
     click(&mut rt, "btn-view-menu");
     command(&mut rt, '\\', false);
-    assert!(!rt.state.sidebar_open && !rt.state.tag_popover_open);
-    click(&mut rt, "sidebar-open-btn");
-    assert!(rt.state.sidebar_open);
     finish_animations(&mut rt);
-    click(&mut rt, "sidebar-collapse-btn");
-    assert!(rt.find("sidebar-rail").is_none());
+    assert!(!rt.state.sidebar_open() && !rt.state.tag_popover_open);
+    assert_eq!(element(&rt, "sidebar-rail").rect[2], 0.0);
+    click(&mut rt, "sidebar-toggle");
+    finish_animations(&mut rt);
+    assert!(rt.state.sidebar_open());
+    assert_eq!(element(&rt, "sidebar-rail").rect[2], SIDEBAR_WIDTH);
+    click(&mut rt, "sidebar-toggle");
+    finish_animations(&mut rt);
+    assert!(!rt.state.sidebar_open());
+    assert_eq!(element(&rt, "sidebar-rail").rect[2], 0.0);
 }
 
-/// Desktop chrome is two quiet rows (46pt titlebar + 34pt view switcher); mobile is ONE 54pt row.
+/// Desktop chrome uses the Geist SplitView shell (56pt titlebar band + 36pt view/actions row);
+/// mobile collapses top chrome into ONE 54pt header row.
 #[test]
 fn desktop_chrome_is_two_rows_of_named_icons() {
     let rt = demo("note-arch", DESKTOP);
     let rail = element(&rt, "sidebar-rail").rect;
     let list = element(&rt, "note-list-scroll").rect;
-    assert_eq!(list[1] - rail[1], 86.0);
+    assert_eq!(list[1] - rail[1], 92.0);
     for (key, label) in [
         ("sidebar-search-trigger", "Search notes (⌘K)"),
         ("btn-new-note", "New note (⌘N)"),
         ("btn-new-list", "New list (⌘⇧L)"),
-        ("sidebar-collapse-btn", "Hide sidebar (⌘\\)"),
         ("footer-theme-btn", "Switch to light theme"),
     ] {
         let button = element(&rt, key);
         assert_eq!(button.label.as_deref(), Some(label));
         assert_eq!(button.rect[2..], [30.0, 30.0], "{key}");
     }
+    let toggle = element(&rt, "sidebar-toggle");
+    assert_eq!(toggle.label.as_deref(), Some("Hide sidebar"));
     let view_btn = element(&rt, "btn-view-menu");
     assert_eq!(view_btn.label.as_deref(), Some("Switch view (All Notes)"));
     assert_eq!(view_btn.rect[3], 30.0);
@@ -1390,8 +1397,8 @@ fn completed_actions_have_room_between_them_on_mobile() {
 #[test]
 fn headers_and_titles_line_up() {
     let mut rt = demo("note-arch", DESKTOP);
-    let (side, bar) = (element(&rt, "sidebar-header").rect, element(&rt, "editor-toolbar").rect);
-    assert_eq!((side[1], side[3]), (bar[1], bar[3]));
+    let (side, bar) = (element(&rt, "sidebar-titlebar").rect, element(&rt, "toolbar").rect);
+    assert_eq!(side[1] + side[3], bar[1] + bar[3]);
     assert_eq!(bar[3], 48.0);
     for size in [DESKTOP, MOBILE] {
         let first_top = |id: &str| {
@@ -1559,7 +1566,7 @@ fn tokens_meet_contrast_minimums() {
 fn selecting_offscreen_tag_reveals_sidebar_and_its_chip() {
     // Desktop: collapse sidebar, pick `#home` via palette -> sidebar opens and `#home` chip shows
     let mut rt = demo("note-arch", DESKTOP);
-    rt.update(|s, _| s.sidebar_open = false);
+    rt.update(|s, _| s.set_sidebar_open(false));
     settle(&mut rt);
     rt.update(|s, tx| {
         s.open_palette(Some(tx));
@@ -1575,8 +1582,8 @@ fn selecting_offscreen_tag_reveals_sidebar_and_its_chip() {
         .cloned()
         .expect("#home tag entry in palette");
     rt.update(|s, tx| s.execute_palette_entry(home_entry, tx));
-    settle(&mut rt);
-    assert!(rt.state.sidebar_open, "selecting tag must reveal collapsed desktop sidebar");
+    finish_animations(&mut rt);
+    assert!(rt.state.sidebar_open(), "selecting tag must reveal collapsed desktop sidebar");
     assert_eq!(rt.state.selected_tag.as_deref(), Some("home"));
     let chip = element(&rt, "active-tag-chip").rect;
     assert!(on_screen(&rt, "#home"));
@@ -2491,9 +2498,9 @@ fn palette_commands_do_what_they_say() {
     run(&mut rt, "Copy Markdown");
     assert!(rt.take_copy_request().is_some());
     run(&mut rt, "Toggle Sidebar");
-    assert!(!rt.state.sidebar_open);
+    assert!(!rt.state.sidebar_open());
     run(&mut rt, "Go to Lists");
-    assert!(rt.state.sidebar_open);
+    assert!(rt.state.sidebar_open());
     assert_eq!(rt.state.filter_mode, FilterMode::Lists);
     run(&mut rt, "Go to Trash");
     assert_eq!(rt.state.filter_mode, FilterMode::Trash);
@@ -4267,54 +4274,47 @@ fn inline_bold_and_italic_persist_round_trip_through_core() {
 fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
     let mut rt = real_app("note-arch", DESKTOP);
     rt.set_titlebar_inset(76.0);
-    settle(&mut rt);
+    finish_animations(&mut rt);
 
-    // 1. Sidebar open: header reserves 76pt on the left for native traffic lights.
-    let header = element(&rt, "sidebar-header").rect;
-    assert_eq!(header[3], 48.0);
+    // 1. Sidebar open: 56pt titlebar band clears 76pt macOS traffic lights, and the persistent
+    //    `sidebar-toggle` sits at the trailing end of the sidebar header.
+    let titlebar = element(&rt, "sidebar-titlebar").rect;
+    assert_eq!(titlebar[3], 56.0);
+    let toggle_open = element(&rt, "sidebar-toggle").rect;
     assert!(
-        !on_screen(&rt, "Blood Notes"),
-        "title text must yield to macOS traffic lights when titlebar_inset > 0"
+        toggle_open[0] >= 76.0 && toggle_open[0] + toggle_open[2] <= SIDEBAR_WIDTH,
+        "open sidebar-toggle at {toggle_open:?} must sit inside the sidebar past 76pt"
     );
-    for key in [
-        "sidebar-search-trigger",
-        "btn-new-note",
-        "btn-new-list",
-        "sidebar-collapse-btn",
-    ] {
-        let rect = element(&rt, key).rect;
-        assert!(
-            rect[0] >= 76.0,
-            "{key} at {rect:?} must clear the 76pt macOS titlebar inset"
-        );
-    }
 
-    // 2. Sidebar collapsed: editor-toolbar buttons shift right past the 76pt traffic-light zone.
+    // 2. Sidebar collapsed: `sidebar-toggle` springs right past the 76pt traffic lights, and the
+    //    card toolbar's Search / New Note controls follow it with zero overlap.
     command(&mut rt, '\\', false);
-    assert!(!rt.state.sidebar_open);
-    let toolbar = element(&rt, "editor-toolbar").rect;
+    finish_animations(&mut rt);
+    assert!(!rt.state.sidebar_open());
+    let toolbar = element(&rt, "toolbar").rect;
     assert_eq!(toolbar[3], 48.0);
-    for key in [
-        "sidebar-open-btn",
-        "toolbar-search-btn",
-        "toolbar-new-note-btn",
-    ] {
+    let toggle_closed = element(&rt, "sidebar-toggle").rect;
+    assert!(
+        toggle_closed[0] >= 76.0 && toggle_closed[0] < toggle_open[0],
+        "collapsed sidebar-toggle at {toggle_closed:?} must slide past 76pt (was {toggle_open:?})"
+    );
+    for key in ["toolbar-search-btn", "toolbar-new-note-btn"] {
         let rect = element(&rt, key).rect;
         assert!(
-            rect[0] >= 76.0,
-            "{key} at {rect:?} must clear the 76pt macOS titlebar inset"
+            rect[0] >= toggle_closed[0] + toggle_closed[2],
+            "{key} at {rect:?} must clear collapsed sidebar-toggle at {toggle_closed:?}"
         );
     }
 
     // 3. Empty canvas with collapsed sidebar also clears 76pt.
     let mut empty = runtime(AppState::new_empty_for_test(), DESKTOP);
     empty.set_titlebar_inset(76.0);
-    empty.update(|s, _| s.sidebar_open = false);
-    settle(&mut empty);
-    let open_btn = element(&empty, "sidebar-open-btn").rect;
+    empty.update(|s, _| s.set_sidebar_open(false));
+    finish_animations(&mut empty);
+    let open_btn = element(&empty, "sidebar-toggle").rect;
     assert!(
         open_btn[0] >= 76.0,
-        "empty canvas sidebar-open-btn at {open_btn:?} must clear 76pt inset"
+        "empty canvas sidebar-toggle at {open_btn:?} must clear 76pt inset"
     );
 
     // 4. Narrow macOS window (< 720px): both editor (`‹ Notes`) and list view (`All Notes ▾`)
@@ -4334,4 +4334,44 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
         view_btn[0] >= 76.0,
         "narrow macOS btn-view-menu at {view_btn:?} must clear 76pt inset"
     );
+}
+
+#[test]
+fn geist_split_view_card_padding_resize_and_shortcut() {
+    let mut rt = real_app("note-arch", DESKTOP);
+    finish_animations(&mut rt);
+
+    // Body pane is framed inside the 8pt window inset on top, right, and bottom while open.
+    let pane_open = element(&rt, "main-pane").rect;
+    assert_eq!(pane_open[0], SIDEBAR_WIDTH);
+    assert_eq!(pane_open[1], 8.0);
+    assert_eq!(DESKTOP.0 - (pane_open[0] + pane_open[2]), 8.0);
+    assert_eq!(DESKTOP.1 - (pane_open[1] + pane_open[3]), 8.0);
+
+    // Dragging the inner-edge grip widens the sidebar live and double-clicking resets to 288pt.
+    let grip = element(&rt, "sidebar-grip").rect;
+    let gx = grip[0] + grip[2] / 2.0;
+    let gy = grip[1] + grip[3] / 2.0;
+    rt.pointer_down(gx, gy);
+    rt.pointer_move(gx + 60.0, gy);
+    rt.pointer_up(gx + 60.0, gy);
+    finish_animations(&mut rt);
+    assert_eq!(rt.state.sidebar.width(), SIDEBAR_WIDTH + 60.0);
+    assert_eq!(element(&rt, "main-pane").rect[0], SIDEBAR_WIDTH + 60.0);
+
+    // Double-click grip resets width back to default.
+    rt.click("sidebar-grip");
+    rt.click("sidebar-grip");
+    finish_animations(&mut rt);
+    assert_eq!(rt.state.sidebar.width(), SIDEBAR_WIDTH);
+
+    // ⇧⌘B toggles the sidebar closed, framing the body card with 8pt padding on all four edges.
+    command(&mut rt, 'b', true);
+    finish_animations(&mut rt);
+    assert!(!rt.state.sidebar_open());
+    let pane_closed = element(&rt, "main-pane").rect;
+    assert_eq!(pane_closed[0], 8.0);
+    assert_eq!(pane_closed[1], 8.0);
+    assert_eq!(DESKTOP.0 - (pane_closed[0] + pane_closed[2]), 8.0);
+    assert_eq!(DESKTOP.1 - (pane_closed[1] + pane_closed[3]), 8.0);
 }
