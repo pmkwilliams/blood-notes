@@ -144,3 +144,10 @@ pub static REDO: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M10.25 3.75L13.25 6.75L10.25 9.75M13 6.75H6.75A3.5 3.5 0 0 0 6.75 13.75H8.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
+
+/// Minimal bullet list icon for the mobile formatting bar.
+pub static BULLET_LIST: Icon = Icon {
+    name: "bn-bullet-list",
+    view: 16.0,
+    body: r#"<circle cx="3.25" cy="4.5" r="0.85" fill="currentColor"/><circle cx="3.25" cy="8" r="0.85" fill="currentColor"/><circle cx="3.25" cy="11.5" r="0.85" fill="currentColor"/><path d="M6.25 4.5H13.5M6.25 8H13.5M6.25 11.5H13.5" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};

@@ -16,8 +16,8 @@ use crate::ui::{
     press_down, press_up, selection_tick, sync_dot,
 };
 use rune::{
-    Align, Color, Current, Cursor, El, Key, KeyEvent, ScrollSpec, Side, Spring, col, el, icon,
-    row, text, text_input,
+    Align, Color, Current, Cursor, El, Key, KeyEvent, ScrollSpec, Side, col, el, icon, row, text,
+    text_input,
 };
 
 /// Left and right edge of anything with a fill: rows, chips, the search field.
@@ -35,7 +35,7 @@ fn icon_gutter(mobile: bool) -> f32 {
     if mobile { 4.0 } else { 16.0 }
 }
 
-pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool) -> El {
+pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
     let mut rail = col()
         .key("sidebar-rail")
         .h_full()
@@ -51,12 +51,14 @@ pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool) -> El {
             .border_sides([0.0, 1.0, 0.0, 0.0], t.border);
     }
 
-    rail = rail.child(header_row(t, mobile));
+    rail = rail.child(header_row(s, t, mobile, titlebar_inset));
     if mobile && s.mobile_search_visible() {
         rail = rail.child(mobile_search_bar(s, t));
     }
-    rail.child(filter_strip(s, t, mobile))
-        .children(active_filters(s, t, mobile))
+    if !mobile {
+        rail = rail.child(desktop_view_row(s, t));
+    }
+    rail.children(active_filters(s, t, mobile))
         .child(note_list_scroll(s, t, mobile))
         .child(if mobile {
             mobile_bottom_bar(s, t)
@@ -65,75 +67,207 @@ pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool) -> El {
         })
 }
 
-fn header_row(t: Palette, mobile: bool) -> El {
-    let brand = row()
-        .gap(if mobile { 8.0 } else { 6.0 })
-        .center_y()
-        .child(brand_mark(if mobile { 12.0 } else { 9.0 }, t))
-        .child(text("Blood Notes").font(ty::brand(mobile)).color(t.ink));
+/// Active view label for the UpNote-style dropdown trigger (`All Notes ▾`, `Lists ▾`, `Trash ▾`,
+/// or `#tag ▾`).
+fn view_menu_label(s: &AppState) -> String {
+    if let Some(tag) = &s.selected_tag {
+        return format!("#{tag}");
+    }
+    match s.filter_mode {
+        FilterMode::All => "All Notes".to_string(),
+        FilterMode::Lists => "Lists".to_string(),
+        FilterMode::Trash => "Trash".to_string(),
+    }
+}
 
-    let header = row()
-        .key("sidebar-header")
-        .w_full()
-        .h(if mobile {
-            HEADER_HEIGHT_MOBILE
-        } else {
-            HEADER_HEIGHT
-        })
-        .shrink_by(0.0)
-        .pl(gutter(mobile) + inset(mobile))
-        .pr(icon_gutter(mobile))
-        .justify_between()
+/// UpNote-style dropdown trigger (`All Notes ▾`) plus an optional one-tap `×` clear button when
+/// filtering by a `#tag`.
+fn view_menu_trigger(s: &AppState, t: Palette, mobile: bool) -> El {
+    let label = view_menu_label(s);
+    let has_tag = s.selected_tag.is_some();
+    let trigger_h = if mobile { TOUCH_TARGET } else { 28.0 };
+    let mut btn = row()
+        .key("btn-view-menu")
+        .label(format!("Switch view ({label})"))
+        .h(trigger_h)
+        .px(if mobile { 6.0 } else { 8.0 })
+        .ml(if mobile { -6.0 } else { -8.0 })
+        .gap(6.0)
         .center_y()
-        .child(brand);
+        .radius(radius::MD)
+        .continuous_corners()
+        .hover_group()
+        .press_scale(0.98)
+        .press_motion(press_down(), press_up())
+        .cursor(Cursor::Pointer)
+        .expanded(s.tag_popover_open)
+        .on_press(|s: &mut AppState| s.toggle_tag_popover());
 
     if mobile {
-        return header.child(chrome_button(
-            "btn-mobile-search-toggle",
-            &icons::SEARCH,
-            "Search notes",
-            true,
-            t,
-            |s: &mut AppState, tx: &mut rune::Tx| s.toggle_mobile_search(tx),
-        ));
+        btn = btn.child(brand_mark(12.0, t));
+    } else {
+        btn = btn.hover_fill(t.surface_hover).help("Switch view or tag");
+        if s.tag_popover_open {
+            btn = btn.fill(t.surface_hover);
+        }
     }
-    header.border_sides([0.0, 0.0, 1.0, 0.0], t.border).child(
-        row()
-            .gap(2.0)
+    if has_tag {
+        btn = btn.child(
+            el().size(5.0, 5.0)
+                .shrink_by(0.0)
+                .radius(radius::PILL)
+                .fill(t.accent_red),
+        );
+    }
+    btn = btn
+        .child(
+            text(label)
+                .font(if mobile {
+                    ty::brand(true)
+                } else {
+                    ty::filter(false)
+                })
+                .color(t.ink)
+                .truncate()
+                .min_w(0.0),
+        )
+        .child(
+            icon(&icons::CHEVRON_DOWN, if mobile { 15.0 } else { 13.0 })
+                .color(t.ink_muted)
+                .group_color(t.ink)
+                .shrink_by(0.0),
+        );
+
+    let mut group = row().gap(2.0).center_y().min_w(0.0).child(btn);
+    if has_tag {
+        let clear_size = if mobile { TOUCH_TARGET } else { 24.0 };
+        let mut clear = el()
+            .key("active-tag-chip")
+            .label("Clear tag filter")
+            .size(clear_size, clear_size)
+            .center()
+            .shrink_by(0.0)
+            .radius(radius::MD)
+            .continuous_corners()
+            .hover_group()
+            .press_scale(0.94)
+            .press_motion(press_down(), press_up())
+            .cursor(Cursor::Pointer)
+            .on_press(|s: &mut AppState| s.clear_tag_filter())
+            .child(
+                icon(&icons::CLOSE, if mobile { 14.0 } else { 11.0 })
+                    .color(t.ink_muted)
+                    .group_color(t.ink),
+            );
+        if !mobile {
+            clear = clear.hover_fill(t.surface_hover).help("Clear tag filter");
+        }
+        group = group.child(clear);
+    }
+    group
+}
+
+fn header_row(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
+    if mobile {
+        return row()
+            .key("sidebar-header")
+            .w_full()
+            .h(HEADER_HEIGHT_MOBILE)
+            .shrink_by(0.0)
+            .pl(gutter(true))
+            .pr(icon_gutter(true))
+            .justify_between()
             .center_y()
+            .child(view_menu_trigger(s, t, true))
             .child(chrome_button(
-                "sidebar-search-trigger",
+                "btn-mobile-search-toggle",
                 &icons::SEARCH,
-                "Search notes (⌘K)",
-                false,
+                "Search notes",
+                true,
                 t,
-                |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
-            ))
-            .child(chrome_button(
-                "btn-new-note",
-                &icons::NOTE_PLUS,
-                "New note (⌘N)",
-                false,
-                t,
-                |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
-            ))
-            .child(chrome_button(
-                "btn-new-list",
-                &icons::LIST_PLUS,
-                "New list (⌘⇧L)",
-                false,
-                t,
-                |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("list", Some(tx)),
-            ))
-            .child(chrome_button(
-                "sidebar-collapse-btn",
-                &icons::SIDEBAR,
-                "Hide sidebar (⌘\\)",
-                false,
-                t,
-                |s: &mut AppState| s.toggle_sidebar(),
-            )),
-    )
+                |s: &mut AppState, tx: &mut rune::Tx| s.toggle_mobile_search(tx),
+            ));
+    }
+
+    // Desktop 46pt titlebar aligned with editor-toolbar. On macOS windowed mode (`titlebar_inset > 0`),
+    // the leading inset belongs to the native traffic lights so nothing ever overlaps them.
+    let left_slot = if titlebar_inset > 0.0 {
+        el().w(titlebar_inset).h(1.0).shrink_by(0.0)
+    } else {
+        row()
+            .gap(6.0)
+            .center_y()
+            .child(brand_mark(9.0, t))
+            .child(text("Blood Notes").font(ty::brand(false)).color(t.ink))
+    };
+
+    row()
+        .key("sidebar-header")
+        .w_full()
+        .h(HEADER_HEIGHT)
+        .shrink_by(0.0)
+        .pl(if titlebar_inset > 0.0 {
+            8.0
+        } else {
+            gutter(false) + inset(false)
+        })
+        .pr(icon_gutter(false))
+        .justify_between()
+        .center_y()
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .window_drag()
+        .child(left_slot)
+        .child(
+            row()
+                .gap(2.0)
+                .center_y()
+                .child(chrome_button(
+                    "sidebar-search-trigger",
+                    &icons::SEARCH,
+                    "Search notes (⌘K)",
+                    false,
+                    t,
+                    |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
+                ))
+                .child(chrome_button(
+                    "btn-new-note",
+                    &icons::NOTE_PLUS,
+                    "New note (⌘N)",
+                    false,
+                    t,
+                    |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
+                ))
+                .child(chrome_button(
+                    "btn-new-list",
+                    &icons::LIST_PLUS,
+                    "New list (⌘⇧L)",
+                    false,
+                    t,
+                    |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("list", Some(tx)),
+                ))
+                .child(chrome_button(
+                    "sidebar-collapse-btn",
+                    &icons::SIDEBAR,
+                    "Hide sidebar (⌘\\)",
+                    false,
+                    t,
+                    |s: &mut AppState| s.toggle_sidebar(),
+                )),
+        )
+}
+
+/// Quiet, borderless desktop view switcher (`All Notes ▾`) aligned on the rail's 22pt text gutter.
+fn desktop_view_row(s: &AppState, t: Palette) -> El {
+    row()
+        .key("desktop-view-row")
+        .w_full()
+        .h(34.0)
+        .shrink_by(0.0)
+        .pl(gutter(false) + inset(false))
+        .pr(gutter(false))
+        .pt(4.0)
+        .center_y()
+        .child(view_menu_trigger(s, t, false))
 }
 
 /// The inline search field, up while it is in use. Desktop searches in the `⌘K` palette.
@@ -183,130 +317,30 @@ fn mobile_search_bar(s: &AppState, t: Palette) -> El {
     )
 }
 
-/// `All  Lists  Trash` as plain type, the active one underlined, with the `#` filter opposite.
-fn filter_strip(s: &AppState, t: Palette, mobile: bool) -> El {
-    let tabs = [
-        ("filter-all", "All", FilterMode::All),
-        ("filter-lists", "Lists", FilterMode::Lists),
-        ("filter-trash", "Trash", FilterMode::Trash),
-    ];
-    // Half the space between two labels; each target takes its half.
-    let half_gap = if mobile { 13.0 } else { 7.0 };
-    let mut labels = row().h_full();
-    for (key, label, mode) in tabs {
-        let active = s.filter_mode == mode;
-        let mut tab = el()
-            .key(key)
-            .h_full()
-            .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
-            .px(half_gap)
-            .center()
-            .hover_group()
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut AppState| s.set_filter_mode(mode))
-            .child(
-                text(label)
-                    .font(ty::filter(mobile))
-                    .color(if active { t.ink } else { t.ink_muted })
-                    .group_color(t.ink),
-            );
-        if active {
-            tab = tab.current(Current::True).child(
-                el().key("filter-tab-underline")
-                    .matched("filter-tab-underline")
-                    .matched_in_place()
-                    .matched_motion(Spring::new(0.20, 0.06))
-                    .pin(Some(half_gap), None, Some(half_gap), Some(4.0))
-                    .h(1.5)
-                    .radius(radius::PILL)
-                    .fill(t.ink),
-            );
-        }
-        labels = labels.child(tab);
-    }
-
-    let mut strip = row()
-        .key("filter-strip")
-        .w_full()
-        .h(if mobile { TOUCH_TARGET } else { 36.0 })
-        .shrink_by(0.0)
-        .pl(gutter(mobile) + inset(mobile) - half_gap)
-        .pr(icon_gutter(mobile))
-        .justify_between()
-        .center_y()
-        .child(labels);
-    if s.can_filter_by_tag() {
-        let active = s.tag_popover_open || s.selected_tag.is_some();
-        let size = if mobile { TOUCH_TARGET } else { 28.0 };
-        let mut trigger = el()
-            .key("btn-tag-filter")
-            .label("Filter by tag")
-            .size(size, size)
-            .center()
-            .shrink_by(0.0)
-            .radius(radius::MD)
-            .continuous_corners()
-            .hover_group()
-            .press_color(t.ink)
-            .press_scale(0.96)
-            .press_motion(press_down(), press_up())
-            .cursor(Cursor::Pointer)
-            .expanded(s.tag_popover_open)
-            .on_press(|s: &mut AppState| s.toggle_tag_popover())
-            .child(
-                icon(&icons::HASH, if mobile { 21.0 } else { 16.0 })
-                    .color(if active { t.ink } else { t.ink_muted })
-                    .group_color(t.ink),
-            );
-        if !mobile {
-            trigger = trigger.hover_fill(t.surface_hover).help("Filter by tag");
-        }
-        if s.tag_popover_open {
-            trigger = trigger.fill(t.surface_hover);
-        }
-        strip = strip.child(trigger);
-    }
-    strip
-}
-
-/// What the list is filtered by, each a chip that clears itself. `None` at rest.
+/// Cross-breakpoint search chip (only visible on desktop when a mobile search query is active).
 fn active_filters(s: &AppState, t: Palette, mobile: bool) -> Option<El> {
     let query = s.search_query();
-    let mut chips = Vec::new();
-    if let Some(tag) = &s.selected_tag {
-        chips.push(filter_chip(
-            "active-tag-chip",
-            format!("Clear #{tag} filter"),
-            format!("#{tag}"),
-            true,
-            t,
-            mobile,
-            |s: &mut AppState| s.clear_tag_filter(),
-        ));
+    if mobile || query.is_empty() {
+        return None;
     }
-    // A search typed on mobile still filters the list after the window widens, where its field
-    // is gone.
-    if !mobile && !query.is_empty() {
-        chips.push(filter_chip(
-            "sidebar-search-pill",
-            "Clear search".to_string(),
-            format!("\"{query}\""),
-            false,
-            t,
-            mobile,
-            |s: &mut AppState| s.clear_search(),
-        ));
-    }
-    (!chips.is_empty()).then(|| {
+    Some(
         row()
             .key("active-filters")
             .w_full()
-            .px(gutter(mobile))
-            .pt(if mobile { 0.0 } else { 4.0 })
+            .px(gutter(false))
+            .pt(4.0)
             .gap(6.0)
             .shrink_by(0.0)
-            .children(chips)
-    })
+            .child(filter_chip(
+                "sidebar-search-pill",
+                "Clear search".to_string(),
+                format!("\"{query}\""),
+                false,
+                t,
+                false,
+                |s: &mut AppState| s.clear_search(),
+            )),
+    )
 }
 
 fn filter_chip(
@@ -355,39 +389,19 @@ fn filter_chip(
         )
 }
 
-/// Every `#tag` in the current tab with its note count, under the `#` button. Mounted at the root.
+/// Unified UpNote-style dropdown menu for Views (`All Notes`, `Lists`, `Trash`) and `#tags`.
+/// Mounted at the root and anchored cleanly under `btn-view-menu`.
 pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
-    let row_h = if mobile { TOUCH_TARGET } else { 30.0 };
-    let mut header = row()
-        .w_full()
-        .h(row_h)
-        .shrink_by(0.0)
-        .pl(10.0)
-        .justify_between()
-        .center_y()
-        .child(text("Filter by tag").font(ty::SMALL).color(t.ink_subtle));
-    if s.selected_tag.is_some() {
-        header = header.child(ghost_button(
-            "tag-popover-clear",
-            "Clear",
-            false,
-            t,
-            mobile,
-            |s: &mut AppState| s.clear_tag_filter(),
-        ));
-    }
+    let row_h = if mobile { TOUCH_TARGET } else { 32.0 };
 
     let mut list = col().w_full();
-    for (idx, tc) in s.filter_tags.iter().enumerate() {
-        let tag = tc.tag.clone();
-        let active = s.selected_tag.as_deref() == Some(tag.as_str());
-        let name = text(format!("#{tag}"))
-            .font(ty::mono_field(mobile))
-            .color(if active { t.ink } else { t.ink_muted })
-            .group_color(t.ink)
-            .truncate()
-            .grow(1.0)
-            .min_w(0.0);
+    let views = [
+        ("filter-all", "All Notes", FilterMode::All, s.all_count),
+        ("filter-lists", "Lists", FilterMode::Lists, s.lists_count),
+        ("filter-trash", "Trash", FilterMode::Trash, s.trash_count),
+    ];
+    for (idx, (key, label, mode, count)) in views.into_iter().enumerate() {
+        let active = s.filter_mode == mode && s.selected_tag.is_none();
         let kb_selected = !mobile && idx == s.tag_popover_selected;
         let mut right = row().gap(6.0).center_y().shrink_by(0.0);
         if active {
@@ -399,7 +413,7 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
             );
         }
         right = right.child(
-            text(tc.count.to_string())
+            text(count.to_string())
                 .font(ty::meta(mobile))
                 .font_features([(*b"tnum", 1)])
                 .color(if kb_selected { t.ink_muted } else { t.ink_subtle })
@@ -407,12 +421,8 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
                 .shrink_by(0.0),
         );
         let mut item = row()
-            .key(format!("tag-pill-{tag}"))
-            .label(if active {
-                format!("Clear #{tag} filter")
-            } else {
-                format!("Filter by #{tag}")
-            })
+            .key(key)
+            .label(label)
             .w_full()
             .h(row_h)
             .shrink_by(0.0)
@@ -421,7 +431,6 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
             .center_y()
             .radius(radius::MD)
             .continuous_corners()
-            // Where the arrow keys are. Touch has none, so nothing is lit there.
             .fill(if kb_selected {
                 t.surface_hover
             } else {
@@ -430,9 +439,16 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
             .hover_group()
             .hover_fill(t.surface_hover)
             .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut AppState| s.toggle_tag_filter(&tag))
+            .on_press(move |s: &mut AppState| s.select_view_mode(mode))
             .children(kb_selected.then(|| selection_tick("tag-active-tick", 12.0, t)))
-            .child(name)
+            .child(
+                text(label)
+                    .font(if active { ty::SMALL_MEDIUM } else { ty::SMALL })
+                    .color(if active { t.ink } else { t.ink_muted })
+                    .group_color(t.ink)
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
             .child(right);
         if active {
             item = item.current(Current::True);
@@ -440,19 +456,108 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
         list = list.child(item);
     }
 
-    // Anchored with Align::End so it sits cleanly inside the sidebar rail on desktop and
-    // within the screen edge on mobile, never straddling the pane divider. On desktop it takes
-    // the note rows' own column, a little right of `#`, so none of a row shows beside it.
-    let to_rows = if mobile { 0.0 } else { icon_gutter(false) - gutter(false) };
+    if !s.tags.is_empty() {
+        let mut tags_hdr = row()
+            .w_full()
+            .h(if mobile { 36.0 } else { 28.0 })
+            .shrink_by(0.0)
+            .mt(4.0)
+            .pt(4.0)
+            .pl(10.0)
+            .justify_between()
+            .center_y()
+            .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+            .child(text("Tags").font(ty::group(mobile)).color(t.ink_subtle));
+        if s.selected_tag.is_some() {
+            tags_hdr = tags_hdr.child(ghost_button(
+                "tag-popover-clear",
+                "Clear",
+                false,
+                t,
+                mobile,
+                |s: &mut AppState| s.clear_tag_filter(),
+            ));
+        }
+        list = list.child(tags_hdr);
+
+        for (i, tc) in s.tags.iter().enumerate() {
+            let idx = 3 + i;
+            let tag = tc.tag.clone();
+            let active = s.selected_tag.as_deref() == Some(tag.as_str());
+            let name = text(format!("#{tag}"))
+                .font(ty::mono_field(mobile))
+                .color(if active { t.ink } else { t.ink_muted })
+                .group_color(t.ink)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0);
+            let kb_selected = !mobile && idx == s.tag_popover_selected;
+            let mut right = row().gap(6.0).center_y().shrink_by(0.0);
+            if active {
+                right = right.child(
+                    el().size(5.0, 5.0)
+                        .shrink_by(0.0)
+                        .radius(radius::PILL)
+                        .fill(t.accent_red),
+                );
+            }
+            right = right.child(
+                text(tc.count.to_string())
+                    .font(ty::meta(mobile))
+                    .font_features([(*b"tnum", 1)])
+                    .color(if kb_selected { t.ink_muted } else { t.ink_subtle })
+                    .group_color(t.ink_muted)
+                    .shrink_by(0.0),
+            );
+            let mut item = row()
+                .key(format!("tag-pill-{tag}"))
+                .label(if active {
+                    format!("Clear #{tag} filter")
+                } else {
+                    format!("Filter by #{tag}")
+                })
+                .w_full()
+                .h(row_h)
+                .shrink_by(0.0)
+                .px(10.0)
+                .gap(8.0)
+                .center_y()
+                .radius(radius::MD)
+                .continuous_corners()
+                .fill(if kb_selected {
+                    t.surface_hover
+                } else {
+                    Color::TRANSPARENT
+                })
+                .hover_group()
+                .hover_fill(t.surface_hover)
+                .cursor(Cursor::Pointer)
+                .on_press(move |s: &mut AppState| s.toggle_tag_filter(&tag))
+                .children(kb_selected.then(|| selection_tick("tag-active-tick", 12.0, t)))
+                .child(name)
+                .child(right);
+            if active {
+                item = item.current(Current::True);
+            }
+            list = list.child(item);
+        }
+    }
+
+    // Anchored under `btn-view-menu` at Align::Start so on desktop it covers the note rows'
+    // exact column (`x = 12..260`) with zero exposed sliver.
+    let to_rows = if mobile { 0.0 } else { -(inset(false) - 8.0) };
     popover_surface(t)
         .key("tag-popover")
         .role("menu")
-        .w(SIDEBAR_WIDTH - 2.0 * gutter(false))
+        .w(if mobile {
+            264.0
+        } else {
+            SIDEBAR_WIDTH - 2.0 * gutter(false)
+        })
         .offset(to_rows, 0.0)
-        .max_h(300.0)
+        .max_h(if mobile { 380.0 } else { 360.0 })
         .modal(true, |s: &mut AppState| s.tag_popover_open = false)
-        .anchored_fit("btn-tag-filter", Side::Bottom, Align::End, space::S1)
-        .child(header)
+        .anchored_fit("btn-view-menu", Side::Bottom, Align::Start, space::S1)
         .child(
             list.scroll(ScrollSpec {
                 stick_bottom: false,

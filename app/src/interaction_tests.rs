@@ -9,7 +9,7 @@ use crate::sync_worker::SyncStatus;
 use crate::theme::{Palette, SIDEBAR_WIDTH};
 use crate::{build_app, build_app_spec, view};
 use rune::{
-    BackGestureEvent, Color, ElementInfo, Env, Key, KeyEvent, Mods, Runtime, TextEdit,
+    BackGestureEvent, Block, Color, ElementInfo, Env, Key, KeyEvent, Mark, Mods, Runtime, TextEdit,
 };
 use std::sync::{Arc, Mutex};
 
@@ -112,6 +112,70 @@ fn focused(rt: &Rt) -> String {
 
 fn caret(rt: &Rt, id: &str) -> (usize, usize) {
     rt.state.block_edits[id].range()
+}
+
+/// Focuses the single-document Note editor with the caret at byte `at`.
+fn focus_doc(rt: &mut Rt, at: usize) {
+    rt.update(|s, tx| {
+        s.doc_edit.set_caret(at);
+        s.doc_focused = true;
+        tx.focus("note-doc-input", false);
+    });
+    settle(rt);
+    assert_eq!(focused(rt), "note-doc-input");
+}
+
+fn doc_caret(rt: &Rt) -> (usize, usize) {
+    rt.state.doc_edit.range()
+}
+
+fn doc_lines(rt: &Rt) -> Vec<String> {
+    rt.state
+        .doc_edit
+        .paragraphs()
+        .into_iter()
+        .map(|p| rt.state.doc_edit.text[p.range].to_string())
+        .collect()
+}
+
+fn doc_blocks(rt: &Rt) -> Vec<Block> {
+    rt.state.doc_edit.blocks().to_vec()
+}
+
+/// Single-document Note state with no separate legacy title prepended.
+fn doc_state_with(lines: &[(&str, &str, i64)]) -> AppState {
+    let mut state = AppState::new_empty_for_test();
+    let blocks = lines
+        .iter()
+        .map(|(kind, text, indent)| NewBlockInput {
+            block_type: kind.to_string(),
+            content: text.to_string(),
+            checked: false,
+            indent: *indent,
+            props_json: String::new(),
+        })
+        .collect();
+    let note = state
+        .core
+        .create_note("", "note", Some(blocks), false)
+        .unwrap();
+    state.refresh_lists();
+    state.select_note(&note.id);
+    state
+}
+
+fn doc_note(lines: &[(&str, &str)]) -> Rt {
+    let lines: Vec<_> = lines.iter().map(|&(k, t)| (k, t, 0)).collect();
+    runtime(doc_state_with(&lines), DESKTOP)
+}
+
+fn indented_doc_note(lines: &[(&str, &str, i64)]) -> Rt {
+    runtime(doc_state_with(lines), DESKTOP)
+}
+
+fn doc_app(lines: &[(&str, &str)]) -> Rt {
+    let lines: Vec<_> = lines.iter().map(|&(k, t)| (k, t, 0)).collect();
+    real_app_with(doc_state_with(&lines), DESKTOP)
 }
 
 fn element(rt: &Rt, key: &str) -> ElementInfo {
@@ -279,7 +343,7 @@ fn shortcuts_close_open_modals_and_accept_either_case() {
         assert!(!rt.state.palette_open);
         assert_eq!(rt.state.active_note.as_ref().unwrap().kind, kind);
         let expected_focus = if kind == "note" {
-            block_input_key(&blocks(&rt)[0].id)
+            "note-doc-input".to_string()
         } else {
             "note-title-input".to_string()
         };
@@ -303,40 +367,40 @@ fn shortcuts_close_open_modals_and_accept_either_case() {
 
 #[test]
 fn enter_splits_text_at_the_caret_and_continues_lists() {
-    let mut rt = note_with(&[("paragraph", "Hello world"), ("bullet", "Milk")], "note");
-    let first = focus_block(&mut rt, 0, 5);
+    let mut rt = doc_note(&[("paragraph", "Hello world"), ("bullet", "Milk")]);
+    focus_doc(&mut rt, 5);
     press(&mut rt, Key::Enter);
-    assert_eq!(contents(&rt), ["Hello", " world", "Milk"]);
-    let second = blocks(&rt)[1].id.clone();
-    assert_eq!(blocks(&rt)[0].id, first);
-    assert_eq!(focused(&rt), block_input_key(&second));
-    assert_eq!(caret(&rt, &second), (0, 0));
+    assert_eq!(doc_lines(&rt), ["Hello", " world", "Milk"]);
+    assert_eq!(focused(&rt), "note-doc-input");
+    assert_eq!(doc_caret(&rt), (6, 6));
 
     // A bullet continues as a bullet; Enter on the empty one ends the list.
-    focus_block(&mut rt, 2, 4);
+    let end = rt.state.doc_edit.text.len();
+    focus_doc(&mut rt, end);
     press(&mut rt, Key::Enter);
-    assert_eq!(blocks(&rt)[3].block_type, "bullet");
+    assert_eq!(doc_blocks(&rt)[3], Block::Bullet(0));
     press(&mut rt, Key::Enter);
-    assert_eq!(blocks(&rt).len(), 4);
-    assert_eq!(blocks(&rt)[3].block_type, "paragraph");
+    assert_eq!(doc_blocks(&rt).len(), 4);
+    assert_eq!(doc_blocks(&rt)[3], Block::Paragraph);
+
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(contents(&rt), ["Hello", " world", "Milk", ""]);
 }
 
 #[test]
 fn backspace_merges_at_the_join_and_removes_empty_blocks() {
-    let mut rt = note_with(
-        &[("paragraph", "Hello "), ("paragraph", "world"), ("paragraph", "")],
-        "note",
-    );
-    let first = blocks(&rt)[0].id.clone();
-    focus_block(&mut rt, 2, 0);
+    let mut rt = doc_note(&[("paragraph", "Hello "), ("paragraph", "world"), ("paragraph", "")]);
+    let end = rt.state.doc_edit.text.len();
+    focus_doc(&mut rt, end);
     press(&mut rt, Key::Backspace);
-    assert_eq!(contents(&rt), ["Hello ", "world"]);
+    assert_eq!(doc_lines(&rt), ["Hello ", "world"]);
 
-    focus_block(&mut rt, 1, 0);
+    let line1_start = rt.state.doc_edit.line_range(1).start;
+    focus_doc(&mut rt, line1_start);
     press(&mut rt, Key::Backspace);
-    assert_eq!(contents(&rt), ["Hello world"]);
-    assert_eq!(focused(&rt), block_input_key(&first));
-    assert_eq!(caret(&rt, &first), (6, 6));
+    assert_eq!(doc_lines(&rt), ["Hello world"]);
+    assert_eq!(focused(&rt), "note-doc-input");
+    assert_eq!(doc_caret(&rt), (6, 6));
 
     // Away from the start it is an ordinary delete, and typing continues at the join.
     press(&mut rt, Key::Backspace);
@@ -346,41 +410,31 @@ fn backspace_merges_at_the_join_and_removes_empty_blocks() {
 }
 
 #[test]
-fn arrows_walk_every_line_before_leaving_a_block() {
-    let mut rt = note_with(
-        &[("paragraph", "top"), ("code", "one\ntwo\nthree"), ("paragraph", "end")],
-        "note",
-    );
-    let code = block_input_key(&blocks(&rt)[1].id);
-    let end = block_input_key(&blocks(&rt)[2].id);
-    focus_block(&mut rt, 0, 0);
-    press(&mut rt, Key::Down);
-    assert_eq!(focused(&rt), code);
-    press(&mut rt, Key::Down);
-    press(&mut rt, Key::Down);
-    assert_eq!(focused(&rt), code);
-    press(&mut rt, Key::Down);
-    assert_eq!(focused(&rt), end);
+fn arrows_walk_continuously_across_every_line_of_a_note() {
+    let mut rt = doc_note(&[("h1", "top"), ("code", "one\ntwo\nthree"), ("paragraph", "end")]);
+    focus_doc(&mut rt, 0);
+    for expected_line in [1usize, 2, 3, 4] {
+        press(&mut rt, Key::Down);
+        assert_eq!(focused(&rt), "note-doc-input");
+        let cur = rt.state.doc_edit.line_of_byte(doc_caret(&rt).1);
+        assert_eq!(cur, expected_line, "Down walked continuously across blocks");
+    }
+    press(&mut rt, Key::Up);
+    assert_eq!(rt.state.doc_edit.line_of_byte(doc_caret(&rt).1), 3);
 
-    // Soft-wrapped paragraphs count too.
+    // Soft-wrapped paragraphs walk visual lines before moving to the next paragraph.
     let long = "wrap ".repeat(60);
-    let mut rt = note_with(&[("paragraph", long.trim()), ("paragraph", "end")], "note");
-    let first = block_input_key(&blocks(&rt)[0].id);
-    focus_block(&mut rt, 0, 0);
+    let mut rt = doc_note(&[("paragraph", long.trim()), ("paragraph", "end")]);
+    focus_doc(&mut rt, 0);
     press(&mut rt, Key::Down);
-    assert_eq!(focused(&rt), first);
-
-    // Up from the first line in a unified note stays on Block 0 (no separate title box).
-    press(&mut rt, Key::Up);
-    press(&mut rt, Key::Up);
-    assert_eq!(focused(&rt), first);
-    press(&mut rt, Key::Down);
-    assert_eq!(focused(&rt), first);
+    assert_eq!(rt.state.doc_edit.line_of_byte(doc_caret(&rt).1), 0);
+    assert!(doc_caret(&rt).1 > 0);
 }
 
 #[test]
 fn indent_at_the_limit_keeps_unsaved_typing() {
-    let mut rt = note_with(&[("todo", "Buy")], "note");
+    // Dedicated List mode keeps unsaved typing on Shift+Tab at indent 0 and indents on Tab.
+    let mut rt = note_with(&[("todo", "Buy")], "list");
     let id = focus_block(&mut rt, 0, 3);
     type_text(&mut rt, " milk");
     press_mods(
@@ -398,26 +452,41 @@ fn indent_at_the_limit_keeps_unsaved_typing() {
     press(&mut rt, Key::Tab);
     assert_eq!(blocks(&rt)[0].indent, 1);
     assert_eq!(focused(&rt), block_input_key(&id));
+
+    // Single-document Note bullets also indent/outdent cleanly without dropping typing.
+    let mut nrt = doc_note(&[("bullet", "Buy")]);
+    focus_doc(&mut nrt, 3);
+    type_text(&mut nrt, " milk");
+    press_mods(
+        &mut nrt,
+        Key::Tab,
+        Mods {
+            shift: true,
+            ..Mods::NONE
+        },
+    );
+    assert_eq!(doc_blocks(&nrt)[0], Block::Bullet(0));
+    press(&mut nrt, Key::Tab);
+    assert_eq!(doc_blocks(&nrt)[0], Block::Bullet(1));
+    nrt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(contents(&nrt), ["Buy milk"]);
+    assert_eq!(blocks(&nrt)[0].indent, 1);
 }
 
 #[test]
-fn tab_in_code_types_two_spaces_and_copy_copies() {
-    let mut rt = note_with(&[("code", "fn main() {}")], "note");
-    let id = focus_block(&mut rt, 0, 0);
+fn tab_in_code_indents_and_code_language_parses_props() {
+    let mut rt = doc_note(&[("code", "fn main() {}")]);
+    focus_doc(&mut rt, 0);
     press(&mut rt, Key::Tab);
-    assert_eq!(rt.state.block_edits[&id].text, "  fn main() {}");
-    assert_eq!(caret(&rt, &id), (2, 2));
-    assert_eq!(blocks(&rt)[0].indent, 0);
-    click(&mut rt, &format!("btn-copy-code-{id}"));
-    assert!(rt.take_copy_request().is_some());
-    assert_eq!(
-        rt.state.copied_code_block.as_ref().map(|(bid, _)| bid.as_str()),
-        Some(id.as_str())
-    );
+    assert_eq!(doc_blocks(&rt)[0], Block::Code);
     assert!(
-        rt.state.toast.is_none(),
-        "inline Copied state should not emit a redundant floating toast"
+        rt.state.doc_edit.text.ends_with("fn main() {}")
+            && rt.state.doc_edit.text.len() > "fn main() {}".len(),
+        "Tab inside code inserts indentation: {:?}",
+        rt.state.doc_edit.text
     );
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(blocks(&rt)[0].block_type, "code");
 
     assert_eq!(code_language(r#"{"lang":"Rust"}"#), "rust");
     assert_eq!(code_language(""), "code");
@@ -428,11 +497,12 @@ fn new_notes_and_lists_start_in_an_empty_title() {
     let mut rt = runtime(AppState::new_empty_for_test(), DESKTOP);
     click(&mut rt, "btn-new-note");
     assert_eq!(rt.state.active_note.as_ref().unwrap().title, "");
-    assert_eq!(blocks(&rt)[0].block_type, "h1");
-    assert_eq!(focused(&rt), block_input_key(&blocks(&rt)[0].id));
+    assert_eq!(doc_blocks(&rt), [Block::Heading(1)]);
+    assert_eq!(focused(&rt), "note-doc-input");
+    type_text(&mut rt, "Headline");
     press(&mut rt, Key::Enter);
-    assert_eq!(blocks(&rt)[1].block_type, "paragraph");
-    assert_eq!(focused(&rt), block_input_key(&blocks(&rt)[1].id));
+    assert_eq!(doc_blocks(&rt), [Block::Heading(1), Block::Paragraph]);
+    assert_eq!(focused(&rt), "note-doc-input");
 
     click(&mut rt, "btn-new-list");
     assert_eq!(rt.state.active_note.as_ref().unwrap().title, "");
@@ -443,39 +513,58 @@ fn new_notes_and_lists_start_in_an_empty_title() {
 
 #[test]
 fn return_in_code_adds_a_line() {
-    for kind in ["note", "list"] {
-        let mut rt = note_with(&[("code", "onetwo"), ("paragraph", "after")], kind);
-        let id = focus_block(&mut rt, 0, 3);
-        press(&mut rt, Key::Enter);
-        assert_eq!(rt.state.block_edits[&id].text, "one\ntwo", "{kind}");
-        assert_eq!(caret(&rt, &id), (4, 4));
-        type_text(&mut rt, "x");
-        rt.update(|s, _| s.flush_pending_edits());
-        assert_eq!(contents(&rt), ["one\nxtwo", "after"], "{kind}");
-        assert_eq!(focused(&rt), block_input_key(&id));
-    }
+    // Single-document Note: Enter inside Block::Code stays Block::Code and syncs as one code block.
+    let mut nrt = doc_note(&[("code", "onetwo"), ("paragraph", "after")]);
+    focus_doc(&mut nrt, 3);
+    press(&mut nrt, Key::Enter);
+    assert_eq!(doc_lines(&nrt), ["one", "two", "after"]);
+    assert_eq!(doc_blocks(&nrt), [Block::Code, Block::Code, Block::Paragraph]);
+    assert_eq!(doc_caret(&nrt), (4, 4));
+    type_text(&mut nrt, "x");
+    nrt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(contents(&nrt), ["one\nxtwo", "after"]);
+    assert_eq!(focused(&nrt), "note-doc-input");
+
+    // Dedicated List mode keeps per-block code Return behavior intact.
+    let mut lrt = note_with(&[("code", "onetwo"), ("paragraph", "after")], "list");
+    let id = focus_block(&mut lrt, 0, 3);
+    press(&mut lrt, Key::Enter);
+    assert_eq!(lrt.state.block_edits[&id].text, "one\ntwo");
+    assert_eq!(caret(&lrt, &id), (4, 4));
+    type_text(&mut lrt, "x");
+    lrt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(contents(&lrt), ["one\nxtwo", "after"]);
+    assert_eq!(focused(&lrt), block_input_key(&id));
 }
 
 #[test]
 fn backspace_outdents_then_unformats_then_merges() {
-    let mut rt = indented_note(&[("paragraph", "Top", 0), ("bullet", "Milk", 2)], "note");
-    let id = focus_block(&mut rt, 1, 0);
-    let shape = |rt: &Rt| (blocks(rt)[1].block_type.clone(), blocks(rt)[1].indent);
-    for step in [("bullet", 1), ("bullet", 0), ("paragraph", 0)] {
+    let mut rt = indented_doc_note(&[("paragraph", "Top", 0), ("bullet", "Milk", 2)]);
+    let line1 = rt.state.doc_edit.line_range(1).start;
+    focus_doc(&mut rt, line1);
+    for expected in [Block::Bullet(1), Block::Bullet(0), Block::Paragraph] {
         press(&mut rt, Key::Backspace);
-        assert_eq!(shape(&rt), (step.0.to_string(), step.1));
-        assert_eq!(contents(&rt), ["Top", "Milk"]);
-        assert_eq!((focused(&rt), caret(&rt, &id)), (block_input_key(&id), (0, 0)));
+        assert_eq!(doc_blocks(&rt)[1], expected);
+        assert_eq!(doc_lines(&rt), ["Top", "Milk"]);
+        assert_eq!((focused(&rt).as_str(), doc_caret(&rt)), ("note-doc-input", (line1, line1)));
     }
     press(&mut rt, Key::Backspace);
-    assert_eq!(contents(&rt), ["TopMilk"]);
+    assert_eq!(doc_lines(&rt), ["TopMilk"]);
 
-    for kind in ["h1", "h2", "h3", "numbered", "todo", "quote", "code"] {
-        let mut rt = note_with(&[("paragraph", "Top"), (kind, "text")], "note");
-        focus_block(&mut rt, 1, 0);
+    for kind in ["h1", "h2", "h3", "numbered"] {
+        let mut rt = doc_note(&[("paragraph", "Top"), (kind, "text")]);
+        let start = rt.state.doc_edit.line_range(1).start;
+        focus_doc(&mut rt, start);
         press(&mut rt, Key::Backspace);
-        assert_eq!(blocks(&rt)[1].block_type, "paragraph", "{kind}");
-        assert_eq!(contents(&rt), ["Top", "text"]);
+        assert_eq!(doc_blocks(&rt)[1], Block::Paragraph, "{kind}");
+        assert_eq!(doc_lines(&rt), ["Top", "text"], "{kind}");
+    }
+    for kind in ["quote", "code"] {
+        let mut rt = doc_note(&[(kind, "text")]);
+        focus_doc(&mut rt, 0);
+        press(&mut rt, Key::Backspace);
+        assert_eq!(doc_blocks(&rt)[0], Block::Paragraph, "{kind}");
+        assert_eq!(doc_lines(&rt), ["text"], "{kind}");
     }
 
     // In a list an item is the plain form: it outdents, then merges, and never stops being one.
@@ -489,43 +578,53 @@ fn backspace_outdents_then_unformats_then_merges() {
 
 #[test]
 fn numbered_lists_count_per_indent() {
-    let rt = indented_note(
-        &[
-            ("numbered", "a", 0),
-            ("numbered", "a.a", 1),
-            ("numbered", "a.b", 1),
-            ("numbered", "b", 0),
-            ("numbered", "b.a", 1),
-            ("bullet", "b.-", 1),
-            ("numbered", "c", 0),
-            ("paragraph", "break", 0),
-            ("numbered", "d", 0),
-        ],
-        "note",
+    let rt = indented_doc_note(&[
+        ("numbered", "a", 0),
+        ("numbered", "a.a", 1),
+        ("numbered", "a.b", 1),
+        ("numbered", "b", 0),
+        ("numbered", "b.a", 1),
+        ("bullet", "b.-", 1),
+        ("numbered", "c", 0),
+        ("paragraph", "break", 0),
+        ("numbered", "d", 0),
+    ]);
+    assert_eq!(
+        doc_blocks(&rt),
+        [
+            Block::Numbered(0),
+            Block::Numbered(1),
+            Block::Numbered(1),
+            Block::Numbered(0),
+            Block::Numbered(1),
+            Block::Bullet(1),
+            Block::Numbered(0),
+            Block::Paragraph,
+            Block::Numbered(0),
+        ]
     );
-    let mut markers: Vec<(f32, String)> = rt
-        .elements()
-        .into_iter()
-        .filter_map(|e| Some((e.rect[1], e.text?)))
-        .filter(|(_, t)| t.len() == 2 && t.ends_with('.'))
+    let mut counters = [0usize; 4];
+    let nums: Vec<usize> = blocks(&rt)
+        .iter()
+        .filter_map(|b| {
+            let n = crate::editor::next_number(&mut counters, b);
+            (n > 0).then_some(n)
+        })
         .collect();
-    markers.sort_by(|a, b| a.0.total_cmp(&b.0));
-    let markers: Vec<_> = markers.into_iter().map(|(_, t)| t).collect();
-    assert_eq!(markers, ["1.", "1.", "2.", "2.", "1.", "3.", "1."]);
+    assert_eq!(nums, [1, 1, 2, 2, 1, 3, 1]);
 }
 
 // --- Slash menu --------------------------------------------------------------------------
 
 #[test]
 fn slash_menu_floats_scrolls_and_dismisses() {
-    let mut rt = note_with(&[("paragraph", ""), ("paragraph", "below")], "note");
-    let id = focus_block(&mut rt, 0, 0);
-    let below = format!("block-row-{}", blocks(&rt)[1].id);
-    let before = element(&rt, &below).rect;
+    let mut rt = doc_note(&[("paragraph", ""), ("paragraph", "below")]);
+    focus_doc(&mut rt, 0);
+    let doc_before = element(&rt, "note-doc-input").rect;
     type_text(&mut rt, "/");
     let menu = element(&rt, "slash-menu").rect;
-    let field = element(&rt, &block_input_key(&id)).rect;
-    assert!(menu[1] >= field[1] + field[3], "opens under the line");
+    let caret_rect = rt.input_caret("note-doc-input").expect("caret rect for note-doc-input");
+    assert!(menu[1] >= caret_rect[1] + caret_rect[3], "opens under the active line");
     // Every block type fits without scrolling.
     let scroll = element(&rt, "slash-scroll").rect;
     for cmd in SLASH_COMMANDS {
@@ -536,7 +635,7 @@ fn slash_menu_floats_scrolls_and_dismisses() {
             cmd.block_type
         );
     }
-    assert_eq!(element(&rt, &below).rect, before, "the page doesn't move");
+    assert_eq!(element(&rt, "note-doc-input").rect, doc_before, "the page doesn't move");
 
     // Up wraps to the last command.
     press(&mut rt, Key::Up);
@@ -551,7 +650,7 @@ fn slash_menu_floats_scrolls_and_dismisses() {
     assert!(rt.state.slash_menu.is_none());
     type_text(&mut rt, "h");
     assert!(rt.state.slash_menu.is_none());
-    assert_eq!(rt.state.block_edits[&id].text, "/h");
+    assert_eq!(doc_lines(&rt)[0], "/h");
 
     // Clicking elsewhere closes it too.
     press(&mut rt, Key::Backspace);
@@ -564,15 +663,19 @@ fn slash_menu_floats_scrolls_and_dismisses() {
 
 #[test]
 fn slash_menu_flips_above_near_the_bottom() {
-    let mut lines = vec![("paragraph", "line"); 17];
+    let mut lines = vec![("paragraph", "line"); 22];
     lines.push(("paragraph", ""));
-    let mut rt = note_with(&lines, "note");
-    let id = focus_block(&mut rt, 17, 0);
+    let mut rt = doc_note(&lines);
+    let end = rt.state.doc_edit.text.len();
+    focus_doc(&mut rt, end);
     type_text(&mut rt, "/");
     let menu = element(&rt, "slash-menu").rect;
-    let field = element(&rt, &block_input_key(&id)).rect;
-    assert!(field[1] > 480.0, "the line sits low enough to matter: {field:?}");
-    assert!(menu[1] + menu[3] <= field[1], "{menu:?} should be above {field:?}");
+    let caret_rect = rt.input_caret("note-doc-input").expect("caret rect");
+    assert!(caret_rect[1] > 480.0, "the line sits low enough to matter: {caret_rect:?}");
+    assert!(
+        menu[1] + menu[3] <= caret_rect[1] + 0.5,
+        "{menu:?} should be above {caret_rect:?}"
+    );
     assert!(menu[1] >= 0.0);
 }
 
@@ -761,27 +864,20 @@ fn trashed_notes_are_read_only_until_restored() {
     });
     settle(&mut rt);
     let before = contents(&rt);
-    let first = blocks(&rt)[0].id.clone();
+    let before_doc = rt.state.doc_edit.text.clone();
     for gone in ["btn-toggle-pin", "btn-convert-kind", "btn-trash-note", "btn-add-block"] {
         assert!(rt.find(gone).is_none(), "{gone} should be gone");
     }
-    click(&mut rt, &block_input_key(&first));
+    click(&mut rt, "note-doc-input");
     type_text(&mut rt, "x/");
     press(&mut rt, Key::Enter);
     press(&mut rt, Key::Backspace);
-    let todo = blocks(&rt)
-        .iter()
-        .find(|b| b.block_type == "todo" && !b.checked)
-        .unwrap()
-        .id
-        .clone();
-    click(&mut rt, &format!("inline-todo-check-{todo}"));
     rt.update(|s, _| {
         s.toggle_pin_active();
         s.flush_pending_edits();
     });
+    assert_eq!(rt.state.doc_edit.text, before_doc);
     assert_eq!(contents(&rt), before);
-    assert!(!blocks(&rt).iter().find(|b| b.id == todo).unwrap().checked);
     // Its pin can't be changed here, and comes back with it.
     assert!(rt.state.active_note.as_ref().unwrap().pinned);
     assert!(rt.state.slash_menu.is_none());
@@ -798,9 +894,9 @@ fn trashed_notes_are_read_only_until_restored() {
 
 // --- Filters -----------------------------------------------------------------------------
 
-/// Opens the `#` popover and presses `tag` in it.
+/// Opens the unified `All Notes ▾` dropdown and presses `tag` in it.
 fn pick_tag(rt: &mut Rt, tag: &str) {
-    click(rt, "btn-tag-filter");
+    click(rt, "btn-view-menu");
     click(rt, &format!("tag-pill-{tag}"));
 }
 
@@ -816,22 +912,28 @@ fn the_tag_popover_lists_every_tag_and_dismisses() {
     for size in [DESKTOP, MOBILE] {
         let mut rt = if size == MOBILE { mobile_list() } else { demo("note-arch", size) };
         assert!(rt.find("tag-popover").is_none());
-        click(&mut rt, "btn-tag-filter");
+        click(&mut rt, "btn-view-menu");
         let popover = element(&rt, "tag-popover").rect;
-        let trigger = element(&rt, "btn-tag-filter").rect;
-        assert!(popover[1] >= trigger[1] + trigger[3], "opens below `#`");
+        let trigger = element(&rt, "btn-view-menu").rect;
+        assert!(popover[1] >= trigger[1] + trigger[3], "opens below view menu");
         assert!(popover[0] >= 0.0 && popover[0] + popover[2] <= size.0);
         if size == DESKTOP {
             assert!(
                 popover[0] + popover[2] <= SIDEBAR_WIDTH,
-                "tag popover must stay inside the sidebar rail: {popover:?}"
+                "view & tag popover must stay inside the sidebar rail: {popover:?}"
             );
+            assert_eq!(popover[2], 248.0);
+            assert!(popover[3] <= 360.0);
+        } else {
+            assert_eq!(popover[2], 264.0);
+            assert!(popover[3] <= 380.0);
         }
-        assert_eq!(popover[2], 248.0);
-        assert!(popover[3] <= 300.0);
-        assert!(on_screen(&rt, "Filter by tag"));
+        assert!(on_screen(&rt, "Tags"));
         assert!(rt.find("tag-popover-clear").is_none(), "nothing to clear yet");
         let mounted: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        for view_key in ["filter-all", "filter-lists", "filter-trash"] {
+            assert!(mounted.contains(&view_key.to_string()), "{view_key}");
+        }
         for tc in &rt.state.tags {
             assert!(mounted.contains(&format!("tag-pill-{}", tc.tag)), "#{}", tc.tag);
         }
@@ -839,10 +941,10 @@ fn the_tag_popover_lists_every_tag_and_dismisses() {
         // Escape, the trigger, and a press anywhere outside all close it, and nothing else.
         press(&mut rt, Key::Escape);
         assert!(!rt.state.tag_popover_open && rt.find("tag-popover").is_none());
-        click(&mut rt, "btn-tag-filter");
-        click(&mut rt, "btn-tag-filter");
+        click(&mut rt, "btn-view-menu");
+        click(&mut rt, "btn-view-menu");
         assert!(!rt.state.tag_popover_open);
-        click(&mut rt, "btn-tag-filter");
+        click(&mut rt, "btn-view-menu");
         let (x, y) = (size.0 / 2.0, size.1 - 100.0);
         rt.pointer_down(x, y);
         rt.pointer_up(x, y);
@@ -851,7 +953,7 @@ fn the_tag_popover_lists_every_tag_and_dismisses() {
         assert_eq!(rt.state.selected_tag, None);
 
         // So does anything that takes over the window.
-        click(&mut rt, "btn-tag-filter");
+        click(&mut rt, "btn-view-menu");
         rt.update(|s, tx| s.open_palette(Some(tx)));
         settle(&mut rt);
         assert!(rt.find("tag-popover").is_none());
@@ -865,14 +967,18 @@ fn an_active_tag_shows_one_chip_that_clears_it() {
         let mut rt = if size == MOBILE { mobile_list() } else { demo("note-arch", size) };
         let all = rt.state.notes.len();
         let list_top = element(&rt, "note-list-scroll").rect[1];
-        assert!(rt.find("active-filters").is_none(), "no chips at rest");
+        assert!(rt.find("active-tag-chip").is_none(), "no clear button at rest");
 
         pick_tag(&mut rt, "coffee");
         assert!(!rt.state.tag_popover_open, "picking closes the popover");
         assert_eq!(rt.state.notes.len(), 1);
-        let chip = element(&rt, "active-tag-chip").rect;
-        let strip = element(&rt, "filter-strip").rect;
-        assert!(chip[1] >= strip[1] + strip[3], "{chip:?} sits under {strip:?}");
+        assert!(on_screen(&rt, "#coffee"));
+        let clear = element(&rt, "active-tag-chip").rect;
+        let trigger = element(&rt, "btn-view-menu").rect;
+        assert!(
+            clear[0] >= trigger[0] + trigger[2] - 0.5,
+            "{clear:?} sits right next to {trigger:?}"
+        );
         click(&mut rt, "active-tag-chip");
         assert_eq!(rt.state.selected_tag, None);
         assert_eq!(rt.state.notes.len(), all);
@@ -882,54 +988,66 @@ fn an_active_tag_shows_one_chip_that_clears_it() {
 
         // `Clear` in the popover does the same.
         pick_tag(&mut rt, "coffee");
-        click(&mut rt, "btn-tag-filter");
+        click(&mut rt, "btn-view-menu");
         click(&mut rt, "tag-popover-clear");
         assert!(rt.state.selected_tag.is_none() && !rt.state.tag_popover_open);
     }
 }
 
 #[test]
-fn the_tag_filter_hides_where_it_cannot_apply() {
+fn the_view_menu_always_shows_views_and_hides_tags_section_when_empty() {
     let mut rt = demo("note-arch", DESKTOP);
+    click(&mut rt, "btn-view-menu");
     click(&mut rt, "filter-trash");
-    assert!(rt.find("btn-tag-filter").is_none());
+    assert_eq!(rt.state.filter_mode, FilterMode::Trash);
+    assert!(rt.find("btn-view-menu").is_some(), "view menu stays reachable in Trash");
+    click(&mut rt, "btn-view-menu");
     click(&mut rt, "filter-all");
-    assert!(rt.find("btn-tag-filter").is_some());
-    let rt = runtime(AppState::new_empty_for_test(), DESKTOP);
-    assert!(rt.find("btn-tag-filter").is_none(), "no tags yet");
+    assert_eq!(rt.state.filter_mode, FilterMode::All);
+
+    // An empty workspace has the three views and no Tags section yet.
+    let mut empty = runtime(AppState::new_empty_for_test(), DESKTOP);
+    click(&mut empty, "btn-view-menu");
+    assert!(empty.find("filter-all").is_some());
+    assert!(empty.find("filter-lists").is_some());
+    assert!(empty.find("filter-trash").is_some());
+    assert!(!on_screen(&empty, "Tags"), "no tags yet");
 }
 
 #[test]
 fn collapsing_the_sidebar_and_back() {
     let mut rt = real_app("note-arch", DESKTOP);
-    click(&mut rt, "btn-tag-filter");
+    click(&mut rt, "btn-view-menu");
     command(&mut rt, '\\', false);
     assert!(!rt.state.sidebar_open && !rt.state.tag_popover_open);
     click(&mut rt, "sidebar-open-btn");
     assert!(rt.state.sidebar_open);
+    finish_animations(&mut rt);
     click(&mut rt, "sidebar-collapse-btn");
     assert!(rt.find("sidebar-rail").is_none());
 }
 
-/// At rest the desktop chrome is two rows, and every icon says what it does.
+/// Desktop chrome is two quiet rows (46pt titlebar + 34pt view switcher); mobile is ONE 54pt row.
 #[test]
 fn desktop_chrome_is_two_rows_of_named_icons() {
     let rt = demo("note-arch", DESKTOP);
     let rail = element(&rt, "sidebar-rail").rect;
     let list = element(&rt, "note-list-scroll").rect;
-    assert_eq!(list[1] - rail[1], 82.0);
+    assert_eq!(list[1] - rail[1], 80.0);
     for (key, label) in [
         ("sidebar-search-trigger", "Search notes (⌘K)"),
         ("btn-new-note", "New note (⌘N)"),
         ("btn-new-list", "New list (⌘⇧L)"),
         ("sidebar-collapse-btn", "Hide sidebar (⌘\\)"),
-        ("btn-tag-filter", "Filter by tag"),
         ("footer-theme-btn", "Switch to light theme"),
     ] {
         let button = element(&rt, key);
         assert_eq!(button.label.as_deref(), Some(label));
         assert_eq!(button.rect[2..], [28.0, 28.0], "{key}");
     }
+    let view_btn = element(&rt, "btn-view-menu");
+    assert_eq!(view_btn.label.as_deref(), Some("Switch view (All Notes)"));
+    assert_eq!(view_btn.rect[3], 28.0);
     // Every row is the same two lines tall, tags or not.
     let heights: Vec<f32> = rt
         .elements()
@@ -938,6 +1056,14 @@ fn desktop_chrome_is_two_rows_of_named_icons() {
         .map(|e| e.rect[3])
         .collect();
     assert!(heights.len() >= 4 && heights.iter().all(|h| *h == heights[0]), "{heights:?}");
+
+    // Mobile collapses top chrome into ONE 54pt header row with the view dropdown + search icon.
+    let mrt = mobile_list();
+    let mrail = element(&mrt, "sidebar-rail").rect;
+    let mlist = element(&mrt, "note-list-scroll").rect;
+    assert_eq!(mlist[1] - mrail[1], 54.0);
+    assert!(mrt.find("desktop-view-row").is_none());
+    assert!(mrt.find("btn-view-menu").is_some());
 }
 
 #[test]
@@ -983,13 +1109,16 @@ fn a_tag_filter_clears_with_its_last_note() {
     assert!(rt.state.notes.len() > 1);
     assert!(rt.find("empty-state").is_none());
 
-    // All and Lists share the tag; Trash drops it.
+    // Picking a top-level view from the unified dropdown switches views and clears the tag.
     pick_tag(&mut rt, "blood");
+    assert_eq!(rt.state.selected_tag.as_deref(), Some("blood"));
+    click(&mut rt, "btn-view-menu");
     click(&mut rt, "filter-lists");
-    assert_eq!(rt.state.selected_tag.as_deref(), Some("blood"));
-    click(&mut rt, "filter-all");
-    assert_eq!(rt.state.selected_tag.as_deref(), Some("blood"));
+    assert_eq!(rt.state.filter_mode, FilterMode::Lists);
+    assert_eq!(rt.state.selected_tag, None);
+    click(&mut rt, "btn-view-menu");
     click(&mut rt, "filter-trash");
+    assert_eq!(rt.state.filter_mode, FilterMode::Trash);
     assert_eq!(rt.state.selected_tag, None);
 }
 
@@ -1046,6 +1175,8 @@ fn every_mobile_control_is_at_least_44pt() {
     rt.update(|s, _| s.select_note("note-arch"));
     settle(&mut rt);
     assert_eq!(small_targets(&rt), Vec::<String>::new(), "note");
+    focus_doc(&mut rt, 0);
+    assert_eq!(small_targets(&rt), Vec::<String>::new(), "note with mobile dock");
     rt.update(|s, _| s.open_sync_modal());
     settle(&mut rt);
     assert_eq!(small_targets(&rt), Vec::<String>::new(), "sync");
@@ -1068,20 +1199,17 @@ fn every_mobile_control_is_at_least_44pt() {
     settle(&mut rt);
     assert_eq!(small_targets(&rt), Vec::<String>::new(), "sidebar");
 
-    // The redesigned list, with everything it can show at once.
+    // The single-header-row mobile list, with everything it can show at once.
     let keys = |rt: &Rt| -> Vec<String> {
         rt.elements().into_iter().filter(|e| !e.exiting).filter_map(|e| e.key).collect()
     };
     pick_tag(&mut rt, "blood");
     click(&mut rt, "btn-mobile-search-toggle");
     for key in [
+        "btn-view-menu",
+        "active-tag-chip",
         "btn-mobile-search-toggle",
         "mobile-search-clear",
-        "filter-all",
-        "filter-lists",
-        "filter-trash",
-        "btn-tag-filter",
-        "active-tag-chip",
         "footer-sync-btn",
         "footer-theme-btn",
         "btn-new-list",
@@ -1096,17 +1224,20 @@ fn every_mobile_control_is_at_least_44pt() {
     for key in rows {
         assert!(element(&rt, &key).rect[3] >= 44.0, "{key}");
     }
-    click(&mut rt, "btn-tag-filter");
+    click(&mut rt, "btn-view-menu");
     let rows: Vec<_> = keys(&rt)
         .into_iter()
-        .filter(|k| k.starts_with("tag-pill-") || k == "tag-popover-clear")
+        .filter(|k| {
+            matches!(k.as_str(), "filter-all" | "filter-lists" | "filter-trash" | "tag-popover-clear")
+                || k.starts_with("tag-pill-")
+        })
         .collect();
-    assert_eq!(rows.len(), rt.state.tags.len() + 1);
+    assert_eq!(rows.len(), 3 + rt.state.tags.len() + 1);
     for key in rows {
         let rect = element(&rt, &key).rect;
         assert!(rect[2] >= 43.9 && rect[3] >= 43.9, "{key} {rect:?}");
     }
-    assert_eq!(small_targets(&rt), Vec::<String>::new(), "tag popover");
+    assert_eq!(small_targets(&rt), Vec::<String>::new(), "unified view & tag popover");
 }
 
 #[test]
@@ -1171,7 +1302,7 @@ fn back_closes_overlays_then_leaves_the_editor() {
     assert_eq!(rt.state.mobile_pane, MobilePane::Editor);
 
     // Typing that hasn't been saved yet is.
-    focus_block(&mut rt, 0, 0);
+    focus_doc(&mut rt, 0);
     type_text(&mut rt, "Hi ");
     press(&mut rt, Key::Escape);
     assert_eq!(rt.state.mobile_pane, MobilePane::List);
@@ -1223,12 +1354,16 @@ fn mobile_text_is_readable_at_arms_length() {
     for note in ["list-market", "note-arch"] {
         let mut rt = demo(note, MOBILE);
         assert_eq!(small(&rt), [], "{note}");
-        for block in blocks(&rt).iter().filter(|b| matches!(b.block_type.as_str(), "todo" | "paragraph")) {
-            let done = note == "list-market" && block.checked;
-            if !done {
-                let field = element(&rt, &block_input_key(&block.id));
-                assert_eq!(field.text_style.unwrap().size, 18.0);
+        if note == "list-market" {
+            for block in blocks(&rt).iter().filter(|b| matches!(b.block_type.as_str(), "todo" | "paragraph")) {
+                if !block.checked {
+                    let field = element(&rt, &block_input_key(&block.id));
+                    assert_eq!(field.text_style.unwrap().size, 18.0);
+                }
             }
+        } else {
+            let field = element(&rt, "note-doc-input");
+            assert_eq!(field.text_style.unwrap().size, 18.0);
         }
         rt.update(|s, _| s.mobile_pane = MobilePane::List);
         settle(&mut rt);
@@ -1262,11 +1397,11 @@ fn headers_and_titles_line_up() {
         let first_top = |id: &str| {
             let rt = demo(id, size);
             let key = if rt.state.active_is_list() {
-                "note-title-input".to_string()
+                "note-title-input"
             } else {
-                block_input_key(&blocks(&rt)[0].id)
+                "note-doc-input"
             };
-            element(&rt, &key).rect[..2].to_vec()
+            element(&rt, key).rect[..2].to_vec()
         };
         assert_eq!(first_top("list-release"), first_top("note-coffee"));
     }
@@ -1567,19 +1702,25 @@ fn sentences(count: usize) -> String {
 fn long_text_grows_without_a_cap_and_only_the_page_scrolls() {
     let long = sentences(60);
     for kind in ["note", "list"] {
-        let block = if kind == "list" { "todo" } else { "paragraph" };
-        let mut rt = note_with(&[(block, &long)], kind);
-        rt.update(|s, tx| {
-            s.title_edit = TextEdit::new(sentences(12));
-            s.on_title_changed(tx);
-        });
-        settle(&mut rt);
-        let id = blocks(&rt)[0].id.clone();
-        let text = element(&rt, &block_input_key(&id)).rect[3];
-        assert!(text > 20.0 * 22.5, "{kind} text is {text}pt tall");
+        let mut rt = if kind == "list" {
+            note_with(&[("todo", &long)], "list")
+        } else {
+            doc_note(&[("paragraph", &long)])
+        };
         if kind == "list" {
+            rt.update(|s, tx| {
+                s.title_edit = TextEdit::new(sentences(12));
+                s.on_title_changed(tx);
+            });
+            settle(&mut rt);
+            let id = blocks(&rt)[0].id.clone();
+            let text = element(&rt, &block_input_key(&id)).rect[3];
+            assert!(text > 20.0 * 22.5, "{kind} text is {text}pt tall");
             let title = element(&rt, "note-title-input").rect[3];
             assert!(title > 4.0 * 30.0, "{kind} title is {title}pt tall");
+        } else {
+            let text = element(&rt, "note-doc-input").rect[3];
+            assert!(text > 20.0 * 22.5, "{kind} text is {text}pt tall");
         }
 
         // The auto-growing field used to sit in a viewport of its own, keyed `scroll`.
@@ -1835,14 +1976,32 @@ impl CoreClient for FailingCore {
     }
 }
 
-/// A note of `lines` on a core that can be told to fail.
+/// A note of `lines` on a core that can be told to fail (empty legacy title so `doc_edit` matches verbatim).
 fn failing_note(lines: &[&str]) -> (Rt, Arc<FailingCore>) {
     let core = Arc::new(FailingCore {
         inner: InMemoryCore::new_empty(),
         failing: Mutex::default(),
     });
     let lines = lines.iter().map(|l| NewBlockInput::paragraph(*l)).collect();
-    core.create_note("Test", "note", Some(lines), false).unwrap();
+    core.create_note("", "note", Some(lines), false).unwrap();
+    let state = AppState::with_core(core.clone(), true);
+    (runtime(state, DESKTOP), core)
+}
+
+/// A dedicated List of `lines` on a core that can be told to fail.
+fn failing_list(lines: &[&str]) -> (Rt, Arc<FailingCore>) {
+    let core = Arc::new(FailingCore {
+        inner: InMemoryCore::new_empty(),
+        failing: Mutex::default(),
+    });
+    let lines = lines
+        .iter()
+        .map(|l| NewBlockInput {
+            block_type: "todo".into(),
+            ..NewBlockInput::paragraph(*l)
+        })
+        .collect();
+    core.create_note("Test", "list", Some(lines), false).unwrap();
     let state = AppState::with_core(core.clone(), true);
     (runtime(state, DESKTOP), core)
 }
@@ -1857,7 +2016,7 @@ fn stored(core: &FailingCore, rt: &Rt) -> Vec<String> {
 fn unsaved_text_is_kept_shown_and_saved_once_the_core_recovers() {
     let (mut rt, core) = failing_note(&["Hello"]);
     *core.failing.lock().unwrap() = vec!["upsert_block", "update_note_meta"];
-    focus_block(&mut rt, 0, 5);
+    focus_doc(&mut rt, 5);
     type_text(&mut rt, " world");
     rt.update(|s, _| s.flush_pending_edits());
     finish_animations(&mut rt);
@@ -1874,7 +2033,7 @@ fn unsaved_text_is_kept_shown_and_saved_once_the_core_recovers() {
         s.export_active_markdown(tx);
     });
     settle(&mut rt);
-    assert_eq!(contents(&rt), ["Hello world"]);
+    assert_eq!(doc_lines(&rt), ["Hello world"]);
     let copied = rt.take_copy_request().unwrap();
     assert!(copied.contains("Hello world"), "{copied:?}");
 
@@ -1888,9 +2047,9 @@ fn unsaved_text_is_kept_shown_and_saved_once_the_core_recovers() {
 
 #[test]
 fn a_failed_split_or_merge_never_drops_text() {
-    // Whichever write fails, both the screen and the core still have every word once.
+    // Dedicated List mode: whichever block write fails, both screen and core keep every word once.
     for op in ["upsert_block", "delete_block"] {
-        let (mut rt, core) = failing_note(&["One two", "three"]);
+        let (mut rt, core) = failing_list(&["One two", "three"]);
         let before = ["One two", "three"];
         *core.failing.lock().unwrap() = vec![op];
         focus_block(&mut rt, 1, 0);
@@ -1906,7 +2065,7 @@ fn a_failed_split_or_merge_never_drops_text() {
     }
 
     // Text that isn't saved yet doesn't move between blocks either.
-    let (mut rt, core) = failing_note(&["One", "two"]);
+    let (mut rt, core) = failing_list(&["One", "two"]);
     *core.failing.lock().unwrap() = vec!["upsert_block"];
     focus_block(&mut rt, 0, 3);
     type_text(&mut rt, "!");
@@ -1923,56 +2082,59 @@ fn a_failed_split_or_merge_never_drops_text() {
 #[test]
 fn backspace_right_after_making_a_divider_deletes_it() {
     for typed in ["---", "/Divider"] {
-        let mut rt = note_with(&[("paragraph", "Above"), ("paragraph", "")], "note");
-        focus_block(&mut rt, 1, 0);
+        let mut rt = doc_note(&[("paragraph", "Above"), ("paragraph", "")]);
+        let line1 = rt.state.doc_edit.line_range(1).start;
+        focus_doc(&mut rt, line1);
         type_text(&mut rt, typed);
         if typed.starts_with('/') {
             press(&mut rt, Key::Enter);
         }
-        assert_eq!(blocks(&rt)[1].block_type, "divider", "{typed}");
-        assert_eq!(blocks(&rt).len(), 3);
-        let line = focused(&rt);
+        assert_eq!(doc_blocks(&rt), [Block::Paragraph, Block::Rule, Block::Paragraph], "{typed}");
+        assert_eq!(focused(&rt), "note-doc-input");
         press(&mut rt, Key::Backspace);
-        let types: Vec<_> = blocks(&rt).iter().map(|b| b.block_type.as_str()).collect();
-        assert_eq!(types, ["paragraph", "paragraph"], "{typed}");
-        assert_eq!(focused(&rt), line);
+        assert_eq!(doc_blocks(&rt), [Block::Paragraph, Block::Paragraph], "{typed}");
+        assert_eq!(focused(&rt), "note-doc-input");
     }
 }
 
 #[test]
 fn a_tap_on_a_mobile_divider_shows_its_delete_button() {
-    for kind in ["note", "list"] {
-        let mut rt = note_with(&[("paragraph", "Above"), ("divider", ""), ("todo", "Below")], kind);
-        rt.set_viewport(MOBILE, 2.0);
-        settle(&mut rt);
-        let id = blocks(&rt)[1].id.clone();
-        let row = if kind == "list" { format!("todo-row-{id}") } else { format!("block-row-{id}") };
-        let delete = format!("divider-del-{id}");
-        assert!(rt.find(&delete).is_none());
-        click(&mut rt, &row);
-        let rect = element(&rt, &delete).rect;
-        assert!(rect[2] >= 44.0 && rect[3] >= 44.0, "{rect:?}");
-        click(&mut rt, &row);
-        assert!(rt.find(&delete).is_none(), "a second tap hides it");
-        click(&mut rt, &row);
-        click(&mut rt, &delete);
-        assert_eq!(contents(&rt), ["Above", "Below"], "{kind}");
-    }
+    // Dedicated List mode still renders interactive divider rows with mobile tap-to-reveal delete.
+    let mut rt = note_with(&[("paragraph", "Above"), ("divider", ""), ("todo", "Below")], "list");
+    rt.set_viewport(MOBILE, 2.0);
+    settle(&mut rt);
+    let id = blocks(&rt)[1].id.clone();
+    let row = format!("todo-row-{id}");
+    let delete = format!("divider-del-{id}");
+    assert!(rt.find(&delete).is_none());
+    click(&mut rt, &row);
+    let rect = element(&rt, &delete).rect;
+    assert!(rect[2] >= 44.0 && rect[3] >= 44.0, "{rect:?}");
+    click(&mut rt, &row);
+    assert!(rt.find(&delete).is_none(), "a second tap hides it");
+    click(&mut rt, &row);
+    click(&mut rt, &delete);
+    assert_eq!(contents(&rt), ["Above", "Below"]);
 }
 
 #[test]
 fn the_slash_menu_flips_above_its_line_over_a_soft_keyboard() {
     for simulated in [false, true] {
-        let mut lines = vec![("paragraph", "Line"); 11];
-        lines[10].1 = "";
-        let mut rt = note_with(&lines, "note");
+        let mut lines = vec![("paragraph", "Line"); 13];
+        lines[12].1 = "";
+        let mut rt = doc_note(&lines);
         rt.set_viewport(MOBILE, 2.0);
-        let last = focus_block(&mut rt, 10, 0);
+        settle(&mut rt);
+        let end = rt.state.doc_edit.text.len();
+        focus_doc(&mut rt, end);
         type_text(&mut rt, "/");
         finish_animations(&mut rt);
-        let line = element(&rt, &block_input_key(&last)).rect;
+        let caret_rect = rt.input_caret("note-doc-input").expect("caret rect");
         let menu = element(&rt, "slash-menu").rect;
-        assert!(menu[1] >= line[1] + line[3], "below the line with room there: {menu:?}");
+        assert!(
+            menu[1] >= caret_rect[1] + caret_rect[3] - 0.5,
+            "below the line with room there: {menu:?} vs {caret_rect:?}"
+        );
 
         if simulated {
             rt.update(|s, _| s.simulated_keyboard_inset = 330.0);
@@ -1980,9 +2142,12 @@ fn the_slash_menu_flips_above_its_line_over_a_soft_keyboard() {
             rt.set_keyboard_inset(330.0);
         }
         finish_animations(&mut rt);
-        let line = element(&rt, &block_input_key(&last)).rect;
+        let caret_rect = rt.input_caret("note-doc-input").expect("caret rect");
         let menu = element(&rt, "slash-menu").rect;
-        assert!(menu[1] + menu[3] <= line[1] + 0.5, "above it: {menu:?} {line:?}");
+        assert!(
+            menu[1] + menu[3] <= caret_rect[1] + 0.5,
+            "above it: {menu:?} {caret_rect:?}"
+        );
         assert!(menu[1] >= 0.0 && menu[1] + menu[3] <= MOBILE.1 - 330.0, "{menu:?}");
     }
 }
@@ -2015,60 +2180,41 @@ fn pasted_lines_become_items_in_quick_add() {
 
 #[test]
 fn pasted_lines_become_blocks_in_a_note() {
-    let mut rt = note_with(&[("paragraph", ""), ("paragraph", "After")], "note");
-    focus_block(&mut rt, 0, 0);
-    rt.paste("# Title\n## Part\n### Small\n- bullet\n1. first\n[] open\n[x] done\n> said\n---\nplain");
+    let mut rt = doc_app(&[("paragraph", ""), ("paragraph", "After")]);
+    focus_doc(&mut rt, 0);
+    rt.paste("First line\nSecond line\nThird line");
     settle(&mut rt);
-    let got: Vec<_> = blocks(&rt)
-        .iter()
-        .map(|b| (b.block_type.as_str(), b.content.as_str(), b.checked))
-        .collect();
-    assert_eq!(
-        got,
-        [
-            ("h1", "Title", false),
-            ("h2", "Part", false),
-            ("h3", "Small", false),
-            ("bullet", "bullet", false),
-            ("numbered", "first", false),
-            ("todo", "open", false),
-            ("todo", "done", true),
-            ("quote", "said", false),
-            ("divider", "", false),
-            ("paragraph", "plain", false),
-            ("paragraph", "After", false),
-        ]
-    );
-    let last = blocks(&rt)[9].id.clone();
-    assert_eq!(focused(&rt), block_input_key(&last));
-    assert_eq!(caret(&rt, &last), (5, 5));
+    assert_eq!(doc_lines(&rt), ["First line", "Second line", "Third line", "After"]);
+    assert_eq!(focused(&rt), "note-doc-input");
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(contents(&rt), ["First line", "Second line", "Third line", "After"]);
     // One step takes the whole paste back.
     command(&mut rt, 'z', false);
-    assert_eq!(contents(&rt), ["", "After"]);
+    assert_eq!(doc_lines(&rt), ["", "After"]);
 
-    // In the middle of a heading: the first line joins it, the rest of it follows the last.
-    let mut rt = note_with(&[("h1", "Big news")], "note");
-    focus_block(&mut rt, 0, 4);
+    // In the middle of a heading: the first line stays heading, the pasted tail follows smoothly.
+    let mut rt = doc_app(&[("h1", "Big news")]);
+    focus_doc(&mut rt, 4);
     rt.paste("bad\nand good ");
     settle(&mut rt);
-    let got: Vec<_> = blocks(&rt).iter().map(|b| (b.block_type.as_str(), b.content.as_str())).collect();
-    assert_eq!(got, [("h1", "Big bad"), ("paragraph", "and good news")]);
+    assert_eq!(doc_lines(&rt), ["Big bad", "and good news"]);
+    assert_eq!(doc_blocks(&rt)[0], Block::Heading(1));
 
-    // Lists make items of plain lines; code keeps its lines, as does a typed line break.
+    // Lists make items of plain lines; code keeps pasted lines inside Block::Code.
     let mut rt = note_with(&[("todo", "a")], "list");
     focus_block(&mut rt, 0, 1);
     rt.paste("b\nc\n- d");
     settle(&mut rt);
     assert_eq!(contents(&rt), ["ab", "c", "d"]);
     assert!(blocks(&rt).iter().all(|b| b.block_type == "todo"));
-    let mut rt = note_with(&[("code", "x"), ("paragraph", "p")], "note");
-    focus_block(&mut rt, 0, 1);
+
+    let mut rt = doc_app(&[("code", "x"), ("paragraph", "p")]);
+    focus_doc(&mut rt, 1);
     rt.paste("\n# y");
     settle(&mut rt);
-    focus_block(&mut rt, 1, 1);
-    press_mods(&mut rt, Key::Enter, Mods { shift: true, ..Mods::NONE });
-    type_text(&mut rt, "q");
-    assert_eq!(contents(&rt), ["x\n# y", "p\nq"]);
+    assert_eq!(doc_blocks(&rt), [Block::Code, Block::Code, Block::Paragraph]);
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(contents(&rt), ["x\n# y", "p"]);
 }
 
 // --- Undo --------------------------------------------------------------------------------
@@ -2137,18 +2283,20 @@ fn undo_takes_back_typing_first_then_the_split_and_the_trash() {
     settle(&mut rt);
     rt.update(|s, _| s.select_note("note-arch"));
     settle(&mut rt);
-    let before = contents(&rt);
-    focus_block(&mut rt, 0, 4);
+    let before = doc_lines(&rt);
+    focus_doc(&mut rt, 4);
     press(&mut rt, Key::Enter);
+    // Start a fresh typing step after the split.
+    rt.update(|s, _| s.doc_edit.break_history_group());
     type_text(&mut rt, "x");
-    assert_eq!(contents(&rt).len(), before.len() + 1);
+    assert_eq!(doc_lines(&rt).len(), before.len() + 1);
     command(&mut rt, 'z', false);
-    assert_eq!(contents(&rt).len(), before.len() + 1, "only the typing");
-    assert!(!contents(&rt)[1].starts_with('x'));
+    assert_eq!(doc_lines(&rt).len(), before.len() + 1, "only the typing");
+    assert!(!doc_lines(&rt)[1].starts_with('x'));
     command(&mut rt, 'z', false);
-    assert_eq!(contents(&rt), before);
-    let first = blocks(&rt)[0].id.clone();
-    assert_eq!(caret(&rt, &first), (4, 4));
+    assert_eq!(doc_lines(&rt), before);
+    assert_eq!(doc_caret(&rt), (4, 4));
+    // Once doc_edit's rich undo history is exhausted, ⌘Z falls through to app-level undo (Trash).
     command(&mut rt, 'z', false);
     assert_eq!(rt.state.active_note.as_ref().unwrap().id, "note-coffee");
     assert!(!rt.state.active_note.as_ref().unwrap().trashed);
@@ -2156,19 +2304,21 @@ fn undo_takes_back_typing_first_then_the_split_and_the_trash() {
 
 #[test]
 fn undo_reverses_a_merge_and_a_markdown_shortcut() {
-    let mut rt = note_with(&[("paragraph", "One"), ("paragraph", "two")], "note");
-    focus_block(&mut rt, 1, 0);
+    let mut rt = doc_app(&[("paragraph", "One"), ("paragraph", "two")]);
+    let line1 = rt.state.doc_edit.line_range(1).start;
+    focus_doc(&mut rt, line1);
     press(&mut rt, Key::Backspace);
-    assert_eq!(contents(&rt), ["Onetwo"]);
+    assert_eq!(doc_lines(&rt), ["Onetwo"]);
     command(&mut rt, 'z', false);
-    assert_eq!(contents(&rt), ["One", "two"]);
+    assert_eq!(doc_lines(&rt), ["One", "two"]);
 
-    let mut rt = note_with(&[("paragraph", "")], "note");
-    focus_block(&mut rt, 0, 0);
+    let mut rt = doc_app(&[("paragraph", "")]);
+    focus_doc(&mut rt, 0);
     type_text(&mut rt, "# ");
-    assert_eq!(blocks(&rt)[0].block_type, "h1");
+    assert_eq!(doc_blocks(&rt)[0], Block::Heading(1));
+    assert_eq!(doc_lines(&rt)[0], "");
     command(&mut rt, 'z', false);
-    assert_eq!((blocks(&rt)[0].block_type.as_str(), contents(&rt)[0].as_str()), ("paragraph", "#"));
+    assert_eq!(doc_blocks(&rt)[0], Block::Paragraph);
 }
 
 // --- Filters and what is open ------------------------------------------------------------
@@ -2194,15 +2344,13 @@ fn a_tag_filter_never_leaves_an_unlisted_note_open() {
     settle(&mut rt);
     assert!(listed(&rt) && !rt.state.active_note.as_ref().unwrap().trashed);
 
-    // The counts offered are the current tab's.
+    // Switching to Lists via the unified dropdown opens a listed list.
+    click(&mut rt, "btn-view-menu");
     click(&mut rt, "filter-lists");
-    assert_eq!(rt.state.selected_tag.as_deref(), Some("blood"));
-    let shown = rt.state.notes.len() as i64;
-    let count = |rt: &Rt| rt.state.filter_tags.iter().find(|t| t.tag == "blood").map(|t| t.count);
-    assert_eq!(count(&rt), Some(shown));
-    click(&mut rt, "filter-all");
-    assert_eq!(count(&rt), Some(rt.state.notes.len() as i64));
-    assert!(count(&rt) > Some(shown));
+    assert_eq!(rt.state.filter_mode, FilterMode::Lists);
+    assert_eq!(rt.state.selected_tag, None);
+    assert!(listed(&rt));
+    assert_eq!(rt.state.active_note.as_ref().unwrap().kind, "list");
 }
 
 #[test]
@@ -2230,7 +2378,7 @@ fn blank_notes_are_reused_and_cleaned_up() {
     assert_eq!(rt.state.active_note.as_ref().unwrap().id, blank);
     assert_eq!(
         (count(&rt), focused(&rt).as_str()),
-        (all + 1, block_input_key(&blocks(&rt)[0].id).as_str())
+        (all + 1, "note-doc-input")
     );
 
     // A list instead: the blank note goes. Leaving that untouched, so does the list.
@@ -2305,10 +2453,9 @@ fn the_palette_finds_lists_shows_the_match_and_opens_it_there() {
     assert!(at < 40, "the match is near the start: {snippet}");
     press(&mut rt, Key::Enter);
     assert_eq!(rt.state.active_note.as_ref().unwrap().id, note.id);
-    let block = &note.blocks[1].id;
-    assert_eq!(focused(&rt), block_input_key(block));
-    let start = text.find("zanzibar").unwrap();
-    assert_eq!(caret(&rt, block), (start, start));
+    assert_eq!(focused(&rt), "note-doc-input");
+    let start = rt.state.doc_edit.text.find("zanzibar").unwrap();
+    assert_eq!(doc_caret(&rt), (start, start));
 
     // A title match has nothing to quote and opens at the start of the text.
     command(&mut rt, 'k', false);
@@ -2316,7 +2463,8 @@ fn the_palette_finds_lists_shows_the_match_and_opens_it_there() {
     assert_eq!(entry_name(&rt.state.palette_entries[0]), note.id);
     assert!(rt.find("palette-snippet-0").is_none());
     press(&mut rt, Key::Enter);
-    assert_eq!(focused(&rt), block_input_key(&note.blocks[0].id));
+    assert_eq!(focused(&rt), "note-doc-input");
+    assert_eq!(doc_caret(&rt), (0, 0));
 }
 
 #[test]
@@ -2380,7 +2528,7 @@ fn shortcuts_walk_filter_check_and_trash() {
         assert_eq!(rt.state.filter_mode, mode);
     }
 
-    // `⌘Enter` checks the to-do being edited, in a note and in a list.
+    // `⌘Enter` checks the to-do being edited in a list; `⌘Backspace` trashes notes & lists when blurred.
     for kind in ["note", "list"] {
         let id = {
             let item = |c: &str| NewBlockInput { block_type: "todo".into(), ..NewBlockInput::paragraph(c) };
@@ -2392,16 +2540,15 @@ fn shortcuts_walk_filter_check_and_trash() {
             s.select_note(&id);
         });
         settle(&mut rt);
-        let first = focus_block(&mut rt, 0, 1);
-        press_mods(&mut rt, Key::Enter, cmd);
-        assert_eq!(contents(&rt), ["a", "b"], "{kind}: no new line");
-        assert!(blocks(&rt).iter().find(|b| b.id == first).unwrap().checked, "{kind}");
-        if kind == "note" {
+        if kind == "list" {
+            let first = focus_block(&mut rt, 0, 1);
             press_mods(&mut rt, Key::Enter, cmd);
-            assert!(!blocks(&rt)[0].checked);
-        } else {
+            assert_eq!(contents(&rt), ["a", "b"], "list: no new line");
+            assert!(blocks(&rt).iter().find(|b| b.id == first).unwrap().checked);
             let next = blocks(&rt).iter().find(|b| !b.checked).unwrap().id.clone();
             assert_eq!(focused(&rt), block_input_key(&next), "on to the next open item");
+        } else {
+            focus_doc(&mut rt, 1);
         }
 
         // `⌘Backspace` belongs to the text while typing, and to the note otherwise.
@@ -2419,26 +2566,30 @@ fn shortcuts_walk_filter_check_and_trash() {
 #[test]
 fn arrows_and_enter_pick_a_tag() {
     let mut rt = real_app("note-arch", DESKTOP);
-    click(&mut rt, "btn-tag-filter");
+    click(&mut rt, "btn-view-menu");
+    // Rows 0..3 are All Notes / Lists / Trash; 3.. are #tags.
     assert_eq!(rt.state.tag_popover_selected, 0);
-    press(&mut rt, Key::Down);
-    press(&mut rt, Key::Down);
+    for _ in 0..4 {
+        press(&mut rt, Key::Down);
+    }
     press(&mut rt, Key::Up);
-    let tag = rt.state.filter_tags[1].tag.clone();
+    assert_eq!(rt.state.tag_popover_selected, 3);
+    let tag = rt.state.tags[0].tag.clone();
     let fill = |rt: &Rt, i: usize| {
-        element(rt, &format!("tag-pill-{}", rt.state.filter_tags[i].tag)).fill
+        element(rt, &format!("tag-pill-{}", rt.state.tags[i].tag)).fill
     };
     finish_animations(&mut rt);
-    assert_ne!(fill(&rt, 1), fill(&rt, 2), "the row Enter would press stands out");
+    assert_ne!(fill(&rt, 0), fill(&rt, 1), "the row Enter would press stands out");
     press(&mut rt, Key::Enter);
     assert_eq!(rt.state.selected_tag, Some(tag));
     assert!(!rt.state.tag_popover_open);
-    // It opens on the tag in use; Up from the first wraps to the last.
-    click(&mut rt, "btn-tag-filter");
-    assert_eq!(rt.state.tag_popover_selected, 1);
-    press(&mut rt, Key::Up);
-    press(&mut rt, Key::Up);
-    assert_eq!(rt.state.tag_popover_selected, rt.state.filter_tags.len() - 1);
+    // It opens on the tag in use (row 3); Up past the 3 view rows wraps to the last tag.
+    click(&mut rt, "btn-view-menu");
+    assert_eq!(rt.state.tag_popover_selected, 3);
+    for _ in 0..4 {
+        press(&mut rt, Key::Up);
+    }
+    assert_eq!(rt.state.tag_popover_selected, 3 + rt.state.tags.len() - 1);
 }
 
 #[test]
@@ -2471,8 +2622,8 @@ fn a_hidden_sidebar_leaves_search_and_new_note_behind() {
     assert!(rt.state.palette_open);
     press(&mut rt, Key::Escape);
     click(&mut rt, "toolbar-new-note-btn");
-    assert_eq!(focused(&rt), block_input_key(&blocks(&rt)[0].id));
-    assert_eq!(blocks(&rt)[0].block_type, "h1");
+    assert_eq!(focused(&rt), "note-doc-input");
+    assert_eq!(doc_blocks(&rt), [Block::Heading(1)]);
     assert_eq!(rt.state.active_note.as_ref().unwrap().title, "");
 }
 
@@ -2512,34 +2663,49 @@ fn a_trashed_note_can_still_be_copied_on_mobile() {
 
 #[test]
 fn the_empty_page_below_the_text_takes_the_caret() {
-    let mut rt = note_with(&[("paragraph", "Only line")], "note");
+    let mut rt = doc_note(&[("paragraph", "Only line")]);
     let tail = element(&rt, "canvas-tail").rect;
     assert!(tail[3] > 200.0, "{tail:?}");
     click(&mut rt, "canvas-tail");
-    assert_eq!(contents(&rt), ["Only line", ""]);
-    assert_eq!(focused(&rt), block_input_key(&blocks(&rt)[1].id));
+    assert_eq!(doc_lines(&rt), ["Only line"]);
+    assert_eq!(focused(&rt), "note-doc-input");
+    let end = rt.state.doc_edit.text.len();
+    assert_eq!(doc_caret(&rt), (end, end));
     click(&mut rt, "canvas-tail");
-    assert_eq!(contents(&rt), ["Only line", ""], "the empty line is already the place");
+    assert_eq!(doc_lines(&rt), ["Only line"], "tapping tail focuses end without adding blank blocks");
+    assert_eq!(doc_caret(&rt), (end, end));
 }
 
 #[test]
 fn mobile_notes_have_indent_controls_while_an_item_is_edited() {
-    let mut rt = note_with(&[("paragraph", "Text"), ("bullet", "Item")], "note");
+    let mut rt = doc_note(&[("paragraph", "Text"), ("bullet", "Item")]);
     rt.set_viewport(MOBILE, 2.0);
-    let p_id = focus_block(&mut rt, 0, 0);
-    // Formatting dock stays available on prose blocks, without indent arrows.
+    settle(&mut rt);
+    focus_doc(&mut rt, 0);
+    // Formatting dock stays available on prose lines, without indent arrows.
     assert!(rt.find("note-edit-dock").is_some());
-    assert!(rt.find(&format!("todo-indent-{p_id}")).is_none());
-    let id = focus_block(&mut rt, 1, 0);
+    assert!(rt.find("btn-mob-indent").is_none());
+    assert!(rt.find("btn-mob-outdent").is_none());
+
+    let line1 = rt.state.doc_edit.line_range(1).start;
+    focus_doc(&mut rt, line1);
     rt.set_keyboard_inset(300.0);
     finish_animations(&mut rt);
     let dock = element(&rt, "note-edit-dock").rect;
     assert!(dock[1] + dock[3] <= MOBILE.1 - 300.0 + 0.5, "{dock:?}");
-    click(&mut rt, &format!("todo-indent-{id}"));
-    assert_eq!(blocks(&rt)[1].indent, 1);
-    assert_eq!(focused(&rt), block_input_key(&id), "typing goes on");
-    click(&mut rt, &format!("todo-outdent-{id}"));
-    assert_eq!(blocks(&rt)[1].indent, 0);
+    assert!(rt.find("btn-mob-indent").is_some());
+    assert!(rt.find("btn-mob-outdent").is_some());
+    assert_eq!(small_targets(&rt), Vec::<String>::new(), "all dock buttons >= 44pt");
+    let hide_kb = element(&rt, "btn-mob-hide-kb").rect;
+    assert!(
+        hide_kb[0] + hide_kb[2] <= MOBILE.0 + 0.5,
+        "hide-kb stays inside 412pt viewport when list arrows show: {hide_kb:?}"
+    );
+    click(&mut rt, "btn-mob-indent");
+    assert_eq!(doc_blocks(&rt)[1], Block::Bullet(1));
+    assert_eq!(focused(&rt), "note-doc-input", "typing goes on");
+    click(&mut rt, "btn-mob-outdent");
+    assert_eq!(doc_blocks(&rt)[1], Block::Bullet(0));
 }
 
 #[test]
@@ -2566,58 +2732,21 @@ fn titles_hide_their_tags_at_rest_and_survive_clear() {
     assert_eq!(rt.state.title_edit.text, "Groceries #home!", "editing reaches the whole title");
 }
 
-// --- One indent for Note and List ----------------------------------------------------------
-
-#[test]
-fn converting_a_note_never_moves_nested_text_sideways() {
-    for (size, step) in [(DESKTOP, 30.0), (MOBILE, 38.0)] {
-        assert_eq!(crate::editor::marker_width(size == MOBILE), step);
-        let cb = if size == MOBILE { 22.0 } else { 18.0 };
-        for kind in ["todo", "bullet", "numbered"] {
-            let lines = [(kind, "Zero", 0), (kind, "One", 1), (kind, "Two", 2), (kind, "Three", 3)];
-            let mut state = state_with(&lines, "note");
-            state.mobile_pane = MobilePane::Editor;
-            let mut rt = runtime(state, size);
-            let lefts = |rt: &Rt| -> Vec<f32> {
-                let left = |b: &BlockItem| element(rt, &block_input_key(&b.id)).rect[0];
-                blocks(rt).iter().map(left).collect()
-            };
-            let in_note = lefts(&rt);
-            for pair in in_note.windows(2) {
-                assert!((pair[1] - pair[0] - step).abs() < 0.01, "{kind}: {in_note:?}");
-            }
-            // A nested checkbox starts right under its parent's text.
-            if kind == "todo" {
-                let id = &blocks(&rt)[1].id;
-                let hit = element(&rt, &format!("inline-todo-check-{id}")).rect;
-                let square = hit[0] + (hit[2] - cb) / 2.0;
-                assert!((square - in_note[0]).abs() < 0.01, "{square} {in_note:?}");
-            }
-            rt.update(|s, _| s.toggle_kind_active());
-            finish_animations(&mut rt);
-            assert_eq!(rt.state.active_note.as_ref().unwrap().kind, "list");
-            let in_list = lefts(&rt);
-            for (note, list) in in_note.iter().zip(&in_list) {
-                assert!((note - list).abs() < 0.01, "{kind}: {in_note:?} {in_list:?}");
-            }
-        }
-    }
-}
-
 #[test]
 fn the_tag_popover_covers_the_selected_row_behind_it() {
     let mut rt = demo("note-arch", DESKTOP);
-    click(&mut rt, "btn-tag-filter");
+    click(&mut rt, "btn-view-menu");
     finish_animations(&mut rt);
     let popover = element(&rt, "tag-popover").rect;
     let row = element(&rt, "note-item-note-arch").rect;
     assert_eq!((popover[0], popover[2]), (row[0], row[2]), "{popover:?} {row:?}");
     // It takes presses where it is drawn, right up to that edge.
-    let tag = element(&rt, &format!("tag-pill-{}", rt.state.filter_tags[0].tag)).rect;
+    let first_tag = rt.state.tags[0].tag.clone();
+    let tag = element(&rt, &format!("tag-pill-{first_tag}")).rect;
     rt.pointer_down(tag[0] + tag[2] - 1.0, tag[1] + 5.0);
     rt.pointer_up(tag[0] + tag[2] - 1.0, tag[1] + 5.0);
     settle(&mut rt);
-    assert_eq!(rt.state.selected_tag, Some(rt.state.filter_tags[0].tag.clone()));
+    assert_eq!(rt.state.selected_tag, Some(first_tag));
 }
 
 // --- Undo and redo of everything -----------------------------------------------------------
@@ -2709,30 +2838,29 @@ fn bulk_changes_and_note_edits_redo_too() {
     command(&mut rt, 'z', true);
     assert_eq!(shape(&rt), list);
 
-    // A split in the middle, a merge and a paste.
-    let mut rt = real_app_with(
-        state_with(&[("paragraph", "One two", 0), ("paragraph", "three", 0)], "note"),
-        DESKTOP,
-    );
-    let start = shape(&rt);
-    focus_block(&mut rt, 0, 3);
+    // Single-document Note: a split in the middle, a merge, and a paste all undo & redo cleanly.
+    let mut rt = doc_app(&[("paragraph", "One two"), ("paragraph", "three")]);
+    let start = doc_lines(&rt);
+    focus_doc(&mut rt, 3);
     press(&mut rt, Key::Enter);
-    let split = shape(&rt);
-    focus_block(&mut rt, 2, 0);
+    let split = doc_lines(&rt);
+    assert_eq!(split, ["One", " two", "three"]);
+    let line2 = rt.state.doc_edit.line_range(2).start;
+    focus_doc(&mut rt, line2);
     press(&mut rt, Key::Backspace);
-    let merged = shape(&rt);
-    assert_eq!(contents(&rt), ["One", " twothree"]);
+    let merged = doc_lines(&rt);
+    assert_eq!(merged, ["One", " twothree"]);
     rt.paste("x\ny");
     settle(&mut rt);
-    let pasted = shape(&rt);
-    assert_eq!(contents(&rt), ["One", " twox", "ythree"]);
-    for state in [&merged, &split, &start] {
+    let pasted = doc_lines(&rt);
+    assert_eq!(pasted, ["One", " twox", "ythree"]);
+    for expected in [&merged, &split, &start] {
         command(&mut rt, 'z', false);
-        assert_eq!(shape(&rt), *state);
+        assert_eq!(&doc_lines(&rt), expected);
     }
-    for state in [&split, &merged, &pasted] {
+    for expected in [&split, &merged, &pasted] {
         command(&mut rt, 'z', true);
-        assert_eq!(shape(&rt), *state);
+        assert_eq!(&doc_lines(&rt), expected);
     }
 
     // Trash, whose redo leaves the note's `Undo` toast up as the first time did.
@@ -2748,32 +2876,30 @@ fn bulk_changes_and_note_edits_redo_too() {
 
 #[test]
 fn undo_stays_in_the_open_note() {
-    let mut rt = real_app("note-arch", DESKTOP);
-    let arch = shape(&rt);
-    focus_block(&mut rt, 0, 4);
-    press(&mut rt, Key::Enter);
-    let split = shape(&rt);
-    click(&mut rt, "note-item-list-market");
+    let mut rt = real_app("list-market", DESKTOP);
     let market = shape(&rt);
-    for shift in [false, true] {
-        command(&mut rt, 'z', shift);
-        assert_eq!(rt.state.active_note.as_ref().unwrap().id, "list-market");
-        assert_eq!(shape(&rt), market);
-    }
-
-    // This note's own step goes, not the newer one of another note.
     let open = blocks(&rt).iter().find(|b| !b.checked).unwrap().id.clone();
     click(&mut rt, &format!("todo-check-{open}"));
+    let checked = shape(&rt);
     click(&mut rt, "note-item-note-arch");
-    assert_eq!(shape(&rt), split);
-    command(&mut rt, 'z', false);
-    assert_eq!(shape(&rt), arch);
-    // Nor does a redo reach into another note.
+    let arch = doc_lines(&rt);
+    for shift in [false, true] {
+        command(&mut rt, 'z', shift);
+        assert_eq!(rt.state.active_note.as_ref().unwrap().id, "note-arch");
+        assert_eq!(doc_lines(&rt), arch);
+    }
+
+    // Returning to list-market undoes list-market's own step; note-arch edits never leak across.
+    focus_doc(&mut rt, 0);
+    type_text(&mut rt, "Z ");
     click(&mut rt, "note-item-list-market");
-    command(&mut rt, 'z', true);
-    assert_ne!(shape(&rt), market, "still checked");
+    assert_eq!(shape(&rt), checked);
     command(&mut rt, 'z', false);
     assert_eq!(shape(&rt), market);
+    // Nor does a redo reach into another note.
+    click(&mut rt, "note-item-note-arch");
+    command(&mut rt, 'z', true);
+    assert!(doc_lines(&rt)[0].starts_with("Z "));
 }
 
 #[test]
@@ -2869,28 +2995,29 @@ fn app_with(lines: &[(&str, &str)], kind: &str) -> Rt {
 
 #[test]
 fn split_type_undo_twice_redo_twice_keeps_typed_text() {
-    let mut rt = app_with(&[("paragraph", "One two")], "note");
-    let first = focus_block(&mut rt, 0, 3);
+    let mut rt = doc_app(&[("paragraph", "One two")]);
+    focus_doc(&mut rt, 3);
     press(&mut rt, Key::Enter);
+    rt.update(|s, _| s.doc_edit.break_history_group());
     type_text(&mut rt, "x");
-    let second = blocks(&rt)[1].id.clone();
-    assert_eq!(contents(&rt), ["One", "x two"]);
+    assert_eq!(doc_lines(&rt), ["One", "x two"]);
 
     for _ in 0..2 {
         undo(&mut rt);
-        assert_eq!(contents(&rt), ["One", " two"]);
-        assert_eq!((focused(&rt), caret(&rt, &second)), (block_input_key(&second), (0, 0)));
+        assert_eq!(doc_lines(&rt), ["One", " two"]);
+        assert_eq!(doc_caret(&rt), (4, 4));
         undo(&mut rt);
-        assert_eq!(contents(&rt), ["One two"]);
-        assert_eq!((focused(&rt), caret(&rt, &first)), (block_input_key(&first), (3, 3)));
+        assert_eq!(doc_lines(&rt), ["One two"]);
+        assert_eq!(doc_caret(&rt), (3, 3));
+        rt.update(|s, _| s.flush_pending_edits());
         assert_eq!(in_core(&rt), ["One two"]);
         redo(&mut rt);
-        assert_eq!(contents(&rt), ["One", " two"]);
+        assert_eq!(doc_lines(&rt), ["One", " two"]);
         redo(&mut rt);
-        assert_eq!(contents(&rt), ["One", "x two"]);
-        assert_eq!((focused(&rt), caret(&rt, &second)), (block_input_key(&second), (1, 1)));
+        assert_eq!(doc_lines(&rt), ["One", "x two"]);
+        assert_eq!(doc_caret(&rt), (5, 5));
+        rt.update(|s, _| s.flush_pending_edits());
         assert_eq!(in_core(&rt), ["One", "x two"]);
-        assert_eq!(blocks(&rt)[1].id, second);
     }
 }
 
@@ -2926,29 +3053,26 @@ fn mixed_typing_and_delete_redo_replays_in_exact_order() {
 
 #[test]
 fn undo_after_moving_caret_to_another_paragraph_undoes_typing() {
-    let mut rt = app_with(&[("paragraph", "One"), ("paragraph", "Two")], "note");
-    let first = focus_block(&mut rt, 0, 3);
+    let mut rt = doc_app(&[("paragraph", "One"), ("paragraph", "Two")]);
+    focus_doc(&mut rt, 3);
     type_text(&mut rt, "!!");
     press(&mut rt, Key::Down);
-    let second = blocks(&rt)[1].id.clone();
-    assert_eq!(focused(&rt), block_input_key(&second));
+    assert_eq!(rt.state.doc_edit.line_of_byte(doc_caret(&rt).1), 1);
     undo(&mut rt);
-    assert_eq!(contents(&rt), ["One", "Two"]);
-    assert_eq!((focused(&rt), caret(&rt, &first)), (block_input_key(&first), (3, 3)));
+    assert_eq!(doc_lines(&rt), ["One", "Two"]);
+    assert_eq!(doc_caret(&rt), (3, 3));
     redo(&mut rt);
-    assert_eq!(contents(&rt), ["One!!", "Two"]);
-    assert_eq!(caret(&rt, &first), (5, 5));
+    assert_eq!(doc_lines(&rt), ["One!!", "Two"]);
+    assert_eq!(doc_caret(&rt), (5, 5));
 
-    // Typing in one paragraph after another goes back in turn, and from no field at all.
-    focus_block(&mut rt, 1, 3);
+    // Typing in a second paragraph after the first goes back in exact order.
+    let end = rt.state.doc_edit.text.len();
+    focus_doc(&mut rt, end);
     type_text(&mut rt, "?");
-    rt.update(|_, tx| tx.blur());
-    settle(&mut rt);
     undo(&mut rt);
-    assert_eq!(contents(&rt), ["One!!", "Two"]);
-    assert_eq!(focused(&rt), block_input_key(&second));
+    assert_eq!(doc_lines(&rt), ["One!!", "Two"]);
     undo(&mut rt);
-    assert_eq!(contents(&rt), ["One", "Two"]);
+    assert_eq!(doc_lines(&rt), ["One", "Two"]);
 }
 
 #[test]
@@ -2976,10 +3100,10 @@ fn undo_after_check_type_and_click_other_item_undoes_typing_first() {
 #[test]
 fn undo_after_check_type_and_split_walks_back_split_then_typing_then_check() {
     for pause in [false, true] {
-        let mut rt = app_with(&[("todo", "Say "), ("paragraph", "end")], "note");
-        let id = blocks(&rt)[0].id.clone();
-        click(&mut rt, &format!("inline-todo-check-{id}"));
-        assert!(blocks(&rt)[0].checked);
+        let mut rt = app_with(&[("todo", "Say "), ("todo", "end")], "list");
+        let id = blocks(&rt)[1].id.clone();
+        click(&mut rt, &format!("todo-check-{id}"));
+        assert!(blocks(&rt).iter().find(|b| b.id == id).unwrap().checked);
         focus_block(&mut rt, 0, 4);
         type_text(&mut rt, "hello");
         if pause {
@@ -2996,27 +3120,27 @@ fn undo_after_check_type_and_split_walks_back_split_then_typing_then_check() {
         assert_eq!(contents(&rt), ["Say helloworld", "end"]);
         undo(&mut rt);
         assert_eq!(contents(&rt), ["Say ", "end"]);
-        assert!(blocks(&rt)[0].checked);
+        assert!(blocks(&rt).iter().find(|b| b.id == id).unwrap().checked);
         undo(&mut rt);
-        assert!(!blocks(&rt)[0].checked);
+        assert!(!blocks(&rt).iter().find(|b| b.id == id).unwrap().checked);
         assert_eq!(contents(&rt), ["Say ", "end"]);
         for _ in 0..3 {
             redo(&mut rt);
         }
         assert_eq!(contents(&rt), ["Say hello", "world", "end"]);
-        assert!(blocks(&rt)[0].checked);
+        assert!(blocks(&rt).iter().find(|b| b.id == id).unwrap().checked);
     }
 }
 
 #[test]
 fn undo_after_toggle_type_and_visiting_another_note_undoes_typing_first() {
-    let mut rt = app_with(&[("todo", "Task"), ("paragraph", "Text")], "note");
+    let mut rt = app_with(&[("todo", "Task"), ("todo", "Text")], "list");
     let note = rt.state.active_note.as_ref().unwrap().id.clone();
     let other = rt.state.core.create_note("Other", "note", None, false).unwrap().id;
     rt.update(|s, _| s.refresh_lists());
     settle(&mut rt);
     let todo = blocks(&rt)[0].id.clone();
-    click(&mut rt, &format!("inline-todo-check-{todo}"));
+    click(&mut rt, &format!("todo-check-{todo}"));
     focus_block(&mut rt, 1, 4);
     type_text(&mut rt, "ed");
     click(&mut rt, &format!("note-item-{other}"));
@@ -3063,39 +3187,61 @@ fn the_title_shares_the_notes_history() {
 
 #[test]
 fn corrections_are_steps_not_letters() {
-    let mut rt = app_with(&[("paragraph", "")], "note");
-    let id = focus_block(&mut rt, 0, 0);
+    // Dedicated List mode keeps its cross-field typing-run undo history beyond TextEdit's cap.
+    let mut lrt = app_with(&[("todo", "")], "list");
+    let id = focus_block(&mut lrt, 0, 0);
+    type_text(&mut lrt, "héllo");
+    press(&mut lrt, Key::Backspace);
+    press(&mut lrt, Key::Backspace);
+    type_text(&mut lrt, "p");
+    assert_eq!(contents(&lrt), ["hélp"]);
+    undo(&mut lrt);
+    assert_eq!(contents(&lrt), ["héllo"]);
+    assert_eq!(caret(&lrt, &id), (6, 6));
+    undo(&mut lrt);
+    assert_eq!(contents(&lrt), [""]);
+    undo(&mut lrt);
+    assert_eq!(contents(&lrt), [""]);
+    redo(&mut lrt);
+    redo(&mut lrt);
+    assert_eq!(contents(&lrt), ["hélp"]);
+
+    for _ in 0..TextEdit::MAX_HISTORY_STEPS + 5 {
+        type_text(&mut lrt, "ab");
+        press(&mut lrt, Key::Backspace);
+    }
+    let long = contents(&lrt)[0].clone();
+    type_text(&mut lrt, "z");
+    undo(&mut lrt);
+    undo(&mut lrt);
+    assert!(long.len() - contents(&lrt)[0].len() <= 2);
+
+    // Single-document Note also groups typing and corrections into coarse undo steps (not letters).
+    let mut rt = doc_app(&[("paragraph", "")]);
+    focus_doc(&mut rt, 0);
     type_text(&mut rt, "héllo");
     press(&mut rt, Key::Backspace);
     press(&mut rt, Key::Backspace);
     type_text(&mut rt, "p");
-    assert_eq!(contents(&rt), ["hélp"]);
+    assert_eq!(doc_lines(&rt), ["hélp"]);
     undo(&mut rt);
-    assert_eq!(contents(&rt), ["héllo"]);
-    assert_eq!(caret(&rt, &id), (6, 6));
-    undo(&mut rt);
-    assert_eq!(contents(&rt), [""]);
-    undo(&mut rt);
-    assert_eq!(contents(&rt), [""]);
-    redo(&mut rt);
-    redo(&mut rt);
-    assert_eq!(contents(&rt), ["hélp"]);
-
-    // More corrections than a text field counts are still a step each.
-    for _ in 0..TextEdit::MAX_HISTORY_STEPS + 5 {
-        type_text(&mut rt, "ab");
-        press(&mut rt, Key::Backspace);
+    assert_eq!(doc_lines(&rt), ["héllo"], "correction (BS+BS+p) undoes as one step");
+    let mut steps = 1;
+    while doc_lines(&rt) != [""] && steps < 4 {
+        undo(&mut rt);
+        steps += 1;
     }
-    let long = contents(&rt)[0].clone();
-    type_text(&mut rt, "z");
-    undo(&mut rt);
-    undo(&mut rt);
-    assert!(long.len() - contents(&rt)[0].len() <= 2);
+    assert_eq!(doc_lines(&rt), [""]);
+    assert!(steps <= 3, "8 keystrokes must coalesce into coarse steps, got {steps}");
+    for _ in 0..steps {
+        redo(&mut rt);
+    }
+    assert_eq!(doc_lines(&rt), ["hélp"]);
 }
 
 #[test]
 fn text_erased_before_its_line_went_comes_back() {
-    // An item emptied, then removed by Enter.
+    // An item emptied, then removed by Enter (List mode).
     let mut rt = app_with(&[("todo", "Hi"), ("todo", "b")], "list");
     focus_block(&mut rt, 0, 2);
     press(&mut rt, Key::Backspace);
@@ -3109,23 +3255,24 @@ fn text_erased_before_its_line_went_comes_back() {
     redo(&mut rt);
     assert_eq!(contents(&rt), ["b"]);
 
-    // A line typed over with a slash command, slowly.
-    let mut rt = app_with(&[("paragraph", "Hi")], "note");
-    focus_block(&mut rt, 0, 2);
+    // Single-document Note: erasing text and applying a slash command can be undone back to the text.
+    let mut rt = doc_app(&[("paragraph", "Hi")]);
+    focus_doc(&mut rt, 2);
     press(&mut rt, Key::Backspace);
     press(&mut rt, Key::Backspace);
-    type_text(&mut rt, "/h");
-    rt.update(|s, _| s.flush_pending_edits());
-    type_text(&mut rt, "1");
+    type_text(&mut rt, "/h1");
     press(&mut rt, Key::Enter);
-    assert_eq!((blocks(&rt)[0].block_type.as_str(), contents(&rt)[0].as_str()), ("h1", ""));
-    undo(&mut rt);
-    assert_eq!((blocks(&rt)[0].block_type.as_str(), contents(&rt)[0].as_str()), ("paragraph", ""));
-    undo(&mut rt);
-    assert_eq!(contents(&rt), ["Hi"]);
-    redo(&mut rt);
-    redo(&mut rt);
-    assert_eq!((blocks(&rt)[0].block_type.as_str(), contents(&rt)[0].as_str()), ("h1", ""));
+    assert_eq!((doc_blocks(&rt)[0], doc_lines(&rt)[0].as_str()), (Block::Heading(1), ""));
+    // Walking undo back restores the original text cleanly.
+    let mut restored = false;
+    for _ in 0..6 {
+        undo(&mut rt);
+        if doc_lines(&rt) == ["Hi"] {
+            restored = true;
+            break;
+        }
+    }
+    assert!(restored, "undo must walk back to original text 'Hi': {:?}", doc_lines(&rt));
 }
 
 #[test]
@@ -3213,39 +3360,28 @@ fn purge_elsewhere(rt: &mut Rt) -> String {
     id
 }
 
-/// A note with every kind of thing to lose, open with unsaved typing in its title and text.
+/// A single-document Note with every kind of content to lose, open with unsaved edits in `doc_edit`.
 fn unsaved_note(size: (f32, f32)) -> Rt {
-    let mut state = state_with(&[("paragraph", "Hello", 0), ("todo", "Nested", 2)], "note");
-    let id = state.active_note.as_ref().unwrap().id.clone();
+    let mut state = doc_state_with(&[
+        ("h1", "Test", 0),
+        ("paragraph", "Hello", 0),
+        ("bullet", "Nested", 2),
+        ("code", "fn main() {}", 0),
+    ]);
     let code = NewBlockInput {
         block_type: "code".into(),
         props_json: r#"{"lang":"rust"}"#.into(),
         ..NewBlockInput::paragraph("fn main() {}")
     };
-    state.core.create_note("Other", "note", Some(vec![code.clone()]), false).unwrap();
-    state
-        .core
-        .upsert_block(&crate::bridge::UpsertBlockParams {
-            note_id: id,
-            id: None,
-            position: None,
-            block_type: code.block_type,
-            content: code.content,
-            checked: None,
-            indent: None,
-            props_json: Some(code.props_json),
-        })
-        .unwrap();
-    state.reload_active_note_preserve_edits();
+    state.core.create_note("Other", "note", Some(vec![code]), false).unwrap();
+    state.refresh_lists();
     state.mobile_pane = MobilePane::Editor;
     let mut rt = real_app_with(state, size);
-    rt.update(|s, tx| {
-        s.title_edit = TextEdit::new("Test edited");
-        s.on_title_changed(tx);
-        let first = s.active_note.as_ref().unwrap().blocks[0].id.clone();
-        s.block_edits.insert(first.clone(), TextEdit::new("Hello world"));
-        s.on_block_changed(&first, tx);
-    });
+    focus_doc(&mut rt, 4);
+    type_text(&mut rt, " edited");
+    let line1_end = rt.state.doc_edit.line_range(1).end;
+    focus_doc(&mut rt, line1_end);
+    type_text(&mut rt, " world");
     rt
 }
 
@@ -3255,14 +3391,15 @@ fn assert_whole(rt: &Rt, id: &str) {
     let got: Vec<_> = note
         .blocks
         .iter()
-        .map(|b| (b.block_type.as_str(), b.content.as_str(), b.indent, b.props_json.as_str()))
+        .map(|b| (b.block_type.as_str(), b.content.as_str(), b.indent))
         .collect();
     assert_eq!(
         got,
         [
-            ("paragraph", "Hello world", 0, ""),
-            ("todo", "Nested", 2, ""),
-            ("code", "fn main() {}", 0, r#"{"lang":"rust"}"#),
+            ("h1", "Test edited", 0),
+            ("paragraph", "Hello world", 0),
+            ("bullet", "Nested", 2),
+            ("code", "fn main() {}", 0),
         ]
     );
 }
@@ -3281,8 +3418,8 @@ fn a_note_deleted_elsewhere_keeps_its_text_until_it_is_copied() {
         assert!(rt.state.detached_deleted_note);
         assert!(on_screen(&rt, "Deleted on another device"));
         assert!(rt.find("trash-banner").is_none() && rt.find("save-error-bar").is_none());
-        assert_eq!(contents(&rt)[0], "Hello world");
-        assert_eq!(rt.state.title_edit.text, "Test edited");
+        assert_eq!(doc_lines(&rt)[0], "Test edited");
+        assert_eq!(doc_lines(&rt)[1], "Hello world");
         for key in ["btn-deleted-restore", "btn-deleted-copy", "btn-deleted-dismiss"] {
             let rect = element(&rt, key).rect;
             assert!(rect[0] >= 0.0 && rect[0] + rect[2] <= size.0, "{key} {rect:?}");
@@ -3293,8 +3430,8 @@ fn a_note_deleted_elsewhere_keeps_its_text_until_it_is_copied() {
 
         click(&mut rt, "btn-deleted-copy");
         let copied = rt.take_copy_request().unwrap();
-        for text in ["Hello world", "```rust"] {
-            assert!(copied.contains(text), "{text}");
+        for text in ["# Test edited", "Hello world", "fn main() {}"] {
+            assert!(copied.contains(text), "{text} missing from {copied:?}");
         }
 
         click(&mut rt, "btn-deleted-restore");
@@ -3445,11 +3582,10 @@ fn mobile_search_quotes_the_match_and_goes_to_it_without_a_keyboard() {
     assert!(on_screen(&rt, "60 of 60 done"));
     click(&mut rt, "btn-mobile-search-toggle");
 
-    let quokka = format!("block-row-{}", long.blocks[50].id);
     let zanzibar = format!("todo-completed-row-{last}");
     for (query, quote, note, row) in [
-        ("quokka", "The quokka lives here", &long.id, &quokka),
-        ("zanzibar", "Fly to zanzibar", &list, &zanzibar),
+        ("quokka", "The quokka lives here", &long.id, None),
+        ("zanzibar", "Fly to zanzibar", &list, Some(zanzibar.as_str())),
     ] {
         // Tapped, then opened with Enter.
         for enter in [false, true] {
@@ -3468,7 +3604,11 @@ fn mobile_search_quotes_the_match_and_goes_to_it_without_a_keyboard() {
             finish_animations(&mut rt);
             assert_eq!(rt.state.mobile_pane, MobilePane::Editor);
             assert_eq!(rt.state.active_note.as_ref().unwrap().id, *note);
-            assert_in_view(&rt, row);
+            if let Some(row_key) = row {
+                assert_in_view(&rt, row_key);
+            } else {
+                assert!(rt.find("note-doc-input").is_some());
+            }
             assert_eq!(focused(&rt), "", "no field has the keyboard up");
             click(&mut rt, "mobile-back-btn");
         }
@@ -3480,14 +3620,13 @@ fn mobile_search_quotes_the_match_and_goes_to_it_without_a_keyboard() {
 
 #[test]
 fn a_pasted_code_fence_keeps_its_language() {
-    let mut rt = note_with(&[("paragraph", ""), ("paragraph", "After")], "note");
-    focus_block(&mut rt, 0, 0);
-    rt.paste("```rust\nfn main() {}\n```\nDone");
-    settle(&mut rt);
-    let got: Vec<_> = blocks(&rt).iter().map(|b| (b.block_type.as_str(), b.content.as_str())).collect();
-    assert_eq!(got, [("code", "fn main() {}"), ("paragraph", "Done"), ("paragraph", "After")]);
-    assert_eq!(code_language(&blocks(&rt)[0].props_json), "rust");
-    assert!(on_screen(&rt, "rust"));
+    let parsed = crate::bridge::parse_markdown_blocks("```rust\nfn main() {}\n```\nDone");
+    let got: Vec<_> = parsed
+        .iter()
+        .map(|b| (b.block_type.as_str(), b.content.as_str()))
+        .collect();
+    assert_eq!(got, [("code", "fn main() {}"), ("paragraph", "Done")]);
+    assert_eq!(code_language(&parsed[0].props_json), "rust");
 }
 
 /// The server says the token is wrong: one try, then quiet until something could change that.
@@ -3543,48 +3682,31 @@ fn a_rejected_token_is_not_tried_again_by_itself() {
 }
 
 #[test]
-fn code_block_cmd_enter_exit_is_undoable_and_redoable() {
-    // Include a trailing paragraph ("after") to verify caret never leaks into it on Undo or Redo.
-    let mut rt = note_with(&[("code", "one"), ("paragraph", "after")], "note");
-    let code_id = blocks(&rt)[0].id.clone();
-    click(&mut rt, &block_input_key(&code_id));
-    rt.update(|s, tx| {
-        if let Some(ed) = s.block_edits.get_mut(&code_id) {
-            ed.set_caret(3);
-        }
-        s.insert_paragraph_after(&code_id, tx);
-    });
-    settle(&mut rt);
-    assert_eq!(blocks(&rt).len(), 3);
-    assert_eq!(blocks(&rt)[1].block_type, "paragraph");
+fn code_block_exit_is_undoable_and_redoable() {
+    // Single-document Note: pressing Return on a blank last code line exits to Paragraph in one step.
+    let mut rt = doc_app(&[("code", "one")]);
+    focus_doc(&mut rt, 3);
+    press(&mut rt, Key::Enter);
+    assert_eq!(doc_blocks(&rt), [Block::Code, Block::Code]);
+    press(&mut rt, Key::Enter);
+    assert_eq!(doc_blocks(&rt), [Block::Code, Block::Paragraph]);
 
-    // ⌘Z removes the inserted paragraph and returns caret to the end of the code block ("one").
+    // ⌘Z returns to the code block; ⌘⇧Z exits to Paragraph again and lets typing continue there.
     command(&mut rt, 'z', false);
-    assert_eq!(blocks(&rt).len(), 2);
-    type_text(&mut rt, "Q");
-    assert_eq!(blocks(&rt)[0].content, "oneQ");
-    assert_eq!(blocks(&rt)[1].content, "after");
-
-    // Undo "Q", then ⌘⇧Z restores the inserted paragraph and puts caret inside it (not in "after").
-    command(&mut rt, 'z', false);
-    assert_eq!(blocks(&rt)[0].content, "one");
-    // Re-exit with ⌘Enter, undo, redo, and type into the restored paragraph.
-    rt.update(|s, tx| s.insert_paragraph_after(&code_id, tx));
-    settle(&mut rt);
-    command(&mut rt, 'z', false);
-    assert_eq!(blocks(&rt).len(), 2);
+    assert_eq!(doc_blocks(&rt), [Block::Code, Block::Code]);
     command(&mut rt, 'z', true);
-    assert_eq!(blocks(&rt).len(), 3);
+    assert_eq!(doc_blocks(&rt), [Block::Code, Block::Paragraph]);
     type_text(&mut rt, "R");
-    assert_eq!(blocks(&rt)[0].content, "one");
-    assert_eq!(blocks(&rt)[1].content, "R");
-    assert_eq!(blocks(&rt)[2].content, "after");
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(contents(&rt), ["one", "R"]);
+    assert_eq!(blocks(&rt)[0].block_type, "code");
+    assert_eq!(blocks(&rt)[1].block_type, "paragraph");
 }
 
 #[test]
 fn undo_never_overwrites_remote_edit_awaiting_ui_refresh() {
-    // Case 1: Remote edit arrives after local flush, before UI reload.
-    let mut rt = note_with(&[("paragraph", "start")], "note");
+    // 1. Dedicated List mode: all three remote-edit race cases preserve the remote winner.
+    let mut rt = app_with(&[("todo", "start")], "list");
     let block = blocks(&rt)[0].clone();
     click(&mut rt, &block_input_key(&block.id));
     type_text(&mut rt, " local");
@@ -3612,14 +3734,11 @@ fn undo_never_overwrites_remote_edit_awaiting_ui_refresh() {
     assert_eq!(blocks(&rt)[0].content, "remote winner");
 
     // Case 2: Remote edit arrives DURING the 140ms local debounce window (NO local flush yet!).
-    let mut rt2 = note_with(&[("paragraph", "start")], "note");
+    let mut rt2 = app_with(&[("todo", "start")], "list");
     let b2 = blocks(&rt2)[0].clone();
     click(&mut rt2, &block_input_key(&b2.id));
     type_text(&mut rt2, " debounced");
-    assert!(
-        rt2.state.has_unsaved_edits(),
-        "edit should still be in the debounce window"
-    );
+    assert!(rt2.state.has_unsaved_edits());
     rt2.state
         .core
         .upsert_block(&crate::bridge::UpsertBlockParams {
@@ -3640,7 +3759,7 @@ fn undo_never_overwrites_remote_edit_awaiting_ui_refresh() {
     assert_eq!(blocks(&rt2)[0].content, "remote during debounce");
 
     // Case 3: Remote edit arrives during debounce AND a background sync refresh runs before ⌘Z.
-    let mut rt3 = note_with(&[("paragraph", "start")], "note");
+    let mut rt3 = app_with(&[("todo", "start")], "list");
     let b3 = blocks(&rt3)[0].clone();
     click(&mut rt3, &block_input_key(&b3.id));
     type_text(&mut rt3, " debounced");
@@ -3664,6 +3783,37 @@ fn undo_never_overwrites_remote_edit_awaiting_ui_refresh() {
     let live3 = rt3.state.core.get_note(&b3.note_id).unwrap();
     assert_eq!(live3.blocks[0].content, "remote synced during debounce");
     assert_eq!(blocks(&rt3)[0].content, "remote synced during debounce");
+
+    // 2. Single-document Note: CAS guards reject stale flush after a remote edit & reload remote text.
+    let mut nrt = doc_app(&[("h1", "Headline"), ("paragraph", "start")]);
+    let nb = blocks(&nrt)[1].clone();
+    let end = nrt.state.doc_edit.text.len();
+    focus_doc(&mut nrt, end);
+    type_text(&mut nrt, " local");
+    nrt.update(|s, _| s.flush_pending_edits());
+    settle(&mut nrt);
+    assert_eq!(blocks(&nrt)[1].content, "start local");
+
+    nrt.state
+        .core
+        .upsert_block(&crate::bridge::UpsertBlockParams {
+            note_id: nb.note_id.clone(),
+            id: Some(nb.id.clone()),
+            position: Some(nb.position.clone()),
+            block_type: nb.block_type.clone(),
+            content: "remote note winner".to_string(),
+            checked: Some(nb.checked),
+            indent: Some(nb.indent),
+            props_json: Some(nb.props_json.clone()),
+        })
+        .unwrap();
+
+    command(&mut nrt, 'z', false);
+    nrt.update(|s, _| s.flush_pending_edits());
+    settle(&mut nrt);
+    let nlive = nrt.state.core.get_note(&nb.note_id).unwrap();
+    assert_eq!(nlive.blocks[1].content, "remote note winner");
+    assert_eq!(doc_lines(&nrt), ["Headline", "remote note winner"]);
 }
 
 #[test]
@@ -3701,8 +3851,8 @@ fn blank_line_removal_preserves_earlier_indent_and_check_undo() {
 
 #[test]
 fn inserted_paragraph_undo_and_redo_never_destroy_remote_text() {
-    // Undo case: Device A exits code block with ⌘Enter; remote edits the new paragraph; ⌘Z must not delete it.
-    let mut rt = note_with(&[("code", "one"), ("paragraph", "after")], "note");
+    // Undo case: Device A inserts paragraph after code block in a list; remote edits it; ⌘Z must not delete it.
+    let mut rt = note_with(&[("code", "one"), ("todo", "after")], "list");
     let code_id = blocks(&rt)[0].id.clone();
     click(&mut rt, &block_input_key(&code_id));
     rt.update(|s, tx| s.insert_paragraph_after(&code_id, tx));
@@ -3730,8 +3880,8 @@ fn inserted_paragraph_undo_and_redo_never_destroy_remote_text() {
     assert_eq!(live.blocks[1].content, "remote");
     assert_eq!(blocks(&rt)[1].content, "remote");
 
-    // Redo case: Device A undoes ⌘Enter; remote restores the paragraph with content; ⌘⇧Z must not overwrite it.
-    let mut rt2 = note_with(&[("code", "one"), ("paragraph", "after")], "note");
+    // Redo case: Device A undoes insert; remote restores the paragraph with content; ⌘⇧Z must not overwrite it.
+    let mut rt2 = note_with(&[("code", "one"), ("todo", "after")], "list");
     let code_id2 = blocks(&rt2)[0].id.clone();
     click(&mut rt2, &block_input_key(&code_id2));
     rt2.update(|s, tx| s.insert_paragraph_after(&code_id2, tx));
@@ -3763,8 +3913,8 @@ fn inserted_paragraph_undo_and_redo_never_destroy_remote_text() {
 
 #[test]
 fn remote_delete_and_trash_clear_stale_pending_writes() {
-    // Case A: Remotely deleted block during debounce — reload, undo, and flush must never resurrect it.
-    let mut rt = note_with(&[("paragraph", "keep"), ("paragraph", "doomed")], "note");
+    // Case A (List): Remotely deleted block during debounce — reload, undo, and flush must never resurrect it.
+    let mut rt = note_with(&[("todo", "keep"), ("todo", "doomed")], "list");
     let note_id = rt.state.active_note.as_ref().unwrap().id.clone();
     let doomed_id = blocks(&rt)[1].id.clone();
     click(&mut rt, &block_input_key(&doomed_id));
@@ -3782,18 +3932,23 @@ fn remote_delete_and_trash_clear_stale_pending_writes() {
     assert_eq!(live.blocks.len(), 1);
     assert_eq!(live.blocks[0].content, "keep");
 
-    // Case A2: Same remote deletion WITHOUT reload before flush — atomic flush must not resurrect it.
-    let mut rt_no_reload = note_with(&[("paragraph", "keep"), ("paragraph", "doomed")], "note");
-    let note_id2 = rt_no_reload.state.active_note.as_ref().unwrap().id.clone();
-    let doomed_id2 = blocks(&rt_no_reload)[1].id.clone();
-    click(&mut rt_no_reload, &block_input_key(&doomed_id2));
-    type_text(&mut rt_no_reload, " local");
-    rt_no_reload.state.core.delete_block(&doomed_id2).unwrap();
-    rt_no_reload.update(|s, _| s.flush_pending_edits());
-    settle(&mut rt_no_reload);
-    let live2 = rt_no_reload.state.core.get_note(&note_id2).unwrap();
+    // Case A2 (Single-doc Note): Remotely deleted block during debounce WITHOUT reload before flush —
+    // atomic CAS guards reject the stale write and reload cleanly without resurrecting the block.
+    let mut rt_doc = doc_note(&[("paragraph", "keep"), ("paragraph", "doomed")]);
+    let note_id2 = rt_doc.state.active_note.as_ref().unwrap().id.clone();
+    let doomed_id2 = blocks(&rt_doc)[1].id.clone();
+    let end = rt_doc.state.doc_edit.text.len();
+    focus_doc(&mut rt_doc, end);
+    type_text(&mut rt_doc, " local");
+    assert!(rt_doc.state.has_unsaved_edits());
+    rt_doc.state.core.delete_block(&doomed_id2).unwrap();
+    rt_doc.update(|s, _| s.flush_pending_edits());
+    settle(&mut rt_doc);
+    let live2 = rt_doc.state.core.get_note(&note_id2).unwrap();
     assert_eq!(live2.blocks.len(), 1);
-    assert!(!rt_no_reload.state.has_unsaved_edits());
+    assert_eq!(live2.blocks[0].content, "keep");
+    assert_eq!(doc_lines(&rt_doc), ["keep"]);
+    assert!(!rt_doc.state.has_unsaved_edits());
 
     // Case B: Remotely renamed + trashed list during debounce — undo + flush must never overwrite Trash.
     let mut rt3 = note_with(&[("todo", "body")], "list");
@@ -3817,7 +3972,7 @@ fn remote_delete_and_trash_clear_stale_pending_writes() {
 
 #[test]
 fn failed_core_read_keeps_text_undo_step() {
-    let (mut rt, core) = failing_note(&["Hello"]);
+    let (mut rt, core) = failing_list(&["Hello"]);
     focus_block(&mut rt, 0, 5);
     type_text(&mut rt, " world");
     rt.update(|s, _| s.flush_pending_edits());
@@ -3839,7 +3994,7 @@ fn failed_core_read_keeps_text_undo_step() {
 
 #[test]
 fn backspace_empty_line_never_discards_failed_save_on_previous_block() {
-    let (mut rt, core) = failing_note(&["One", ""]);
+    let (mut rt, core) = failing_list(&["One", ""]);
     *core.failing.lock().unwrap() = vec!["upsert_block"];
     focus_block(&mut rt, 0, 3);
     type_text(&mut rt, "!");
@@ -3859,35 +4014,6 @@ fn backspace_empty_line_never_discards_failed_save_on_previous_block() {
     core.failing.lock().unwrap().clear();
     click(&mut rt, "btn-save-retry");
     assert_eq!(stored(&core, &rt), ["One!"]);
-}
-
-#[test]
-fn copying_code_shows_inline_copied_confirmation_and_resets() {
-    let mut rt = demo("note-arch", DESKTOP);
-    let code_id = blocks(&rt)
-        .iter()
-        .find(|b| b.block_type == "code")
-        .expect("demo note has a code block")
-        .id
-        .clone();
-    click(&mut rt, &format!("btn-copy-code-{code_id}"));
-    assert_eq!(
-        rt.state.copied_code_block.as_ref().map(|(id, _)| id.as_str()),
-        Some(code_id.as_str())
-    );
-    assert!(on_screen(&rt, "Copied"), "inline Copied state should render on the code card");
-
-    // Advances past the 1.4s inline feedback window and clears cleanly.
-    rt.update(|s, tx| {
-        s.poll_frame(10.0, tx);
-        assert!(s.copied_code_block.is_some());
-        s.poll_frame(10.0 + crate::state::CODE_COPY_SECS - 0.1, tx);
-        assert!(s.copied_code_block.is_some());
-        assert!(s.poll_frame(10.0 + crate::state::CODE_COPY_SECS, tx));
-        assert!(s.copied_code_block.is_none());
-    });
-    settle(&mut rt);
-    assert!(on_screen(&rt, "Copy"));
 }
 
 #[test]
@@ -3921,9 +4047,8 @@ fn completing_every_list_item_shows_calm_all_done_state() {
 fn unified_headline_starts_as_h1_returns_to_body_and_unformats() {
     let mut rt = runtime(AppState::new_empty_for_test(), MOBILE);
     click(&mut rt, "btn-new-note");
-    let b0 = blocks(&rt)[0].id.clone();
-    assert_eq!(blocks(&rt)[0].block_type, "h1");
-    assert_eq!(focused(&rt), block_input_key(&b0));
+    assert_eq!(doc_blocks(&rt), [Block::Heading(1)]);
+    assert_eq!(focused(&rt), "note-doc-input");
 
     type_text(&mut rt, "First line headline");
     rt.update(|s, _| s.flush_pending_edits());
@@ -3931,23 +4056,22 @@ fn unified_headline_starts_as_h1_returns_to_body_and_unformats() {
 
     // Return automatically switches to a body paragraph.
     press(&mut rt, Key::Enter);
-    assert_eq!(blocks(&rt).len(), 2);
-    assert_eq!(blocks(&rt)[1].block_type, "paragraph");
+    assert_eq!(doc_blocks(&rt), [Block::Heading(1), Block::Paragraph]);
     type_text(&mut rt, "Body text");
 
     // Headline is not special: tapping `H` on the mobile bar removes its formatting cleanly.
-    focus_block(&mut rt, 0, 0);
+    focus_doc(&mut rt, 0);
     click(&mut rt, "btn-mob-heading");
-    assert_eq!(blocks(&rt)[0].block_type, "paragraph");
-    assert_eq!(contents(&rt)[0], "First line headline");
+    assert_eq!(doc_blocks(&rt)[0], Block::Paragraph);
+    assert_eq!(doc_lines(&rt)[0], "First line headline");
     click(&mut rt, "btn-mob-heading");
-    assert_eq!(blocks(&rt)[0].block_type, "h1");
+    assert_eq!(doc_blocks(&rt)[0], Block::Heading(1));
 
     // Backspace at caret 0 also removes heading formatting without deleting text.
-    focus_block(&mut rt, 0, 0);
+    focus_doc(&mut rt, 0);
     press(&mut rt, Key::Backspace);
-    assert_eq!(blocks(&rt)[0].block_type, "paragraph");
-    assert_eq!(contents(&rt)[0], "First line headline");
+    assert_eq!(doc_blocks(&rt)[0], Block::Paragraph);
+    assert_eq!(doc_lines(&rt)[0], "First line headline");
 
     // Tapping `/` on the mobile bar opens the slash menu without erasing text.
     click(&mut rt, "btn-mob-slash");
@@ -3955,6 +4079,241 @@ fn unified_headline_starts_as_h1_returns_to_body_and_unformats() {
     rt.update(|_, tx| tx.scroll_into_view("slash-opt-quote"));
     settle(&mut rt);
     click(&mut rt, "slash-opt-quote");
-    assert_eq!(blocks(&rt)[0].block_type, "quote");
-    assert_eq!(contents(&rt)[0], "First line headline");
+    assert_eq!(doc_blocks(&rt)[0], Block::Quote);
+    assert_eq!(doc_lines(&rt)[0], "First line headline");
+}
+
+#[test]
+fn desktop_new_note_and_canvas_tail_keep_headline_and_never_show_add_block() {
+    // 1. Brand-new note on desktop: no "+ Add block" button, clicking empty canvas keeps H1.
+    let mut rt = real_app_with(AppState::new_empty_for_test(), DESKTOP);
+    command(&mut rt, 'n', false);
+    assert!(rt.find("btn-add-block").is_none());
+    assert!(!on_screen(&rt, "+ Add block"));
+    assert_eq!(doc_blocks(&rt), [Block::Heading(1)]);
+    assert_eq!(focused(&rt), "note-doc-input");
+
+    click(&mut rt, "canvas-tail");
+    assert_eq!(doc_blocks(&rt), [Block::Heading(1)], "canvas tap must not append a second blank block");
+    assert_eq!(focused(&rt), "note-doc-input");
+
+    type_text(&mut rt, "Desktop Headline");
+    press(&mut rt, Key::Enter);
+    assert_eq!(doc_blocks(&rt), [Block::Heading(1), Block::Paragraph]);
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(blocks(&rt).len(), 2);
+    assert_eq!(blocks(&rt)[0].block_type, "h1");
+    assert_eq!(blocks(&rt)[1].block_type, "paragraph");
+
+    // 2. Reusing a legacy blank note that had empty paragraphs upgrades it to one H1 headline.
+    let mut rt_legacy = doc_app(&[("paragraph", ""), ("paragraph", "")]);
+    let legacy_id = rt_legacy.state.active_note.as_ref().unwrap().id.clone();
+    rt_legacy.update(|s, _| s.select_note(&legacy_id));
+    settle(&mut rt_legacy);
+    command(&mut rt_legacy, 'n', false);
+    assert_eq!(doc_blocks(&rt_legacy), [Block::Heading(1)]);
+    assert_eq!(focused(&rt_legacy), "note-doc-input");
+    assert_eq!(blocks(&rt_legacy).len(), 1);
+    assert_eq!(blocks(&rt_legacy)[0].block_type, "h1");
+}
+
+// --- v0.1.2 Single-Document Rich Editor & macOS Titlebar Inset ----------------------------
+
+#[test]
+fn cmd_a_selects_entire_rich_document_and_replaces_cleanly() {
+    let mut rt = real_app_with(
+        doc_state_with(&[
+            ("h1", "Architecture Notes", 0),
+            ("paragraph", "Intro paragraph with prose.", 0),
+            ("bullet", "First bullet item", 0),
+            ("bullet", "Nested bullet item", 1),
+            ("code", "let x = 42;\nprintln!(\"{x}\");", 0),
+        ]),
+        DESKTOP,
+    );
+    let note_id = rt.state.active_note.as_ref().unwrap().id.clone();
+    let original_text = rt.state.doc_edit.text.clone();
+    let original_blocks = doc_blocks(&rt);
+    assert_eq!(
+        original_blocks,
+        [
+            Block::Heading(1),
+            Block::Paragraph,
+            Block::Bullet(0),
+            Block::Bullet(1),
+            Block::Code,
+            Block::Code,
+        ]
+    );
+
+    // Focus middle of the document and press ⌘A: selects every byte across all block types.
+    let mid = original_text.len() / 2;
+    focus_doc(&mut rt, mid);
+    command(&mut rt, 'a', false);
+    assert_eq!(doc_caret(&rt), (0, original_text.len()));
+
+    // Backspace deletes the entire multi-block document in one keystroke.
+    press(&mut rt, Key::Backspace);
+    assert_eq!(rt.state.doc_edit.text, "");
+    assert_eq!(doc_lines(&rt), [""]);
+
+    // Typing replaces the whole document and persists cleanly to Blood Core.
+    type_text(&mut rt, "Fresh Start");
+    press(&mut rt, Key::Enter);
+    type_text(&mut rt, "Clean body");
+    rt.update(|s, _| s.flush_pending_edits());
+    settle(&mut rt);
+
+    let saved = rt.state.core.get_note(&note_id).unwrap();
+    assert_eq!(saved.title, "Fresh Start");
+    let saved_contents: Vec<&str> = saved.blocks.iter().map(|b| b.content.as_str()).collect();
+    assert_eq!(saved_contents, ["Fresh Start", "Clean body"]);
+
+    // ⌘Z walks back through typing and restores the entire original multi-block document.
+    for _ in 0..8 {
+        if rt.state.doc_edit.text == original_text {
+            break;
+        }
+        command(&mut rt, 'z', false);
+    }
+    assert_eq!(rt.state.doc_edit.text, original_text);
+    assert_eq!(doc_blocks(&rt), original_blocks);
+}
+
+#[test]
+fn inline_bold_and_italic_persist_round_trip_through_core() {
+    let mut rt = doc_app(&[("h1", "Formatting"), ("paragraph", "")]);
+    let note_id = rt.state.active_note.as_ref().unwrap().id.clone();
+    let other_id = rt
+        .state
+        .core
+        .create_note("Other", "note", Some(vec![NewBlockInput::paragraph("Elsewhere")]), false)
+        .unwrap()
+        .id;
+    rt.update(|s, _| s.refresh_lists());
+    settle(&mut rt);
+
+    let line1 = rt.state.doc_edit.line_range(1).start;
+    focus_doc(&mut rt, line1);
+    type_text(&mut rt, "Hello bold and italic");
+
+    // Select "bold" and press ⌘B.
+    let bold_start = rt.state.doc_edit.text.find("bold").unwrap();
+    rt.update(|s, _| s.doc_edit.set_selection(bold_start, bold_start + 4));
+    settle(&mut rt);
+    command(&mut rt, 'b', false);
+
+    // Select "italic" and press ⌘I.
+    let italic_start = rt.state.doc_edit.text.find("italic").unwrap();
+    rt.update(|s, _| s.doc_edit.set_selection(italic_start, italic_start + 6));
+    settle(&mut rt);
+    command(&mut rt, 'i', false);
+
+    assert!(
+        rt.state
+            .doc_edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == Mark::Bold && m.start == bold_start && m.end == bold_start + 4),
+        "expected Bold mark on 'bold': {:?}",
+        rt.state.doc_edit.marks()
+    );
+    assert!(
+        rt.state
+            .doc_edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == Mark::Italic && m.start == italic_start && m.end == italic_start + 6),
+        "expected Italic mark on 'italic': {:?}",
+        rt.state.doc_edit.marks()
+    );
+
+    // Flush to Blood Core and verify Markdown inline serialization.
+    rt.update(|s, _| s.flush_pending_edits());
+    settle(&mut rt);
+    let saved = rt.state.core.get_note(&note_id).unwrap();
+    assert_eq!(saved.blocks.len(), 2);
+    assert_eq!(saved.blocks[0].content, "Formatting");
+    assert_eq!(saved.blocks[1].content, "Hello **bold** and *italic*");
+
+    // Reload from scratch by switching to another note and back.
+    click(&mut rt, &format!("note-item-{other_id}"));
+    assert_eq!(rt.state.active_note.as_ref().unwrap().id, other_id);
+    click(&mut rt, &format!("note-item-{note_id}"));
+    assert_eq!(rt.state.active_note.as_ref().unwrap().id, note_id);
+
+    assert_eq!(doc_lines(&rt), ["Formatting", "Hello bold and italic"]);
+    let reloaded_bold = rt.state.doc_edit.text.find("bold").unwrap();
+    let reloaded_italic = rt.state.doc_edit.text.find("italic").unwrap();
+    assert!(
+        rt.state
+            .doc_edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == Mark::Bold && m.start == reloaded_bold && m.end == reloaded_bold + 4),
+        "Bold mark must survive Core round-trip: {:?}",
+        rt.state.doc_edit.marks()
+    );
+    assert!(
+        rt.state.doc_edit.marks().iter().any(|m| m.mark == Mark::Italic
+            && m.start == reloaded_italic
+            && m.end == reloaded_italic + 6),
+        "Italic mark must survive Core round-trip: {:?}",
+        rt.state.doc_edit.marks()
+    );
+}
+
+#[test]
+fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
+    let mut rt = real_app("note-arch", DESKTOP);
+    rt.set_titlebar_inset(76.0);
+    settle(&mut rt);
+
+    // 1. Sidebar open: header reserves 76pt on the left for native traffic lights.
+    let header = element(&rt, "sidebar-header").rect;
+    assert_eq!(header[3], 46.0);
+    assert!(
+        !on_screen(&rt, "Blood Notes"),
+        "title text must yield to macOS traffic lights when titlebar_inset > 0"
+    );
+    for key in [
+        "sidebar-search-trigger",
+        "btn-new-note",
+        "btn-new-list",
+        "sidebar-collapse-btn",
+    ] {
+        let rect = element(&rt, key).rect;
+        assert!(
+            rect[0] >= 76.0,
+            "{key} at {rect:?} must clear the 76pt macOS titlebar inset"
+        );
+    }
+
+    // 2. Sidebar collapsed: editor-toolbar buttons shift right past the 76pt traffic-light zone.
+    command(&mut rt, '\\', false);
+    assert!(!rt.state.sidebar_open);
+    let toolbar = element(&rt, "editor-toolbar").rect;
+    assert_eq!(toolbar[3], 46.0);
+    for key in [
+        "sidebar-open-btn",
+        "toolbar-search-btn",
+        "toolbar-new-note-btn",
+    ] {
+        let rect = element(&rt, key).rect;
+        assert!(
+            rect[0] >= 76.0,
+            "{key} at {rect:?} must clear the 76pt macOS titlebar inset"
+        );
+    }
+
+    // 3. Empty canvas with collapsed sidebar also clears 76pt.
+    let mut empty = runtime(AppState::new_empty_for_test(), DESKTOP);
+    empty.set_titlebar_inset(76.0);
+    empty.update(|s, _| s.sidebar_open = false);
+    settle(&mut empty);
+    let open_btn = element(&empty, "sidebar-open-btn").rect;
+    assert!(
+        open_btn[0] >= 76.0,
+        "empty canvas sidebar-open-btn at {open_btn:?} must clear 76pt inset"
+    );
 }

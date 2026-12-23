@@ -35,7 +35,13 @@ fn metrics(mobile: bool) -> Metrics {
     }
 }
 
-pub fn todo_list_view(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool) -> El {
+pub fn todo_list_view(
+    s: &AppState,
+    note: &NoteDetail,
+    t: Palette,
+    mobile: bool,
+    titlebar_inset: f32,
+) -> El {
     let open: Vec<&BlockItem> = note
         .blocks
         .iter()
@@ -59,7 +65,16 @@ pub fn todo_list_view(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool)
         inner = inner.child(completed_section(s, note, &completed, t, mobile));
     }
 
-    let pane = page(s, note, "todo-list-pane", "todo-list-scroll", inner, t, mobile);
+    let pane = page(
+        s,
+        note,
+        "todo-list-pane",
+        "todo-list-scroll",
+        inner,
+        t,
+        mobile,
+        titlebar_inset,
+    );
     if mobile && !note.trashed {
         pane.child(mobile_dock(s, &open, t))
     } else {

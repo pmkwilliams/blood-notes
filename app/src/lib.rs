@@ -2,6 +2,7 @@
 
 pub mod bridge;
 pub mod command_palette;
+pub mod doc;
 pub mod editor;
 pub mod icons;
 pub mod sidebar;
@@ -12,7 +13,6 @@ pub mod theme;
 pub mod todo_list;
 pub mod ui;
 
-use crate::bridge::UpsertBlockParams;
 use crate::command_palette::command_palette_view;
 use crate::editor::{
     back_button, collapsed_sidebar_buttons, editor_view, overflow_menu, slash_menu_popover,
@@ -23,11 +23,14 @@ use crate::state::{
     AppState, FilterMode, MobilePane, SlashMenuState, WindowFacts, block_input_key,
 };
 use crate::sync_modal::sync_modal_view;
-use crate::theme::{BUNDLED_FONTS, FONT_FAMILIES, MOBILE_BREAKPOINT, Palette, radius, ty};
+use crate::theme::{
+    BUNDLED_FONTS, FONT_FAMILIES, HEADER_HEIGHT, MOBILE_BREAKPOINT, Palette, radius, ty,
+};
 use crate::todo_list::todo_list_view;
 use crate::ui::{ghost_button, toast_view};
 use rune::{
-    App, AppSpec, BackGestureEvent, Color, Cursor, Cx, El, Key, KeyEvent, TextEdit, Tx, col, el, row, text,
+    App, AppSpec, BackGestureEvent, Color, Cursor, Cx, El, Key, KeyEvent, TextEdit, Titlebar, Tx,
+    col, el, row, text,
 };
 
 /// The panes, inside the safe areas and above the soft keyboard.
@@ -43,14 +46,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let t = Palette::for_mode(s.is_dark());
     let window_h = cx.window_height();
     let [top, right, bottom, left] = cx.safe_area();
+    let titlebar_inset = if mobile { 0.0 } else { cx.titlebar_inset() };
     let bottom_pad = bottom
         .max(cx.keyboard_inset())
         .max(s.simulated_keyboard_inset);
 
     let main_pane = match &s.active_note {
-        Some(note) if note.kind == "list" => todo_list_view(s, note, t, mobile),
-        Some(note) => editor_view(s, note, t, mobile),
-        None => empty_canvas_view(s, t, mobile),
+        Some(note) if note.kind == "list" => {
+            todo_list_view(s, note, t, mobile, titlebar_inset)
+        }
+        Some(note) => editor_view(s, note, t, mobile, titlebar_inset),
+        None => empty_canvas_view(s, t, mobile, titlebar_inset),
     };
 
     let editor_visible = !mobile || s.mobile_pane == MobilePane::Editor;
@@ -60,7 +66,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .w_full()
             .h_full()
             .min_h(0.0)
-            .child(sidebar_view(s, t, true).hidden(editor_visible));
+            .child(sidebar_view(s, t, true, 0.0).hidden(editor_visible));
         if editor_visible {
             stack = stack.child(main_pane.grow(1.0).min_h(0.0));
         }
@@ -68,7 +74,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     } else {
         let mut split = row().w_full().h_full().min_h(0.0);
         if s.sidebar_open {
-            split = split.child(sidebar_view(s, t, false));
+            split = split.child(sidebar_view(s, t, false, titlebar_inset));
         }
         split.child(main_pane.grow(1.0).min_w(0.0))
     };
@@ -109,8 +115,12 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     // something flip and shrink within the content area, which ends above the soft keyboard.
     if editor_visible && let Some(note) = &s.active_note {
         if let Some(menu) = &s.slash_menu {
+            let caret_rect = (menu.block_id == "note-doc-input")
+                .then(|| cx.caret("note-doc-input"))
+                .flatten();
             root = root.child(
-                slash_menu_popover(s, &menu.block_id, t, mobile).anchored_in(CONTENT_KEY),
+                slash_menu_popover(s, &menu.block_id, caret_rect, t, mobile)
+                    .anchored_in(CONTENT_KEY),
             );
         }
         if s.overflow_open {
@@ -232,8 +242,13 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
     ))
 }
 
-fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool) -> El {
-    let mut header = toolbar_bar(t, mobile);
+fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
+    let leading = if !mobile && !s.sidebar_open && titlebar_inset > 0.0 {
+        titlebar_inset + 12.0
+    } else {
+        0.0
+    };
+    let mut header = toolbar_bar(t, mobile, leading);
     if mobile {
         header = header.child(back_button(t));
     } else if !s.sidebar_open {
@@ -393,6 +408,9 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
 enum FieldHistory {
     /// The open note's own, with everything else done in it.
     Note,
+    /// Single-document rich Note editor: native rich undo/redo when it has steps, falling back to
+    /// app-level undo (e.g. Trash) when empty.
+    Doc,
     /// Quick-add keeps its own until the item is added, in turns with the note's.
     QuickAdd,
     /// Only the field's.
@@ -401,6 +419,7 @@ enum FieldHistory {
 
 fn focused_field<'a>(s: &'a AppState, tx: &Tx) -> Option<(FieldHistory, &'a TextEdit)> {
     Some(match tx.focused()? {
+        "note-doc-input" => (FieldHistory::Doc, &s.doc_edit),
         "note-title-input" => (FieldHistory::Note, &s.title_edit),
         "quick-add-input" => (FieldHistory::QuickAdd, &s.quick_add_edit),
         "mobile-search-input" => (FieldHistory::Own, &s.mobile_search_edit),
@@ -423,6 +442,11 @@ fn undo_key(s: &mut AppState, tx: &mut Tx) -> bool {
             return false;
         }
         match history {
+            FieldHistory::Doc => {
+                if edit.history_len().0 > 0 {
+                    return false;
+                }
+            }
             FieldHistory::Note => in_note = true,
             FieldHistory::QuickAdd => typed = s.quick_add_last_typed(),
             FieldHistory::Own => return false,
@@ -445,6 +469,11 @@ fn redo_key(s: &mut AppState, tx: &mut Tx) -> bool {
             return false;
         }
         match history {
+            FieldHistory::Doc => {
+                if field_can_redo {
+                    return false;
+                }
+            }
             FieldHistory::Note => done = !field_can_redo,
             FieldHistory::QuickAdd if !field_can_redo => {}
             FieldHistory::QuickAdd | FieldHistory::Own => return false,
@@ -496,34 +525,15 @@ fn scene_desktop_dark_collapsed(s: &mut AppState) {
     s.select_note("note-arch");
 }
 
-/// The `/` menu open on an empty line in the middle of the note.
+/// The `/` menu open inside the single-document Note editor.
 fn scene_desktop_dark_slash(s: &mut AppState) {
     scene_desktop_dark_note(s);
-    let Some(note) = s.active_note.clone() else {
-        return;
-    };
-    let Ok(line) = s.core.upsert_block(&UpsertBlockParams {
-        note_id: note.id.clone(),
-        id: None,
-        position: None,
-        block_type: "paragraph".to_string(),
-        content: "/".to_string(),
-        checked: Some(false),
-        indent: Some(0),
-        props_json: None,
-    }) else {
-        return;
-    };
-    let (above, below) = (&note.blocks[2].id, &note.blocks[3].id);
-    let _ = s.core.reorder_block(&line.id, Some(above), Some(below));
-    s.refresh_lists();
-    s.select_note(&note.id);
-    s.focused_block_id = Some(line.id.clone());
+    s.doc_focused = true;
     s.slash_menu = Some(SlashMenuState {
-        block_id: line.id,
+        block_id: "note-doc-input".to_string(),
         query: String::new(),
         selected: 1,
-        from_button: false,
+        from_button: true,
     });
 }
 
@@ -580,9 +590,8 @@ fn scene_mobile_dark_note(s: &mut AppState) {
     s.dark = true;
     s.select_note("note-arch");
     s.mobile_pane = MobilePane::Editor;
-    if let Some(first) = s.active_note.as_ref().and_then(|n| n.blocks.first()) {
-        s.focused_block_id = Some(first.id.clone());
-    }
+    s.doc_focused = true;
+    s.doc_edit.set_caret(0);
     s.simulated_keyboard_inset = 300.0;
 }
 
@@ -624,6 +633,7 @@ pub fn build_app_spec() -> AppSpec<AppState> {
 
 fn build_app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
+        .titlebar(Titlebar::new(HEADER_HEIGHT))
         .on_key_capture(handle_global_key)
         .on_back_gesture(handle_back_gesture)
         .on_open_url(|s: &mut AppState, url: &str, _| s.handle_open_url(url))
@@ -644,6 +654,7 @@ mod tests {
     use super::*;
     use crate::bridge::{
         BloodFfiCore, CoreClient, InMemoryCore, ListNotesParams, NewBlockInput, SyncConfig,
+        UpsertBlockParams,
     };
     use crate::sync_worker::{
         build_ws_url, format_pairing_uri, is_sync_available_frame, parse_pairing_uri,
@@ -1093,19 +1104,19 @@ mod tests {
             rt.frame(0.0);
             assert!(rt.state.notes.is_empty());
 
-            // 1. Click the new-note icon in UI, edit title & type markdown H1 in block
+            // 1. Click the new-note icon in UI, type automatic headline in the single document
             click_key(&mut rt, "btn-new-note");
             created_note_id = rt.state.active_note.as_ref().unwrap().id.clone();
-            let first_blk_id = rt.state.active_note.as_ref().unwrap().blocks[0].id.clone();
 
-            click_key(&mut rt, &crate::state::block_input_key(&first_blk_id));
+            click_key(&mut rt, "note-doc-input");
             type_str(&mut rt, "# Shipped on Blood");
-            // Press Enter to flush any debounced text and add a second block
+            // Press Enter to start a body paragraph and flush edits
             rt.key(KeyEvent {
                 key: Key::Enter,
                 mods: Mods::NONE,
             });
             rt.frame(1.0 / 60.0);
+            rt.update(|s, _| s.flush_pending_edits());
 
             // 2. Click the new-list icon, add two shopping items, toggle the first one
             click_key(&mut rt, "btn-new-list");
@@ -1274,7 +1285,11 @@ mod tests {
             from.sync_apply_pull(seq, &ids, &[]).unwrap();
             to.sync_apply_pull(seq, &[], &ops).unwrap();
         };
-        let lines = ["One", "Two"].map(NewBlockInput::paragraph).to_vec();
+        let lines = vec![
+            NewBlockInput::typed("h1", "Shared"),
+            NewBlockInput::paragraph("One"),
+            NewBlockInput::paragraph("Two"),
+        ];
         let id = here.create_note("Shared", "note", Some(lines), false).unwrap().id;
         send(&here, &there);
 
@@ -1285,10 +1300,18 @@ mod tests {
             Env::new(true, 1.0),
         );
         rt.frame(0.0);
-        let first = rt.state.active_note.as_ref().unwrap().blocks[0].id.clone();
         rt.update(|s, tx| {
-            s.block_edits.insert(first.clone(), TextEdit::new("One, unsaved"));
-            s.on_block_changed(&first, tx);
+            s.doc_edit = TextEdit::from_parts(
+                "Shared\nOne, unsaved\nTwo",
+                Vec::new(),
+                vec![
+                    rune::Block::Heading(1),
+                    rune::Block::Paragraph,
+                    rune::Block::Paragraph,
+                ],
+            )
+            .rich();
+            s.on_doc_changed(tx);
         });
         there.update_note_meta(&id, None, None, Some(true), None).unwrap();
         there.purge_trash(Some(&id)).unwrap();
@@ -1306,7 +1329,10 @@ mod tests {
         assert_ne!(copy, id);
         let copy = here.get_note(&copy).unwrap();
         let text: Vec<_> = copy.blocks.iter().map(|b| b.content.as_str()).collect();
-        assert_eq!((copy.title.as_str(), text), ("Shared", vec!["One, unsaved", "Two"]));
+        assert_eq!(
+            (copy.title.as_str(), text),
+            ("Shared", vec!["Shared", "One, unsaved", "Two"])
+        );
         assert!(here.get_note(&id).is_err());
     }
 
@@ -2869,13 +2895,13 @@ mod tests {
         );
 
         // 2. Real pointer-down + intervening render frame + 350ms hold + title blur + mid-press
-        //    background refresh ALL preserve remote checkbox completion!
+        //    background refresh ALL preserve remote checkbox completion in List mode!
         let n_cb = dev_a
             .create_note(
                 "PointerCheckbox",
-                "note",
+                "list",
                 Some(vec![
-                    NewBlockInput::paragraph("draft block"),
+                    mk_todo("draft item"),
                     mk_todo("Milk"),
                     mk_todo("Eggs"),
                     mk_todo("Bread"),
@@ -2895,14 +2921,14 @@ mod tests {
         click_key(&mut rt, &crate::state::block_input_key(&p_id));
         rt.update(|s, tx| {
             s.block_edits
-                .insert(p_id.clone(), TextEdit::new("draft block edited"));
+                .insert(p_id.clone(), TextEdit::new("draft item edited"));
             s.on_block_changed(&p_id, tx);
         });
         std::thread::sleep(std::time::Duration::from_millis(2));
         dev_b.toggle_todo(&milk_id, Some(true)).unwrap();
         send(&dev_b, &dev_a);
         let (mx, my) = rt
-            .find(&format!("inline-todo-check-{milk_id}"))
+            .find(&format!("todo-check-{milk_id}"))
             .expect("milk checkbox rect");
         rt.pointer_move(mx, my);
         rt.pointer_down(mx, my);
@@ -2922,19 +2948,17 @@ mod tests {
             "350ms click after block blur must not reverse remote completion"
         );
 
-        // 2b. Sibling block blur + intervening render frame
-        let other_id = rt.state.active_note.as_ref().unwrap().blocks[0].id.clone();
-        click_key(&mut rt, &block_input_key(&other_id));
+        // 2b. Title blur + intervening render frame
+        click_key(&mut rt, "note-title-input");
         rt.update(|s, tx| {
-            s.block_edits
-                .insert(other_id.clone(), TextEdit::new("PointerCheckbox Edited"));
-            s.on_block_changed(&other_id, tx);
+            s.title_edit = TextEdit::new("PointerCheckbox Edited");
+            s.on_title_changed(tx);
         });
         std::thread::sleep(std::time::Duration::from_millis(2));
         dev_b.toggle_todo(&eggs_id, Some(true)).unwrap();
         send(&dev_b, &dev_a);
         let (ex, ey) = rt
-            .find(&format!("inline-todo-check-{eggs_id}"))
+            .find(&format!("todo-check-{eggs_id}"))
             .expect("eggs checkbox rect");
         rt.pointer_move(ex, ey);
         rt.pointer_down(ex, ey);
@@ -2955,7 +2979,7 @@ mod tests {
 
         // 2c. Unfocused + mid-press background refresh before pointer-up
         let (bx, by) = rt
-            .find(&format!("inline-todo-check-{bread_id}"))
+            .find(&format!("todo-check-{bread_id}"))
             .expect("bread checkbox rect");
         rt.pointer_move(bx, by);
         rt.pointer_down(bx, by);
@@ -2980,7 +3004,7 @@ mod tests {
         );
 
         // 2d. Once the remote check IS painted on screen, an intentional click unchecks cleanly!
-        click_key(&mut rt, &format!("inline-todo-check-{bread_id}"));
+        click_key(&mut rt, &format!("todo-check-{bread_id}"));
         assert!(
             !dev_a
                 .get_note(&n_cb.id)
@@ -3614,33 +3638,42 @@ mod tests {
         rt.frame(0.0);
         assert!(rt.state.notes.is_empty());
 
-        // Create a new note via the sidebar's new-note icon.
+        // Create a new note via the sidebar's new-note icon -> single rich document starts on H1.
         click_key(&mut rt, "btn-new-note");
         assert_eq!(rt.state.notes.len(), 1);
-        let blk_id = rt.state.active_note.as_ref().unwrap().blocks[0].id.clone();
+        assert_eq!(rt.state.doc_edit.blocks(), &[rune::Block::Heading(1)]);
 
-        // Click into the first block and type "# Heading" to trigger live Markdown H1 conversion.
-        click_key(&mut rt, &crate::state::block_input_key(&blk_id));
+        // Type "# Hello Blood" -> stays H1 with clean headline text.
+        click_key(&mut rt, "note-doc-input");
         type_str(&mut rt, "# Hello Blood");
-        let blk = &rt.state.active_note.as_ref().unwrap().blocks[0];
-        assert_eq!(blk.block_type, "h1");
-        assert_eq!(blk.content, "Hello Blood");
+        assert_eq!(rt.state.doc_edit.text, "Hello Blood");
+        assert_eq!(rt.state.doc_edit.blocks(), &[rune::Block::Heading(1)]);
 
-        // Press Enter to create a second paragraph block, then trigger `/` slash menu -> Code Block.
+        // Press Enter -> automatically switches line 2 to Paragraph, then `/` slash menu -> Code.
         rt.key(KeyEvent {
             key: Key::Enter,
             mods: Mods::NONE,
         });
         rt.frame(1.0 / 60.0);
-        assert_eq!(rt.state.active_note.as_ref().unwrap().blocks.len(), 2);
+        assert_eq!(
+            rt.state.doc_edit.blocks(),
+            &[rune::Block::Heading(1), rune::Block::Paragraph]
+        );
 
         type_str(&mut rt, "/code");
         assert!(rt.state.slash_menu.is_some());
         assert!(rt.find("slash-menu").is_some());
         click_key(&mut rt, "slash-opt-code");
         assert!(rt.state.slash_menu.is_none());
-        let second = &rt.state.active_note.as_ref().unwrap().blocks[1];
-        assert_eq!(second.block_type, "code");
+        assert_eq!(
+            rt.state.doc_edit.blocks(),
+            &[rune::Block::Heading(1), rune::Block::Code]
+        );
+        rt.update(|s, _| s.flush_pending_edits());
+        let saved = rt.state.active_note.as_ref().unwrap();
+        assert_eq!(saved.blocks[0].block_type, "h1");
+        assert_eq!(saved.blocks[0].content, "Hello Blood");
+        assert_eq!(saved.blocks[1].block_type, "code");
     }
 
     #[test]
@@ -3717,15 +3750,15 @@ mod tests {
         let initial_count = rt.state.notes.len();
         assert!(initial_count >= 4);
 
-        // Pick #coffee in the `#` popover to filter the list.
-        click_key(&mut rt, "btn-tag-filter");
+        // Pick #coffee in the unified `All Notes ▾` dropdown to filter the list.
+        click_key(&mut rt, "btn-view-menu");
         click_key(&mut rt, "tag-pill-coffee");
         assert_eq!(rt.state.selected_tag.as_deref(), Some("coffee"));
         assert_eq!(rt.state.notes.len(), 1);
         assert_eq!(rt.state.notes[0].id, "note-coffee");
 
         // Pick it again to clear the filter.
-        click_key(&mut rt, "btn-tag-filter");
+        click_key(&mut rt, "btn-view-menu");
         click_key(&mut rt, "tag-pill-coffee");
         assert!(rt.state.selected_tag.is_none());
         assert_eq!(rt.state.notes.len(), initial_count);
@@ -3750,9 +3783,8 @@ mod tests {
         assert!(!rt.state.palette_open);
         assert_eq!(rt.state.active_note.as_ref().unwrap().id, "note-coffee");
 
-        // Re-open via Cmd+K key event when a block input is focused.
-        let coffee_first = rt.state.active_note.as_ref().unwrap().blocks[0].id.clone();
-        click_key(&mut rt, &block_input_key(&coffee_first));
+        // Re-open via Cmd+K key event when the single-document Note input is focused.
+        click_key(&mut rt, "note-doc-input");
         rt.key(KeyEvent {
             key: Key::Command('k'),
             mods: Mods {
