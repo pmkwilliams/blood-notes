@@ -41,11 +41,10 @@ dependencies = [
 
 [[package]]
 name = "blood-notes"
-version = "0.1.5"
+version = "0.1.6"
 dependencies = [
  "libloading",
  "rune",
- "rune-kit",
  "serde",
  "serde_json",
  "tungstenite",
@@ -835,14 +834,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "rune-headless"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a718265217a6a8084#080b6271e3f0d3e15b2d7c0a718265217a6a8084"
-dependencies = [
- "rune",
-]
-
-[[package]]
 name = "rune-host"
 version = "0.0.1"
 source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a718265217a6a8084#080b6271e3f0d3e15b2d7c0a718265217a6a8084"
@@ -919,27 +910,6 @@ source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a7182
 name = "rune-justify"
 version = "0.1.0"
 source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a718265217a6a8084#080b6271e3f0d3e15b2d7c0a718265217a6a8084"
-
-[[package]]
-name = "rune-kit"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a718265217a6a8084#080b6271e3f0d3e15b2d7c0a718265217a6a8084"
-dependencies = [
- "rune-kit-core",
-]
-
-[[package]]
-name = "rune-kit-core"
-version = "0.0.1"
-source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a718265217a6a8084#080b6271e3f0d3e15b2d7c0a718265217a6a8084"
-dependencies = [
- "procwatch",
- "rune",
- "rune-core",
- "rune-headless",
- "rune-motion",
- "rune-unicode",
-]
 
 [[package]]
 name = "rune-layout"

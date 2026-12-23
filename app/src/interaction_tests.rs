@@ -922,7 +922,7 @@ fn the_tag_popover_lists_every_tag_and_dismisses() {
                 popover[0] + popover[2] <= SIDEBAR_WIDTH,
                 "view & tag popover must stay inside the sidebar rail: {popover:?}"
             );
-            assert_eq!(popover[2], SIDEBAR_WIDTH - 22.0);
+            assert_eq!(popover[2], SIDEBAR_WIDTH - 24.0);
             assert!(popover[3] <= 360.0);
         } else {
             assert_eq!(popover[2], 264.0);
@@ -1039,7 +1039,7 @@ fn desktop_chrome_is_two_rows_of_named_icons() {
     let rt = demo("note-arch", DESKTOP);
     let rail = element(&rt, "sidebar-rail").rect;
     let list = element(&rt, "note-list-scroll").rect;
-    assert_eq!(list[1] - rail[1], 92.0);
+    assert_eq!(list[1] - rail[1], 89.0);
     for (key, label) in [
         ("sidebar-search-trigger", "Search notes (⌘K)"),
         ("btn-new-note", "New note (⌘N)"),
@@ -1052,6 +1052,7 @@ fn desktop_chrome_is_two_rows_of_named_icons() {
     }
     let toggle = element(&rt, "sidebar-toggle");
     assert_eq!(toggle.label.as_deref(), Some("Hide sidebar"));
+    assert_eq!(toggle.rect[2..], [28.0, 28.0]);
     let view_btn = element(&rt, "btn-view-menu");
     assert_eq!(view_btn.label.as_deref(), Some("Switch view (All Notes)"));
     assert_eq!(view_btn.rect[3], 30.0);
@@ -1397,9 +1398,9 @@ fn completed_actions_have_room_between_them_on_mobile() {
 #[test]
 fn headers_and_titles_line_up() {
     let mut rt = demo("note-arch", DESKTOP);
-    let (side, bar) = (element(&rt, "sidebar-titlebar").rect, element(&rt, "toolbar").rect);
-    assert_eq!(side[1] + side[3], bar[1] + bar[3]);
-    assert_eq!(bar[3], 48.0);
+    let (side, bar) = (element(&rt, "sidebar-header").rect, element(&rt, "editor-toolbar").rect);
+    assert_eq!((side[1], side[3]), (bar[1], bar[3]));
+    assert_eq!(bar[3], 44.0);
     for size in [DESKTOP, MOBILE] {
         let first_top = |id: &str| {
             let rt = demo(id, size);
@@ -4276,27 +4277,30 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
     rt.set_titlebar_inset(76.0);
     finish_animations(&mut rt);
 
-    // 1. Sidebar open: 56pt titlebar band clears 76pt macOS traffic lights, and the persistent
-    //    `sidebar-toggle` sits at the trailing end of the sidebar header.
-    let titlebar = element(&rt, "sidebar-titlebar").rect;
-    assert_eq!(titlebar[3], 56.0);
+    // 1. Sidebar open: 44pt sidebar-header (mt 8pt) clears 76pt macOS traffic lights.
+    let header = element(&rt, "sidebar-header").rect;
+    assert_eq!((header[1], header[3]), (9.0, 44.0));
+    assert!(
+        !on_screen(&rt, "Blood Notes"),
+        "title text must yield to macOS traffic lights when titlebar_inset > 0"
+    );
     let toggle_open = element(&rt, "sidebar-toggle").rect;
     assert!(
         toggle_open[0] >= 76.0 && toggle_open[0] + toggle_open[2] <= SIDEBAR_WIDTH,
         "open sidebar-toggle at {toggle_open:?} must sit inside the sidebar past 76pt"
     );
 
-    // 2. Sidebar collapsed: `sidebar-toggle` springs right past the 76pt traffic lights, and the
-    //    card toolbar's Search / New Note controls follow it with zero overlap.
+    // 2. Sidebar collapsed: `sidebar-toggle` mounts at the leading edge of `editor-toolbar`
+    //    past the 76pt traffic lights, followed by the separator and Search / New Note controls.
     command(&mut rt, '\\', false);
     finish_animations(&mut rt);
     assert!(!rt.state.sidebar_open());
-    let toolbar = element(&rt, "toolbar").rect;
-    assert_eq!(toolbar[3], 48.0);
+    let toolbar = element(&rt, "editor-toolbar").rect;
+    assert_eq!(toolbar[3], 44.0);
     let toggle_closed = element(&rt, "sidebar-toggle").rect;
     assert!(
         toggle_closed[0] >= 76.0 && toggle_closed[0] < toggle_open[0],
-        "collapsed sidebar-toggle at {toggle_closed:?} must slide past 76pt (was {toggle_open:?})"
+        "collapsed sidebar-toggle at {toggle_closed:?} must clear 76pt (was {toggle_open:?})"
     );
     for key in ["toolbar-search-btn", "toolbar-new-note-btn"] {
         let rect = element(&rt, key).rect;
@@ -4341,48 +4345,45 @@ fn geist_split_view_card_padding_resize_and_shortcut() {
     let mut rt = real_app("note-arch", DESKTOP);
     finish_animations(&mut rt);
 
-    // Body pane is framed inside the 8pt window inset on top, right, and bottom while open.
+    // Body pane uses `shadcn-geist` inset gutters: 8pt top/right/bottom and 1pt left at the
+    // visible sidebar boundary so the 1px outer material shadow is never clipped.
     let pane_open = element(&rt, "main-pane").rect;
-    assert_eq!(pane_open[0], SIDEBAR_WIDTH);
+    assert_eq!(pane_open[0], SIDEBAR_WIDTH + 1.0);
     assert_eq!(pane_open[1], 8.0);
     assert_eq!(DESKTOP.0 - (pane_open[0] + pane_open[2]), 8.0);
     assert_eq!(DESKTOP.1 - (pane_open[1] + pane_open[3]), 8.0);
 
-    // Hovering directly on the visible card left border (and ±4pt around it) shows the column
-    // resize cursor, and dragging straight from the border widens the sidebar live.
+    // Hovering directly on the seam (and ±4pt around it) activates the 1px cursor-centered
+    // gradient hover state, tracks pointer Y, and shows `Cursor::ResizeEw`.
     for x in [SIDEBAR_WIDTH - 4.0, SIDEBAR_WIDTH, SIDEBAR_WIDTH + 4.0] {
-        rt.pointer_move(x, 400.0);
+        rt.pointer_move(x, 340.0);
+        settle(&mut rt);
+        assert!(rt.state.resize_hovered, "expected resize_hovered at x={x}");
+        assert_eq!(rt.state.resize_pointer_y, Some(340.0));
         assert_eq!(
             rt.cursor(),
-            rune::Cursor::ResizeColumn,
-            "expected ResizeColumn cursor at x={x}"
+            rune::Cursor::ResizeEw,
+            "expected ResizeEw cursor at x={x}"
         );
     }
-    rt.pointer_down(SIDEBAR_WIDTH, 400.0);
-    rt.pointer_move(SIDEBAR_WIDTH + 60.0, 400.0);
-    rt.pointer_up(SIDEBAR_WIDTH + 60.0, 400.0);
-    finish_animations(&mut rt);
-    assert_eq!(rt.state.sidebar.width(), SIDEBAR_WIDTH + 60.0);
-    assert_eq!(element(&rt, "main-pane").rect[0], SIDEBAR_WIDTH + 60.0);
 
-    // Double-click handle resets width back to default.
-    rt.click("sidebar-resize-handle");
-    rt.click("sidebar-resize-handle");
+    // Dragging straight from the border resizes live, updates pointer Y during drag, and
+    // clamps cleanly at max width (`Cursor::ResizeW`).
+    rt.pointer_down(SIDEBAR_WIDTH, 340.0);
+    rt.pointer_move(SIDEBAR_WIDTH + 60.0, 410.0);
+    settle(&mut rt);
+    assert_eq!(rt.state.resize_pointer_y, Some(410.0));
+    assert!(rt.state.sidebar_drag.is_some());
+    rt.pointer_up(SIDEBAR_WIDTH + 60.0, 410.0);
     finish_animations(&mut rt);
-    assert_eq!(rt.state.sidebar.width(), SIDEBAR_WIDTH);
+    assert_eq!(rt.state.sidebar_width, SIDEBAR_WIDTH + 60.0);
+    assert_eq!(element(&rt, "main-pane").rect[0], SIDEBAR_WIDTH + 60.0 + 1.0);
 
-    // Dragging below half-minimum (< 110pt) collapses the sidebar cleanly.
-    rt.pointer_down(SIDEBAR_WIDTH, 400.0);
-    rt.pointer_move(80.0, 400.0);
-    rt.pointer_up(80.0, 400.0);
-    finish_animations(&mut rt);
-    assert!(!rt.state.sidebar_open());
-
-    // ⇧⌘B toggles the sidebar back open, then closed again framing all four edges with 8pt inset.
-    command(&mut rt, 'b', true);
-    finish_animations(&mut rt);
-    assert!(rt.state.sidebar_open());
-    command(&mut rt, 'b', true);
+    // Single-click (< 3pt move) on the resize rail toggles the sidebar hidden (`shadcn-geist`),
+    // framing all four card edges with 8pt padding and keeping the handle on the 8pt card edge.
+    let seam = rt.state.sidebar_width;
+    rt.pointer_down(seam, 300.0);
+    rt.pointer_up(seam, 300.0);
     finish_animations(&mut rt);
     assert!(!rt.state.sidebar_open());
     let pane_closed = element(&rt, "main-pane").rect;
@@ -4390,4 +4391,36 @@ fn geist_split_view_card_padding_resize_and_shortcut() {
     assert_eq!(pane_closed[1], 8.0);
     assert_eq!(DESKTOP.0 - (pane_closed[0] + pane_closed[2]), 8.0);
     assert_eq!(DESKTOP.1 - (pane_closed[1] + pane_closed[3]), 8.0);
+
+    // Hovering the hidden card's left outline (`x = 8pt`) shows `Cursor::ResizeE`, and
+    // single-clicking reopens the sidebar at its remembered width.
+    rt.pointer_move(8.0, 300.0);
+    assert_eq!(rt.cursor(), rune::Cursor::ResizeE);
+    rt.pointer_down(8.0, 300.0);
+    rt.pointer_up(8.0, 300.0);
+    finish_animations(&mut rt);
+    assert!(rt.state.sidebar_open());
+    assert_eq!(rt.state.sidebar_width, SIDEBAR_WIDTH + 60.0);
+
+    // Hovering `sidebar-toggle` triggers the `shadcn-geist` inner-line close hint animation.
+    let toggle = element(&rt, "sidebar-toggle").rect;
+    rt.pointer_move(toggle[0] + toggle[2] / 2.0, toggle[1] + toggle[3] / 2.0);
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .sidebar_icon_hint
+            .is_some_and(|h| h.is_close),
+        "hovering open sidebar-toggle must trigger close hint animation"
+    );
+
+    // Dragging inward below collapse threshold (< 110pt) collapses cleanly; ⇧⌘B toggles back.
+    let cur = rt.state.sidebar_width;
+    rt.pointer_down(cur, 400.0);
+    rt.pointer_move(80.0, 400.0);
+    rt.pointer_up(80.0, 400.0);
+    finish_animations(&mut rt);
+    assert!(!rt.state.sidebar_open());
+    command(&mut rt, 'b', true);
+    finish_animations(&mut rt);
+    assert!(rt.state.sidebar_open());
 }

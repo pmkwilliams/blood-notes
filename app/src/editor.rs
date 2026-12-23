@@ -10,7 +10,7 @@ use crate::theme::{
 use crate::icons;
 use crate::ui::{
     chrome_button, danger_button, ghost_button, icon_button, ink_button, list_progress,
-    popover_surface, press_down, press_up, selection_tick, unbounded,
+    popover_surface, press_down, press_up, selection_tick, sidebar_toggle_button, unbounded,
 };
 use rune::{
     Align, Anim, Block, CodeBlockStyle, Color, Curve, Cursor, Easing, El, Key, KeyEvent, Mark,
@@ -294,10 +294,8 @@ pub fn page(
         .h_full()
         .min_w(0.0)
         .min_h(0.0)
-        .fill(t.canvas);
-    if mobile {
-        pane = pane.child(editor_toolbar(s, note, t, true, titlebar_inset));
-    }
+        .fill(t.canvas)
+        .child(editor_toolbar(s, note, t, mobile, titlebar_inset));
     if s.detached_deleted_note {
         pane = pane.child(deleted_banner(t, mobile));
     } else if note.trashed {
@@ -539,37 +537,36 @@ fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
     more
 }
 
-/// Desktop toolbar rendered inside the framed, bordered `SplitView` body card.
-/// `SplitView` places and animates `sidebar-toggle` automatically; when the sidebar is collapsed,
-/// Search and New Note sit cleanly to its right.
-pub fn desktop_toolbar(s: &AppState, t: Palette) -> rune_kit::shell::Toolbar {
-    let mut tb = rune_kit::shell::Toolbar::new();
-    if !s.sidebar_open() {
-        tb = tb
-            .leading(chrome_button(
-                "toolbar-search-btn",
-                &icons::SEARCH,
-                "Search notes (⌘K)",
-                false,
-                t,
-                |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
-            ))
-            .leading(chrome_button(
-                "toolbar-new-note-btn",
-                &icons::NOTE_PLUS,
-                "New note (⌘N)",
-                false,
-                t,
-                |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
-            ));
-    }
-    if let Some(note) = &s.active_note {
-        if !note.trashed {
-            tb = tb.trailing(pin_button(note, t, false));
-        }
-        tb = tb.trailing(more_button(s, t, false));
-    }
-    tb
+/// Collapsed desktop header controls (`shadcn-geist` AppShell): animated `SidebarIcon` toggle
+/// + 16px vertical separator + Search & New Note, entering with a 150ms fade + 8px left slide.
+pub fn collapsed_sidebar_buttons(s: &AppState, t: Palette) -> El {
+    row()
+        .key("collapsed-sidebar-controls")
+        .gap(4.0)
+        .center_y()
+        .transition(Transition::opacity().combined(Transition::offset(-8.0, 0.0)))
+        .transition_motion(
+            Curve::tween(0.15, Easing::EASE_OUT),
+            Curve::tween(0.10, Easing::EASE_IN),
+        )
+        .child(sidebar_toggle_button(s, t))
+        .child(el().size(1.0, 16.0).mx(2.0).fill(t.border))
+        .child(chrome_button(
+            "toolbar-search-btn",
+            &icons::SEARCH,
+            "Search notes (⌘K)",
+            false,
+            t,
+            |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
+        ))
+        .child(chrome_button(
+            "toolbar-new-note-btn",
+            &icons::NOTE_PLUS,
+            "New note (⌘N)",
+            false,
+            t,
+            |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
+        ))
 }
 
 pub fn editor_toolbar(
@@ -582,6 +579,8 @@ pub fn editor_toolbar(
     let mut left = row().center_y();
     if mobile {
         left = left.child(back_button(t, titlebar_inset > 0.0));
+    } else if !s.sidebar_open() {
+        left = left.child(collapsed_sidebar_buttons(s, t));
     }
 
     let mut actions = row().gap(space::S1).center_y();
@@ -592,6 +591,9 @@ pub fn editor_toolbar(
 
     let leading = if mobile && titlebar_inset > 0.0 {
         titlebar_inset + 14.0
+    } else if !mobile && !s.sidebar_open() && titlebar_inset > 0.0 {
+        // The inset body card already starts 8pt from the window edge, so pad past traffic lights.
+        (titlebar_inset + 12.0 - FRAME_INSET).max(12.0)
     } else {
         0.0
     };

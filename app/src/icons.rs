@@ -82,11 +82,19 @@ pub static HASH: Icon = Icon {
     body: r#"<path d="M6.5 2.75L5 13.25M11 2.75L9.5 13.25M3 5.75H13.25M2.75 10.25H13" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
-/// A window with its left rail.
-pub static SIDEBAR: Icon = Icon {
-    name: "bn-sidebar",
-    view: 16.0,
-    body: r#"<path d="M4 3H12A1.75 1.75 0 0 1 13.75 4.75V11.25A1.75 1.75 0 0 1 12 13H4A1.75 1.75 0 0 1 2.25 11.25V4.75A1.75 1.75 0 0 1 4 3ZM6.25 3V13" stroke="currentColor" stroke-width="1.5" stroke-linejoin="round"/>"#,
+/// Stationary outer frame of `shadcn-geist`'s custom `SidebarIcon` (24×24 viewBox, rounded
+/// stroke matching Blood Notes' 1.5pt optical stroke weight at 17pt).
+pub static SIDEBAR_FRAME: Icon = Icon {
+    name: "bn-sidebar-frame",
+    view: 24.0,
+    body: r#"<rect width="18" height="18" x="3" y="3" rx="2" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Animated inner padding line of `shadcn-geist`'s custom `SidebarIcon` (`x=7, y=8..16`).
+pub static SIDEBAR_LINE: Icon = Icon {
+    name: "bn-sidebar-line",
+    view: 24.0,
+    body: r#"<line x1="7" y1="8" x2="7" y2="16" fill="none" stroke="currentColor" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
 /// Horizontal three-dot overflow trigger.

@@ -66,6 +66,25 @@ pub enum MobilePane {
     Editor,
 }
 
+/// Active drag session on the Geist sidebar resize rail. Movement < 3pt is treated as a
+/// single-click toggle; >= 3pt resizes live and suppresses the toggle click.
+#[derive(Clone, Copy, Debug)]
+pub struct SidebarDragState {
+    pub start_x: f32,
+    pub start_width: f32,
+    pub start_open: bool,
+    pub moved: bool,
+}
+
+/// One-shot hover hint animation for `shadcn-geist`'s `SidebarIcon` inner line (`680ms` open /
+/// `1050ms` close), matching `src/styles/motion.css`.
+#[derive(Clone, Copy, Debug)]
+pub struct SidebarIconHint {
+    pub is_close: bool,
+    pub started_at: Option<f64>,
+    pub elapsed: f32,
+}
+
 #[derive(Clone, Debug)]
 pub struct SlashMenuState {
     pub block_id: String,
@@ -401,10 +420,15 @@ pub struct AppState {
     pub window: Cell<WindowFacts>,
     /// Saved choices; `None` in demos and tests, which never touch the disk.
     prefs: Option<Prefs>,
-    /// Resizable, collapsible desktop sidebar pane state.
-    pub sidebar: rune_kit::shell::PaneState,
-    /// Active drag gesture on the straddling sidebar resize handle: `(start_window_x, start_width)`.
-    pub sidebar_drag: Option<(f32, f32)>,
+    /// Desktop Geist `AppShell` sidebar open state, settled width, live drag state, and resize
+    /// rail hover/pointer-Y tracking (`--pointer-y` for the 1px ±192px cursor-centered gradient).
+    pub sidebar_open: bool,
+    pub sidebar_width: f32,
+    pub sidebar_live_width: Option<f32>,
+    pub sidebar_drag: Option<SidebarDragState>,
+    pub resize_hovered: bool,
+    pub resize_pointer_y: Option<f32>,
+    pub sidebar_icon_hint: Option<SidebarIconHint>,
     pub mobile_pane: MobilePane,
     pub filter_mode: FilterMode,
     pub selected_tag: Option<String>,
@@ -551,7 +575,9 @@ impl AppState {
             _ => self.follow_system_theme = true,
         }
         if let Some(w) = prefs.get::<f64>("sidebar_width") {
-            self.sidebar.set_width(w as f32);
+            self.sidebar_width = (w as f32)
+                .round()
+                .clamp(crate::theme::SIDEBAR_MIN_WIDTH, crate::theme::SIDEBAR_MAX_WIDTH);
         }
         self.prefs = Some(prefs);
     }
@@ -610,9 +636,13 @@ impl AppState {
             follow_system_theme: false,
             window: Cell::default(),
             prefs: None,
-            sidebar: rune_kit::shell::PaneState::new(crate::theme::SIDEBAR_WIDTH)
-                .range(crate::theme::SIDEBAR_MIN_WIDTH, crate::theme::SIDEBAR_MAX_WIDTH),
+            sidebar_open: true,
+            sidebar_width: crate::theme::SIDEBAR_WIDTH,
+            sidebar_live_width: None,
             sidebar_drag: None,
+            resize_hovered: false,
+            resize_pointer_y: None,
+            sidebar_icon_hint: None,
             mobile_pane: MobilePane::List,
             filter_mode: FilterMode::All,
             selected_tag: None,
@@ -718,6 +748,7 @@ impl AppState {
         if self.poll_code_copy(now_secs, tx) {
             changed = true;
         }
+        changed |= self.poll_sidebar_icon_hint(now_secs, tx);
         changed |= self.poll_clock(tx);
 
         // 0. Pick up formatting-only mutations in `doc_edit` (⌘B, ⌘I, Tab indent, Backspace
@@ -2045,8 +2076,6 @@ impl AppState {
             self.dismiss_slash_menu();
         } else if self.sidebar_drag.is_some() {
             self.end_sidebar_resize(true);
-        } else if !self.window.get().mobile && self.sidebar.is_peeking() {
-            self.sidebar.end_peek();
         } else if self.confirm_empty_trash || self.confirm_purge_active {
             self.confirm_empty_trash = false;
             self.confirm_purge_active = false;
@@ -2373,19 +2402,62 @@ impl AppState {
     }
 
     pub fn sidebar_open(&self) -> bool {
-        self.sidebar.is_open()
+        self.sidebar_open
+    }
+
+    /// Current rendered width of the desktop sidebar in points (tracks live drag 1:1, else
+    /// settled width when open or `0.0` when hidden).
+    pub fn sidebar_display_width(&self) -> f32 {
+        if let Some(live) = self.sidebar_live_width {
+            live
+        } else if self.sidebar_open {
+            self.sidebar_width
+        } else {
+            0.0
+        }
     }
 
     pub fn set_sidebar_open(&mut self, open: bool) {
-        self.sidebar.set_open(open);
+        if self.sidebar_open != open {
+            self.sidebar_icon_hint = None;
+        }
+        self.sidebar_open = open;
+        self.sidebar_live_width = None;
         if !open {
             self.tag_popover_open = false;
         }
     }
 
     pub fn toggle_sidebar(&mut self) {
-        self.sidebar.toggle();
-        self.tag_popover_open = false;
+        let next = !self.sidebar_open;
+        self.set_sidebar_open(next);
+    }
+
+    /// Triggers one-shot `shadcn-geist` hover hint animation (`680ms` open / `1050ms` close)
+    /// on pointer entry to the sidebar toggle button.
+    pub fn trigger_sidebar_icon_hint(&mut self, tx: &mut Tx) {
+        self.sidebar_icon_hint = Some(SidebarIconHint {
+            is_close: self.sidebar_open,
+            started_at: None,
+            elapsed: 0.0,
+        });
+        tx.wake_after(Duration::from_millis(1));
+    }
+
+    fn poll_sidebar_icon_hint(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
+        let Some(hint) = self.sidebar_icon_hint.as_mut() else {
+            return false;
+        };
+        let duration = if hint.is_close { 1.05 } else { 0.68 };
+        let start = *hint.started_at.get_or_insert(now_secs);
+        let elapsed = (now_secs - start).max(0.0) as f32;
+        if elapsed >= duration {
+            self.sidebar_icon_hint = None;
+            return true;
+        }
+        hint.elapsed = elapsed;
+        tx.wake_after(Duration::from_millis(16));
+        true
     }
 
     pub fn save_sidebar_width(&mut self, width: f32) {
@@ -2396,34 +2468,80 @@ impl AppState {
         }
     }
 
-    pub fn begin_sidebar_resize(&mut self, window_x: f32) {
-        self.sidebar_drag = Some((window_x, self.sidebar.width()));
+    pub fn begin_sidebar_resize(&mut self, window_x: f32, window_y: f32) {
+        self.resize_pointer_y = Some(window_y);
+        let start_width = if self.sidebar_open {
+            self.sidebar_width
+        } else {
+            0.0
+        };
+        self.sidebar_drag = Some(SidebarDragState {
+            start_x: window_x,
+            start_width,
+            start_open: self.sidebar_open,
+            moved: false,
+        });
     }
 
-    pub fn move_sidebar_resize(&mut self, window_x: f32) -> bool {
-        let Some((start_x, start_w)) = self.sidebar_drag else {
-            return false;
+    pub fn move_sidebar_resize(&mut self, window_x: f32, window_y: f32) -> bool {
+        let prev_y = self.resize_pointer_y;
+        self.resize_pointer_y = Some(window_y);
+        let Some(mut drag) = self.sidebar_drag else {
+            return prev_y != self.resize_pointer_y;
         };
-        let before = (self.sidebar.width(), self.sidebar.is_open());
-        self.sidebar.drag_to(start_w + (window_x - start_x));
-        (self.sidebar.width(), self.sidebar.is_open()) != before
+        let dx = window_x - drag.start_x;
+        if !drag.moved && dx.abs() >= 3.0 {
+            drag.moved = true;
+        }
+        self.sidebar_drag = Some(drag);
+        if !drag.moved {
+            return prev_y != self.resize_pointer_y;
+        }
+        // Smooth live dragging matching `shadcn-geist` `app-shell-layout.ts`:
+        // follows the pointer 1:1 above the collapse threshold and snaps to 0 below 23px.
+        let raw = (drag.start_width + dx).clamp(0.0, crate::theme::SIDEBAR_MAX_WIDTH);
+        let live = if !drag.start_open && raw < 29.0 {
+            0.0
+        } else if raw < 23.0 {
+            0.0
+        } else {
+            raw
+        };
+        let prev_live = self.sidebar_live_width;
+        self.sidebar_live_width = Some(live);
+        self.tag_popover_open = false;
+        prev_live != self.sidebar_live_width || prev_y != self.resize_pointer_y
     }
 
     pub fn end_sidebar_resize(&mut self, cancelled: bool) {
-        let Some((_, start_w)) = self.sidebar_drag.take() else {
+        let Some(drag) = self.sidebar_drag.take() else {
             return;
         };
+        let live = self.sidebar_live_width.take();
         if cancelled {
-            self.sidebar.set_open(true);
-            self.sidebar.set_width(start_w);
-        } else if self.sidebar.is_open() {
-            self.save_sidebar_width(self.sidebar.width());
+            self.sidebar_open = drag.start_open;
+            if drag.start_open && drag.start_width >= crate::theme::SIDEBAR_MIN_WIDTH {
+                self.sidebar_width = drag.start_width;
+            }
+            return;
         }
-    }
-
-    pub fn reset_sidebar_width(&mut self) {
-        self.sidebar.reset_width();
-        self.save_sidebar_width(self.sidebar.width());
+        if !drag.moved {
+            // Single click on the resize rail toggles the sidebar cleanly (`shadcn-geist` AppShell).
+            self.toggle_sidebar();
+            return;
+        }
+        let final_w = live.unwrap_or(drag.start_width);
+        let collapse_at = crate::theme::SIDEBAR_MIN_WIDTH * 0.55; // 110pt collapse hysteresis
+        if final_w < collapse_at {
+            self.set_sidebar_open(false);
+        } else {
+            let settled = final_w
+                .round()
+                .clamp(crate::theme::SIDEBAR_MIN_WIDTH, crate::theme::SIDEBAR_MAX_WIDTH);
+            self.sidebar_width = settled;
+            self.set_sidebar_open(true);
+            self.save_sidebar_width(settled);
+        }
     }
 
     pub fn on_title_changed(&mut self, tx: &mut Tx) {

@@ -13,7 +13,7 @@ use crate::theme::{
 };
 use crate::ui::{
     brand_mark, chrome_button, danger_button, ghost_button, list_progress, popover_surface,
-    press_down, press_up, selection_tick, sync_dot,
+    press_down, press_up, selection_tick, sidebar_toggle_button, sync_dot,
 };
 use rune::{
     Align, Color, Current, Cursor, El, Key, KeyEvent, ScrollSpec, Side, col, el, icon, row, text,
@@ -48,10 +48,14 @@ pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32)
             rail = rail.child(mobile_search_bar(s, t));
         }
     } else {
-        // Desktop sits inside `SplitView`'s sidebar pane, which owns `sidebar-rail`, the
-        // deep shell background, the 56pt titlebar band + spring-traveling `sidebar-toggle`,
-        // horizontal `sidebar_padding(12, 10)`, and the inner-edge resize grip.
-        rail = rail.w_full().child(desktop_view_row(s, t));
+        // Desktop inner sidebar content keeps its settled width so rows never re-wrap while
+        // the outer `sidebar-rail` container animates width over 160ms `--geist-ease-out`.
+        rail = rail
+            .w(s.sidebar_width)
+            .shrink_by(0.0)
+            .fill(t.sidebar)
+            .child(header_row(s, t, false, titlebar_inset))
+            .child(desktop_view_row(s, t));
     }
     rail.children(active_filters(s, t, mobile))
         .child(note_list_scroll(s, t, mobile))
@@ -162,50 +166,80 @@ fn view_menu_trigger(s: &AppState, t: Palette, mobile: bool) -> El {
     group
 }
 
-fn header_row(s: &AppState, t: Palette, _mobile: bool, titlebar_inset: f32) -> El {
-    let on_macos_window = titlebar_inset > 0.0;
-    let mut header = row()
+fn header_row(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
+    if mobile {
+        let on_macos_window = titlebar_inset > 0.0;
+        let mut header = row()
+            .key("sidebar-header")
+            .w_full()
+            .h(if on_macos_window {
+                HEADER_HEIGHT + FRAME_INSET
+            } else {
+                HEADER_HEIGHT_MOBILE
+            })
+            .shrink_by(0.0)
+            .pl(if on_macos_window {
+                titlebar_inset + 14.0
+            } else {
+                gutter(true)
+            })
+            .pr(icon_gutter(true))
+            .justify_between()
+            .center_y()
+            .window_drag();
+        if on_macos_window {
+            header = header.pt(FRAME_INSET);
+        }
+        return header
+            .child(view_menu_trigger(s, t, true))
+            .child(chrome_button(
+                "btn-mobile-search-toggle",
+                &icons::SEARCH,
+                "Search notes",
+                true,
+                t,
+                |s: &mut AppState, tx: &mut rune::Tx| s.toggle_mobile_search(tx),
+            ));
+    }
+
+    // Desktop Geist sidebar header (`mt-2 h-11 px-2.5`): lines up dead-center with macOS
+    // traffic lights at `(16, 23)` and the 44pt main card header inside the 8pt inset.
+    let left_slot = if titlebar_inset > 0.0 {
+        el().w(titlebar_inset).h(1.0).shrink_by(0.0)
+    } else {
+        row()
+            .pl(12.0)
+            .gap(6.0)
+            .center_y()
+            .child(brand_mark(9.0, t))
+            .child(text("Blood Notes").font(ty::brand(false)).color(t.ink))
+    };
+
+    row()
         .key("sidebar-header")
         .w_full()
-        .h(if on_macos_window {
-            HEADER_HEIGHT + FRAME_INSET
-        } else {
-            HEADER_HEIGHT_MOBILE
-        })
+        .h(HEADER_HEIGHT)
+        .mt(FRAME_INSET + 1.0)
         .shrink_by(0.0)
-        .pl(if on_macos_window {
-            titlebar_inset + 14.0
-        } else {
-            gutter(true)
-        })
-        .pr(icon_gutter(true))
+        .pl(if titlebar_inset > 0.0 { 8.0 } else { 10.0 })
+        .pr(10.0)
         .justify_between()
         .center_y()
-        .window_drag();
-    if on_macos_window {
-        header = header.pt(FRAME_INSET);
-    }
-    header
-        .child(view_menu_trigger(s, t, true))
-        .child(chrome_button(
-            "btn-mobile-search-toggle",
-            &icons::SEARCH,
-            "Search notes",
-            true,
-            t,
-            |s: &mut AppState, tx: &mut rune::Tx| s.toggle_mobile_search(tx),
-        ))
+        .window_drag()
+        .child(left_slot)
+        .children(s.sidebar_open().then(|| sidebar_toggle_button(s, t)))
 }
 
 /// Quiet, borderless desktop view switcher (`All Notes ▾`) paired with Search / New Note / New List
-/// directly beneath the `SplitView` titlebar band, aligned on the rail's 10pt text inset.
+/// directly beneath the sidebar header, aligned on the rail's 22pt text gutter.
 fn desktop_view_row(s: &AppState, t: Palette) -> El {
     row()
         .key("desktop-view-row")
         .w_full()
         .h(36.0)
         .shrink_by(0.0)
-        .pl(inset(false))
+        .pl(gutter(false) + inset(false))
+        .pr(10.0)
         .gap(6.0)
         .justify_between()
         .center_y()
@@ -299,6 +333,7 @@ fn active_filters(s: &AppState, t: Palette, mobile: bool) -> Option<El> {
         row()
             .key("active-filters")
             .w_full()
+            .px(gutter(false))
             .pt(4.0)
             .gap(6.0)
             .shrink_by(0.0)
@@ -515,7 +550,7 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
     }
 
     // Anchored under `btn-view-menu` at Align::Start so on desktop it covers the note rows'
-    // exact padded column (`sidebar.width() - 22pt`) with zero exposed sliver at any resize width.
+    // exact column (`sidebar_width - 24pt`) with zero exposed sliver at any resize width.
     let to_rows = if mobile { 0.0 } else { -(inset(false) - 8.0) };
     popover_surface(t)
         .key("tag-popover")
@@ -523,7 +558,7 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
         .w(if mobile {
             264.0
         } else {
-            (s.sidebar.width() - 22.0).max(198.0)
+            (s.sidebar_width - 2.0 * gutter(false)).max(176.0)
         })
         .offset(to_rows, 0.0)
         .max_h(if mobile { 380.0 } else { 360.0 })
@@ -551,6 +586,7 @@ fn note_list_scroll(s: &AppState, t: Palette, mobile: bool) -> El {
     let mut list = col()
         .key("note-list-scroll")
         .w_full()
+        .px(if mobile { 0.0 } else { gutter(false) })
         .pt(if mobile { 4.0 } else { 6.0 })
         .pb(20.0)
         .gap(if mobile { 0.0 } else { 2.0 });
@@ -914,6 +950,8 @@ fn desktop_footer(s: &AppState, t: Palette) -> El {
     row()
         .key("sidebar-footer")
         .w_full()
+        .pl(gutter(false))
+        .pr(10.0)
         .py(8.0)
         .shrink_by(0.0)
         .justify_between()

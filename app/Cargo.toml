@@ -1,6 +1,6 @@
 [package]
 name = "blood-notes"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2024"
 description = "Minimal, local-first notes and checklists app built with Blood and Rune"
 
@@ -21,7 +21,6 @@ blood-ffi = []
 
 [dependencies]
 rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["shell-layout"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 

@@ -15,7 +15,8 @@ pub mod ui;
 
 use crate::command_palette::command_palette_view;
 use crate::editor::{
-    back_button, desktop_toolbar, editor_view, overflow_menu, slash_menu_popover, toolbar_bar,
+    back_button, collapsed_sidebar_buttons, editor_view, overflow_menu, slash_menu_popover,
+    toolbar_bar,
 };
 use crate::sidebar::{sidebar_view, tag_popover};
 use crate::state::{
@@ -23,18 +24,15 @@ use crate::state::{
 };
 use crate::sync_modal::sync_modal_view;
 use crate::theme::{
-    BUNDLED_FONTS, FONT_FAMILIES, FRAME_INSET, HEADER_HEIGHT, MOBILE_BREAKPOINT, Palette, radius,
-    ty,
+    BUNDLED_FONTS, FONT_FAMILIES, FRAME_INSET, HEADER_HEIGHT, MOBILE_BREAKPOINT, Palette,
+    SIDEBAR_MAX_WIDTH, SIDEBAR_MIN_WIDTH, radius, ty,
 };
 use crate::todo_list::todo_list_view;
 use crate::ui::{ghost_button, toast_view};
 use rune::{
     Anim, App, AppSpec, BackGestureEvent, Color, Curve, Cursor, Cx, Drag, Easing, El, Key,
-    KeyEvent, Phase, Spring, TextEdit, Titlebar, Tx, col, el, row, text,
+    KeyEvent, Phase, TextEdit, Titlebar, Tx, col, el, row, text,
 };
-use rune_kit::ControlSize;
-use rune_kit::shell::{self, PaneMotion, SidebarPeek, SidebarToggle, SplitView};
-use std::time::Duration;
 
 /// The panes, inside the safe areas and above the soft keyboard.
 const CONTENT_KEY: &str = "app-content";
@@ -59,7 +57,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             todo_list_view(s, note, t, mobile, titlebar_inset)
         }
         Some(note) => editor_view(s, note, t, mobile, titlebar_inset),
-        None => empty_canvas_view(t, mobile, titlebar_inset),
+        None => empty_canvas_view(s, t, mobile, titlebar_inset),
     };
 
     let editor_visible = !mobile || s.mobile_pane == MobilePane::Editor;
@@ -93,72 +91,88 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         col_body.child(stack.key(CONTENT_KEY).grow(1.0).min_h(0.0))
     } else {
-        // Desktop uses the Geist `SplitView` app shell: deep outer canvas, resizable/collapsible
-        // sidebar with edge peek, spring-traveling `sidebar-toggle` icon, and a framed, padded,
-        // 1px-bordered rounded body card with its toolbar inside.
-        let mut main_body = col().w_full().h_full().min_h(0.0);
+        // Desktop matches `shadcn-geist` `AppShell` (`src/blocks/app-shell.tsx` & `sidebar-chrome.ts`):
+        // - Deep `bg-sidebar` outer host (`#FCFCFC` light / `#000000` dark)
+        // - Resizable sidebar with 160ms `--geist-ease-out` snap/toggle motion (instant while dragging)
+        // - Framed `rounded-md` (6px) `bg-background` body surface with `8px` outer gutters
+        //   (`1px` left when sidebar is open so the 1px outer material shadow outline isn't clipped)
+        //   and exact 3-layer `--ds-shadow-border-small` material shadow
+        // - 10px resize rail centered on the seam with a 1px cursor-centered vertical linear
+        //   gradient fading ±192px (25% foreground on hover, crimson ring while dragging)
+        let shown_w = s.sidebar_display_width();
+        let dragging = s.sidebar_drag.as_ref().is_some_and(|d| d.moved);
+        let snap_anim: Anim = if dragging || cx.is_reduced_motion() {
+            Anim::INSTANT
+        } else {
+            Curve::tween(0.16, Easing::cubic(0.16, 1.0, 0.3, 1.0)).into()
+        };
+
+        let sidebar_slot = el()
+            .key("sidebar-rail")
+            .role("region")
+            .label("Sidebar")
+            .w(shown_w)
+            .h_full()
+            .shrink_by(0.0)
+            .clip_soft(0.0)
+            .frame_motion(snap_anim)
+            .child(sidebar_view(s, t, false, titlebar_inset));
+
+        let mut inner_card = col()
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .radius(radius::MD)
+            .clip_rounded(radius::MD);
         if s.is_temporary_session {
-            main_body = main_body.child(temporary_session_bar(
-                s.active_note.is_some(),
-                t,
-                false,
-            ));
+            inner_card = inner_card.child(temporary_session_bar(s.active_note.is_some(), t, false));
         }
         if s.save_error.is_some() {
-            main_body = main_body.child(save_error_bar(t, false));
+            inner_card = inner_card.child(save_error_bar(t, false));
         }
-        main_body = main_body.child(main_pane.grow(1.0).min_h(0.0));
+        inner_card = inner_card.child(main_pane.grow(1.0).min_h(0.0));
 
-        let kit = t.kit();
-        let split = SplitView::new(main_body)
-            .sidebar(
-                &s.sidebar,
-                |s: &mut AppState| &mut s.sidebar,
-                sidebar_view(s, t, false, titlebar_inset),
-            )
-            .toolbar(desktop_toolbar(s, t))
-            .titlebar_inset(titlebar_inset)
-            .frame_inset(FRAME_INSET)
-            .toolbar_in_panel()
-            .sidebar_padding(12.0, 10.0)
-            .sidebar_toggle(
-                SidebarToggle::new()
-                    .size(ControlSize::Large)
-                    .past_lights(14.0)
-                    .edge(16.0)
-                    .gap(6.0)
-                    .in_header()
-                    .shortcut("⌘\\"),
-            )
-            .pane_motion(
-                PaneMotion::new()
-                    .spring(Spring::new(0.3, 0.0))
-                    .scale_with_width(480.0, 0.15, 0.3)
-                    .fade_tail(0.15),
-            )
-            .sidebar_peek(
-                SidebarPeek::new()
-                    .edge(16.0, Duration::from_millis(40))
-                    .toggle_delay(Duration::from_millis(80))
-                    .below(HEADER_HEIGHT + FRAME_INSET)
-                    .hold(15.0, Duration::from_millis(100))
-                    .spring(Spring::new(0.18, 0.0)),
-            )
-            .reduced_motion(cx.is_reduced_motion())
-            .pane_keys("sidebar-rail", "main-pane", "inspector-pane")
-            .grip_keys("sidebar-grip", "inspector-grip")
-            .sidebar_toggle_key("sidebar-toggle")
-            .on_sidebar_width_change(|s: &mut AppState, w| s.save_sidebar_width(w))
-            .build(&kit);
+        let card = col()
+            .key("main-pane")
+            .role("main")
+            .w_full()
+            .grow(1.0)
+            .min_w(0.0)
+            .min_h(0.0)
+            .fill(t.canvas)
+            .radius(radius::MD)
+            .border(1.0, t.inset_card_outline())
+            .border_layout()
+            .box_shadow(t.inset_card_shadow())
+            .child(inner_card);
 
-        let mut shell_wrap = el()
+        let main_col = col()
+            .key("main-column")
+            .grow(1.0)
+            .min_w(0.0)
+            .h_full()
+            .pt(FRAME_INSET)
+            .pr(FRAME_INSET)
+            .pb(FRAME_INSET)
+            .pl(if shown_w > 0.5 { 1.0 } else { FRAME_INSET })
+            .frame_motion(snap_anim)
+            .child(card);
+
+        let split = row()
+            .key(CONTENT_KEY)
+            .w_full()
+            .h_full()
+            .min_h(0.0)
+            .child(sidebar_slot)
+            .child(main_col);
+
+        let shell_wrap = el()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
-            .child(split.key(CONTENT_KEY).w_full().h_full());
-        if s.sidebar_open() || s.sidebar_drag.is_some() {
-            shell_wrap = shell_wrap.child(sidebar_resize_handle(s, t));
-        }
+            .child(split)
+            .child(sidebar_resize_handle(s, t, window_h, shown_w, snap_anim));
 
         col()
             .w_full()
@@ -202,7 +216,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let list_visible = if mobile {
         s.mobile_pane == MobilePane::List
     } else {
-        s.sidebar_open() || s.sidebar.is_peeking()
+        s.sidebar_open()
     };
     if list_visible && s.tag_popover_open {
         root = root.child(tag_popover(s, t, mobile).anchored_in(CONTENT_KEY));
@@ -234,53 +248,89 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     root
 }
 
-/// Straddling 10pt resize handle centered right on the seam between the sidebar and the
-/// bordered body card (`x = sidebar_width ± 5pt`). Shows a crisp Geist vertical hover/drag
-/// indicator line and `Cursor::ResizeColumn` so grabbing the visible card border always works.
-fn sidebar_resize_handle(s: &AppState, t: Palette) -> El {
+/// `shadcn-geist` `RESIZE_HANDLE_CLASS` (`src/lib/sidebar-chrome.ts`):
+/// 10px straddling hit target centered on the sidebar/main boundary (or translated onto the
+/// main card's 8px left outline when hidden), painting a 1px vertical linear gradient centered
+/// on `--pointer-y` fading ±192px (25% foreground on hover, crimson ring while dragging).
+/// Single click (< 3pt movement) toggles the sidebar; >= 3pt drags live.
+fn sidebar_resize_handle(
+    s: &AppState,
+    t: Palette,
+    window_h: f32,
+    shown_w: f32,
+    snap_anim: Anim,
+) -> El {
     let dragging = s.sidebar_drag.is_some();
-    let x = if s.sidebar_open() {
-        s.sidebar.width() - 5.0
+    let hidden = shown_w <= 0.5;
+    // When open, sits right on the sidebar/main seam (`shown_w`); when hidden, sits right on
+    // the 8px-inset main card's left outline (`FRAME_INSET`), matching `translate-x-[7px]`.
+    let center_x = if hidden { FRAME_INSET } else { shown_w };
+    let cursor = if hidden || shown_w <= SIDEBAR_MIN_WIDTH + 0.5 {
+        Cursor::ResizeE
+    } else if shown_w >= SIDEBAR_MAX_WIDTH - 0.5 {
+        Cursor::ResizeW
     } else {
-        -5.0
+        Cursor::ResizeEw
     };
-    let mut rail = el()
-        .w(2.0)
-        .h_full()
-        .radius(radius::PILL)
-        .fill(if dragging { t.ink_muted } else { t.ink_subtle })
-        .group_opacity(if dragging { 1.0 } else { 0.0 }, 1.0)
-        .opacity_motion(Anim::from(Curve::tween(0.12, Easing::EASE_OUT)));
-    if !dragging {
-        rail = rail.group_fill(t.ink_subtle);
+
+    let h = window_h.max(1.0);
+    let pointer_y = s.resize_pointer_y.unwrap_or(h * 0.5);
+    let fade = 192.0; // 12rem fade above & below pointer Y
+    let peak = if dragging {
+        Some(t.resize_drag_color())
+    } else if s.resize_hovered {
+        Some(t.resize_hover_color())
+    } else {
+        None
+    };
+
+    let mut line = el().w(1.0).h_full();
+    if let Some(color) = peak {
+        let mid = (pointer_y / h).clamp(0.0, 1.0);
+        let top = ((pointer_y - fade) / h).clamp(0.0, mid);
+        let bot = ((pointer_y + fade) / h).clamp(mid, 1.0);
+        let mut stops: Vec<(f32, Color)> = Vec::with_capacity(5);
+        if top > 0.0 {
+            stops.push((0.0, Color::TRANSPARENT));
+        }
+        stops.push((top, Color::TRANSPARENT));
+        stops.push((mid, color));
+        stops.push((bot, Color::TRANSPARENT));
+        if bot < 1.0 {
+            stops.push((1.0, Color::TRANSPARENT));
+        }
+        line = line.linear_gradient(std::f32::consts::PI, stops);
     }
 
     el().key("sidebar-resize-handle")
         .role("separator")
         .label("Resize sidebar")
-        .pin(
-            Some(x),
-            Some(FRAME_INSET + 10.0),
-            None,
-            Some(FRAME_INSET + 10.0),
-        )
+        .pin(Some(center_x - 5.0), Some(0.0), None, Some(0.0))
         .w(10.0)
+        .frame_motion(snap_anim)
         .center()
-        .hover_group()
-        .cursor(Cursor::ResizeColumn)
-        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| match d.phase {
-            Phase::Down => s.begin_sidebar_resize(d.window_point()[0]),
-            Phase::Move => {
-                if s.move_sidebar_resize(d.window_point()[0]) {
-                    tx.instant();
-                } else {
-                    tx.live_only();
-                }
-            }
-            Phase::Up => s.end_sidebar_resize(d.cancelled()),
+        .cursor(cursor)
+        .on_hover_change(|s: &mut AppState, inside, _| {
+            s.resize_hovered = inside;
         })
-        .on_double_press(|s: &mut AppState| s.reset_sidebar_width())
-        .child(rail)
+        .on_pointer_move_local(|s: &mut AppState, ev, _| {
+            s.resize_pointer_y = Some(ev.window_y);
+        })
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| {
+            let [wx, wy] = d.window_point();
+            match d.phase {
+                Phase::Down => s.begin_sidebar_resize(wx, wy),
+                Phase::Move => {
+                    if s.move_sidebar_resize(wx, wy) {
+                        tx.instant();
+                    } else {
+                        tx.live_only();
+                    }
+                }
+                Phase::Up => s.end_sidebar_resize(d.cancelled()),
+            }
+        })
+        .child(line)
 }
 
 /// Stands in for the soft keyboard in headless snapshots.
@@ -363,7 +413,21 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
     ))
 }
 
-fn empty_canvas_view(t: Palette, mobile: bool, titlebar_inset: f32) -> El {
+fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
+    let leading = if mobile && titlebar_inset > 0.0 {
+        titlebar_inset + 14.0
+    } else if !mobile && !s.sidebar_open() && titlebar_inset > 0.0 {
+        (titlebar_inset + 12.0 - FRAME_INSET).max(12.0)
+    } else {
+        0.0
+    };
+    let mut header = toolbar_bar(t, mobile, leading);
+    if mobile {
+        header = header.child(back_button(t, leading > 0.0));
+    } else if !s.sidebar_open() {
+        header = header.child(collapsed_sidebar_buttons(s, t));
+    }
+
     let center_box = col()
         .grow(1.0)
         .w_full()
@@ -428,16 +492,12 @@ fn empty_canvas_view(t: Palette, mobile: bool, titlebar_inset: f32) -> El {
                 )
         }));
 
-    let mut canvas = col().w_full().h_full().fill(t.canvas);
-    if mobile {
-        let leading = if titlebar_inset > 0.0 {
-            titlebar_inset + 14.0
-        } else {
-            0.0
-        };
-        canvas = canvas.child(toolbar_bar(t, true, leading).child(back_button(t, leading > 0.0)));
-    }
-    canvas.child(center_box)
+    col()
+        .w_full()
+        .h_full()
+        .fill(t.canvas)
+        .child(header)
+        .child(center_box)
 }
 
 /// Global keyboard shortcuts. Runs before the focused field sees a key, so anything not meant
@@ -446,10 +506,6 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
     let mods = ev.mods;
     let plain = !mods.cmd && !mods.ctrl && !mods.alt && !mods.shift;
     let dialog_open = s.palette_open || s.sync_modal_open;
-    if !dialog_open && shell::is_sidebar_toggle(ev) {
-        s.toggle_sidebar();
-        return true;
-    }
     // Shift (or Caps Lock) may deliver the letter in either case.
     let shortcut = match &ev.key {
         Key::Escape => return s.go_back(),
@@ -514,6 +570,8 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ('2', false) if !mods.alt => s.go_to_filter(FilterMode::Lists),
         ('3', false) if !mods.alt => s.go_to_filter(FilterMode::Trash),
         ('\\', _) => s.toggle_sidebar(),
+        ('b', true) => s.toggle_sidebar(),
+        ('b', false) if !tx.text_focused() => s.toggle_sidebar(),
         (',', _) if s.sync_modal_open => s.close_sync_modal(),
         (',', _) => s.open_sync_modal(),
         _ => return false,
@@ -750,9 +808,9 @@ pub fn build_app_spec() -> AppSpec<AppState> {
 
 fn build_app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
-        // Traffic lights centred vertically on the 48pt toolbar inside the 8pt-inset framed card
-        // (y = 8 + (48 - 14)/2 = 25pt), matching Rune's Geist SplitView app shell.
-        .titlebar(Titlebar::new(HEADER_HEIGHT + FRAME_INSET).traffic_lights(16.0, 25.0))
+        // Traffic lights centred vertically on the 44pt header inside the 8pt-inset Geist body
+        // surface (y = 8 + (44 - 14)/2 = 23pt).
+        .titlebar(Titlebar::new(HEADER_HEIGHT + FRAME_INSET).traffic_lights(16.0, 23.0))
         .on_key_capture(handle_global_key)
         .on_back_gesture(handle_back_gesture)
         .on_open_url(|s: &mut AppState, url: &str, _| s.handle_open_url(url))

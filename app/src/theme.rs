@@ -38,15 +38,15 @@ pub mod space {
 pub const MOBILE_BREAKPOINT: f32 = 720.0;
 
 /// Desktop sidebar rail default width and resize bounds.
-pub const SIDEBAR_WIDTH: f32 = 288.0;
-pub const SIDEBAR_MIN_WIDTH: f32 = 220.0;
-pub const SIDEBAR_MAX_WIDTH: f32 = 420.0;
+pub const SIDEBAR_WIDTH: f32 = 276.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+pub const SIDEBAR_MAX_WIDTH: f32 = 380.0;
 
-/// Outer window padding around the framed, bordered body pane on desktop.
+/// Outer window padding around the framed inset body surface on desktop (`py-2 pe-2`, `ps-2`/`ps-px`).
 pub const FRAME_INSET: f32 = 8.0;
 
-/// Desktop sidebar header and editor toolbar height.
-pub const HEADER_HEIGHT: f32 = 48.0;
+/// Desktop sidebar header and main card header height (`h-11` = 44px in `shadcn-geist`).
+pub const HEADER_HEIGHT: f32 = 44.0;
 
 /// Mobile header height for both panes.
 pub const HEADER_HEIGHT_MOBILE: f32 = 54.0;
@@ -101,13 +101,13 @@ impl Palette {
         Self {
             dark: false,
             canvas: Color::srgb(0xffffff),
-            sidebar: Color::srgb(0xf4f4f5),
-            surface: Color::srgb(0xededef),
-            surface_hover: Color::srgb(0xe4e4e7),
+            sidebar: Color::srgb(0xfcfcfc),
+            surface: Color::srgb(0xf2f2f2),
+            surface_hover: Color::srgb(0xe8e8e8),
             ink: Color::srgb(0x171717),
             ink_muted: Color::srgb(0x4d4d4d),
             ink_subtle: Color::srgb(0x575757),
-            border: Color::srgb(0xe4e4e7),
+            border: Color::srgb(0xebebeb),
             border_strong: Color::srgba(0x00000024),
             checkbox_border: Color::srgba(0x00000070),
             primary_bg: Color::srgb(0x171717),
@@ -125,14 +125,14 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            canvas: Color::srgb(0x0d0d0d),
+            canvas: Color::srgb(0x0a0a0a),
             sidebar: Color::srgb(0x000000),
-            surface: Color::srgb(0x171717),
-            surface_hover: Color::srgb(0x222222),
+            surface: Color::srgb(0x1a1a1a),
+            surface_hover: Color::srgb(0x242424),
             ink: Color::srgb(0xededed),
             ink_muted: Color::srgb(0xa1a1a1),
             ink_subtle: Color::srgb(0x8a8a8a),
-            border: Color::srgb(0x222222),
+            border: Color::srgb(0x2e2e2e),
             border_strong: Color::srgba(0xffffff26),
             checkbox_border: Color::srgba(0xffffff5c),
             primary_bg: Color::srgb(0xededed),
@@ -147,39 +147,72 @@ impl Palette {
         }
     }
 
-    /// Maps the Geist-Blood palette onto a `rune_kit::Kit` for the desktop `SplitView` shell.
-    pub fn kit(&self) -> rune_kit::Kit {
-        let mut k = rune_kit::Kit::neutral(self.dark);
-        k.c.page = self.sidebar;
-        k.c.bg_deep = self.sidebar;
-        k.c.bg_base = self.canvas;
-        k.c.layer_01 = self.surface;
-        k.c.layer_02 = self.surface_hover;
-        k.c.border_muted = self.border;
-        k.c.border_base = self.border;
-        k.c.border_strong = self.border_strong;
-        k.c.border_focus = self.ink_subtle;
-        k.c.text_base = self.ink;
-        k.c.text_muted = self.ink_muted;
-        k.c.text_faint = self.ink_subtle;
-        k.c.icon_base = self.ink;
-        k.c.icon_muted = self.ink_muted;
-        k.c.icon_faint = self.ink_subtle;
-        k.c.hover = self.surface_hover;
-        k.c.pressed = self.surface_hover;
-        k.c.bg_accent = self.accent_red;
-        k.c.text_accent = self.accent_red;
-        k.c.icon_accent = self.accent_red;
-        k.radius.lg = 10.0;
-        k.elevation.floating = vec![self.popover_shadow(), self.popover_contact_shadow()];
-        k.ty.ui = ty::UI;
-        k.ty.ui_medium = ty::UI_MEDIUM;
-        k.ty.small = ty::SMALL;
-        k.ty.small_medium = ty::SMALL_MEDIUM;
-        k.ty.body = ty::BODY;
-        k.ty.body_medium = ty::BODY_MEDIUM;
-        k.ty.mono = ty::MONO_XS;
-        k
+    /// Crisp 1px `shadcn-geist` `--ds-shadow-border-base` outline color (`#00000014` / `#FFFFFF25`).
+    pub fn inset_card_outline(&self) -> Color {
+        if self.dark {
+            Color::srgba(0xffffff25)
+        } else {
+            Color::srgba(0x00000014)
+        }
+    }
+
+    /// Subtle `shadcn-geist` `--ds-shadow-small` drop shadow under the inset body surface.
+    pub fn inset_card_shadow(&self) -> Shadow {
+        if self.dark {
+            Shadow {
+                x: 0.0,
+                y: 1.0,
+                blur: 2.0,
+                spread: 0.0,
+                color: Color::srgba(0x00000029),
+                inset: false,
+            }
+        } else {
+            Shadow {
+                x: 0.0,
+                y: 2.0,
+                blur: 2.0,
+                spread: 0.0,
+                color: Color::srgba(0x0000000a),
+                inset: false,
+            }
+        }
+    }
+
+    /// Resize handle hover peak color: 25% foreground (`color-mix(var(--foreground) 25%, transparent)`).
+    pub fn resize_hover_color(&self) -> Color {
+        if self.dark {
+            Color::srgba(0xededed40)
+        } else {
+            Color::srgba(0x17171740)
+        }
+    }
+
+    /// Resize handle active drag peak color (`var(--ring)` in Geist, using Blood's crimson ring).
+    pub fn resize_drag_color(&self) -> Color {
+        if self.dark {
+            self.error_text
+        } else {
+            self.accent_red
+        }
+    }
+
+    /// Ghost toggle hover fill matching `shadcn-geist` `gray-alpha-200` (`#00000014` / `#FFFFFF17`).
+    pub fn ghost_hover_bg(&self) -> Color {
+        if self.dark {
+            Color::srgba(0xffffff17)
+        } else {
+            Color::srgba(0x00000014)
+        }
+    }
+
+    /// Ghost toggle press fill matching `shadcn-geist` `gray-alpha-300` (`#0000001A` / `#FFFFFF21`).
+    pub fn ghost_press_bg(&self) -> Color {
+        if self.dark {
+            Color::srgba(0xffffff21)
+        } else {
+            Color::srgba(0x0000001a)
+        }
     }
 
     pub fn modal_contact_shadow(&self) -> Shadow {
