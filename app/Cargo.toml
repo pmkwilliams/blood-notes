@@ -1,6 +1,6 @@
 [package]
 name = "blood-notes"
-version = "0.1.7"
+version = "0.1.8"
 edition = "2024"
 description = "Minimal, local-first notes and checklists app built with Blood and Rune"
 
@@ -26,6 +26,7 @@ serde_json = "1"
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 libloading = "0.8"
+rune-sha = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
 ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
 tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
 

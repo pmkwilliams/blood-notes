@@ -41,10 +41,11 @@ dependencies = [
 
 [[package]]
 name = "blood-notes"
-version = "0.1.7"
+version = "0.1.8"
 dependencies = [
  "libloading",
  "rune",
+ "rune-sha",
  "serde",
  "serde_json",
  "tungstenite",
@@ -1097,6 +1098,11 @@ dependencies = [
  "rune-spell",
  "rune-text",
 ]
+
+[[package]]
+name = "rune-sha"
+version = "0.1.0"
+source = "git+https://github.com/anomalyco/rune?rev=080b6271e3f0d3e15b2d7c0a718265217a6a8084#080b6271e3f0d3e15b2d7c0a718265217a6a8084"
 
 [[package]]
 name = "rune-shape"

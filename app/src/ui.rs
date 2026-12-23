@@ -141,7 +141,7 @@ pub fn list_progress(done: i64, total: i64, t: Palette) -> El {
     }
     if done >= total {
         return icon(&icons::CHECK, 12.0)
-            .color(t.ink_muted)
+            .color(t.accent_warm_ink)
             .shrink_by(0.0);
     }
     let ratio = (done.max(0) as f32 / total as f32).clamp(0.0, 1.0);
@@ -157,14 +157,14 @@ pub fn list_progress(done: i64, total: i64, t: Palette) -> El {
             el().pin(Some(0.0), Some(0.0), None, Some(0.0))
                 .w(fill_w)
                 .radius(radius::PILL)
-                .fill(t.ink_muted),
+                .fill(t.accent_warm_ink),
         );
     }
     track
 }
 
-/// Neutral 2pt rounded vertical selection edge pinned inside an active menu or palette row,
-/// gliding smoothly via `matched_in_place`.
+/// Warm parchment-gold 2pt rounded vertical selection edge pinned inside an active menu or palette
+/// row, gliding smoothly via `matched_in_place`.
 pub fn selection_tick(matched_key: &'static str, height: f32, t: Palette) -> El {
     el().key(matched_key)
         .matched(matched_key)
@@ -174,7 +174,7 @@ pub fn selection_tick(matched_key: &'static str, height: f32, t: Palette) -> El 
         .w(2.0)
         .h(height)
         .radius(radius::PILL)
-        .fill(t.ink_muted)
+        .fill(t.accent_warm)
 }
 
 /// Applies continuous corners, two-layer optical shadow, dark top specular rim, and fast
@@ -431,7 +431,7 @@ pub fn sync_dot(s: &AppState, t: Palette) -> El {
             color: t.accent_red_soft,
             inset: false,
         }),
-        SyncStatus::Synced { .. } => dot.fill(t.ink_muted),
+        SyncStatus::Synced { .. } => dot.fill(t.accent_warm),
         SyncStatus::Offline { .. } => dot.border(1.25, t.ink_subtle),
         SyncStatus::AuthError => dot.fill(t.error_text),
     }

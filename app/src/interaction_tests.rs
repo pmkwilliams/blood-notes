@@ -316,7 +316,7 @@ fn an_empty_palette_query_shows_notes_tags_and_every_command() {
         }
         n
     };
-    assert_eq!(count(&rt), [4, 3, 13]);
+    assert_eq!(count(&rt), [4, 3, 14]);
     let scroll = element(&rt, "palette-scroll").rect;
     // Notes, tags and the first commands fit; the arrow keys scroll to the rest.
     for i in 0..11 {
@@ -1560,6 +1560,8 @@ fn tokens_meet_contrast_minimums() {
         }
         assert!(contrast(t.ink_muted, t.surface_hover) >= 4.5, "dark: {}", t.dark);
         assert!(contrast(t.error_text, t.modal_bg) >= 4.5, "dark: {}", t.dark);
+        assert!(contrast(t.accent_warm_ink, t.canvas) >= 4.5, "dark: {}", t.dark);
+        assert!(contrast(t.accent_warm_ink, t.surface) >= 4.5, "dark: {}", t.dark);
     }
 }
 
@@ -4427,4 +4429,75 @@ fn geist_split_view_card_padding_resize_and_shortcut() {
     command(&mut rt, 'b', true);
     finish_animations(&mut rt);
     assert!(rt.state.sidebar_open());
+}
+
+#[test]
+fn auto_updater_banner_and_palette_commands_work() {
+    use crate::updater::UpdateStatus;
+    use std::path::PathBuf;
+
+    // Idle state keeps the sidebar completely clean (no update banner mounted).
+    let mut rt = real_app("note-arch", DESKTOP);
+    assert!(rt.find("sidebar-update-btn").is_none());
+
+    // Command palette always offers "Check for Updates".
+    command(&mut rt, 'k', false);
+    type_text(&mut rt, "check for updates");
+    assert!(
+        rt.state
+            .palette_entries
+            .iter()
+            .any(|e| matches!(e, PaletteEntry::Command { id: "check_updates", .. })),
+        "palette should include Check for Updates"
+    );
+    press(&mut rt, Key::Escape);
+
+    // When an update is available (e.g. Android APK or macOS DMG), the quiet banner appears on
+    // both desktop and mobile and palette offers "Download Latest Update".
+    let url = "https://github.com/pmkwilliams/blood-notes/releases/download/v0.2.0/Blood-Notes-android-arm64.apk".to_string();
+    rt.update(|s, _| {
+        s.update_status = UpdateStatus::Available {
+            version: "0.2.0".into(),
+            download_url: url.clone(),
+        };
+    });
+    settle(&mut rt);
+    assert!(rt.find("sidebar-update-btn").is_some());
+    assert!(on_screen(&rt, "Update v0.2.0"));
+    assert!(on_screen(&rt, "Download"));
+
+    // Clicking the update banner triggers `open_url` without erroring.
+    click(&mut rt, "sidebar-update-btn");
+
+    // When staged on macOS, the banner switches to "Restart" and palette offers "Restart to Install Update".
+    rt.update(|s, _| {
+        s.update_status = UpdateStatus::ReadyToInstall {
+            version: "0.2.0".into(),
+            staged_app: PathBuf::from("/tmp/fake-Blood Notes.app"),
+        };
+    });
+    settle(&mut rt);
+    assert!(on_screen(&rt, "Restart"));
+    command(&mut rt, 'k', false);
+    type_text(&mut rt, "restart to install");
+    assert!(
+        rt.state
+            .palette_entries
+            .iter()
+            .any(|e| matches!(e, PaletteEntry::Command { id: "install_update", .. })),
+        "palette should include Restart to Install Update when staged"
+    );
+
+    // Mobile list view also mounts the touch-sized update banner cleanly.
+    let mut mrt = demo("note-arch", MOBILE);
+    mrt.update(|s, _| {
+        s.mobile_pane = MobilePane::List;
+        s.update_status = UpdateStatus::Available {
+            version: "0.2.0".into(),
+            download_url: url,
+        };
+    });
+    settle(&mut mrt);
+    let rect = element(&mrt, "sidebar-update-btn").rect;
+    assert!(rect[3] >= 44.0, "mobile update banner should meet 44pt touch target: {rect:?}");
 }

@@ -60,7 +60,7 @@ pub const MOBILE_GUTTER: f32 = 20.0;
 /// Distraction-free centered editor canvas maximum width (~75–78 chars/line).
 pub const EDITOR_MAX_WIDTH: f32 = 680.0;
 
-/// Geist-Blood color palette (verbatim from DESIGN.md Section 6).
+/// Blood Language + Geist warm editorial palette (Light & Dark).
 #[derive(Clone, Copy, Debug)]
 pub struct Palette {
     pub dark: bool,
@@ -79,6 +79,15 @@ pub struct Palette {
     pub primary_fg: Color,
     pub accent_red: Color,
     pub accent_red_soft: Color,
+    /// Warm parchment gold (`#d1bc8c`) for editorial quote bars, selection ticks, and brass cues.
+    pub accent_warm: Color,
+    /// Readable warm gold/antique-brass foreground (`#d1bc8c` dark / `#695328` light, >= 4.5:1 AA)
+    /// for inline code, links, `#tags`, and list progress indicators.
+    pub accent_warm_ink: Color,
+    /// Soft translucent parchment-gold tint.
+    pub accent_warm_soft: Color,
+    /// Warm weathered stone (`#a8a195`) for list markers, subtle dividers, and secondary metadata.
+    pub stone: Color,
     /// Crimson for small error text: at least 4.5:1 on `modal_bg`, which `accent_red` misses in dark.
     pub error_text: Color,
     /// Destructive hover foreground: at least 4.5:1 over `accent_red_soft` on every surface.
@@ -100,24 +109,28 @@ impl Palette {
     pub fn light() -> Self {
         Self {
             dark: false,
-            canvas: Color::srgb(0xffffff),
-            sidebar: Color::srgb(0xfcfcfc),
-            surface: Color::srgb(0xf2f2f2),
-            surface_hover: Color::srgb(0xe8e8e8),
-            ink: Color::srgb(0x171717),
-            ink_muted: Color::srgb(0x4d4d4d),
-            ink_subtle: Color::srgb(0x575757),
-            border: Color::srgb(0xebebeb),
-            border_strong: Color::srgba(0x00000024),
-            checkbox_border: Color::srgba(0x00000070),
-            primary_bg: Color::srgb(0x171717),
-            primary_fg: Color::srgb(0xffffff),
+            canvas: Color::srgb(0xfaf8f3),
+            sidebar: Color::srgb(0xf3efe6),
+            surface: Color::srgb(0xeee9de),
+            surface_hover: Color::srgb(0xe5dfd2),
+            ink: Color::srgb(0x171614),
+            ink_muted: Color::srgb(0x4a463f),
+            ink_subtle: Color::srgb(0x524d45),
+            border: Color::srgb(0xe2dcd0),
+            border_strong: Color::srgba(0x4a463f38),
+            checkbox_border: Color::srgba(0x4a463fa8),
+            primary_bg: Color::srgb(0x171614),
+            primary_fg: Color::srgb(0xfaf8f3),
             accent_red: Color::srgb(0xdc1f3a),
             accent_red_soft: Color::srgba(0xdc1f3a18),
-            error_text: Color::srgb(0xdc1f3a),
-            destructive_hover_text: Color::srgb(0xb0122b),
-            scrim: Color::srgba(0x00000040),
-            modal_bg: Color::srgb(0xffffff),
+            accent_warm: Color::srgb(0xd1bc8c),
+            accent_warm_ink: Color::srgb(0x695328),
+            accent_warm_soft: Color::srgba(0xd1bc8c30),
+            stone: Color::srgb(0xa8a195),
+            error_text: Color::srgb(0xc41832),
+            destructive_hover_text: Color::srgb(0xa61128),
+            scrim: Color::srgba(0x17161440),
+            modal_bg: Color::srgb(0xfaf8f3),
             selection_bg: Color::srgba(0xdc1f3a24),
         }
     }
@@ -125,34 +138,38 @@ impl Palette {
     pub fn dark() -> Self {
         Self {
             dark: true,
-            canvas: Color::srgb(0x0a0a0a),
-            sidebar: Color::srgb(0x000000),
-            surface: Color::srgb(0x1a1a1a),
-            surface_hover: Color::srgb(0x242424),
-            ink: Color::srgb(0xededed),
-            ink_muted: Color::srgb(0xa1a1a1),
-            ink_subtle: Color::srgb(0x8a8a8a),
-            border: Color::srgb(0x2e2e2e),
-            border_strong: Color::srgba(0xffffff26),
-            checkbox_border: Color::srgba(0xffffff5c),
-            primary_bg: Color::srgb(0xededed),
-            primary_fg: Color::srgb(0x0a0a0a),
+            canvas: Color::srgb(0x11100e),
+            sidebar: Color::srgb(0x090909),
+            surface: Color::srgb(0x191816),
+            surface_hover: Color::srgb(0x24221f),
+            ink: Color::srgb(0xefede7),
+            ink_muted: Color::srgb(0xa8a195),
+            ink_subtle: Color::srgb(0x968f83),
+            border: Color::srgb(0x23211e),
+            border_strong: Color::srgba(0xa8a19540),
+            checkbox_border: Color::srgba(0xa8a19599),
+            primary_bg: Color::srgb(0xefede7),
+            primary_fg: Color::srgb(0x090909),
             accent_red: Color::srgb(0xdc1f3a),
             accent_red_soft: Color::srgba(0xdc1f3a26),
-            error_text: Color::srgb(0xf0566c),
+            accent_warm: Color::srgb(0xd1bc8c),
+            accent_warm_ink: Color::srgb(0xd1bc8c),
+            accent_warm_soft: Color::srgba(0xd1bc8c26),
+            stone: Color::srgb(0xa8a195),
+            error_text: Color::srgb(0xff4258),
             destructive_hover_text: Color::srgb(0xff6b80),
-            scrim: Color::srgba(0x0000008c),
-            modal_bg: Color::srgb(0x141414),
+            scrim: Color::srgba(0x09090994),
+            modal_bg: Color::srgb(0x151412),
             selection_bg: Color::srgba(0xdc1f3a36),
         }
     }
 
-    /// Crisp 1px `shadcn-geist` `--ds-shadow-border-base` outline color (`#00000014` / `#FFFFFF25`).
+    /// Crisp 1px warm stone outline around the inset Geist body surface (`blood-lang.org` `#23211e`/`#383531`).
     pub fn inset_card_outline(&self) -> Color {
         if self.dark {
-            Color::srgba(0xffffff25)
+            Color::srgba(0xa8a19530)
         } else {
-            Color::srgba(0x00000014)
+            Color::srgba(0x4a463f22)
         }
     }
 
@@ -179,12 +196,12 @@ impl Palette {
         }
     }
 
-    /// Resize handle hover peak color: 25% foreground (`color-mix(var(--foreground) 25%, transparent)`).
+    /// Resize handle hover peak color: warm parchment brass sheen in dark, warm stone in light.
     pub fn resize_hover_color(&self) -> Color {
         if self.dark {
-            Color::srgba(0xededed40)
+            Color::srgba(0xd1bc8c66)
         } else {
-            Color::srgba(0x17171740)
+            Color::srgba(0xa8a19599)
         }
     }
 
@@ -197,21 +214,21 @@ impl Palette {
         }
     }
 
-    /// Ghost toggle hover fill matching `shadcn-geist` `gray-alpha-200` (`#00000014` / `#FFFFFF17`).
+    /// Ghost toggle hover fill matching warm stone/bone surfaces.
     pub fn ghost_hover_bg(&self) -> Color {
         if self.dark {
-            Color::srgba(0xffffff17)
+            Color::srgba(0xefede717)
         } else {
-            Color::srgba(0x00000014)
+            Color::srgba(0x4a463f14)
         }
     }
 
-    /// Ghost toggle press fill matching `shadcn-geist` `gray-alpha-300` (`#0000001A` / `#FFFFFF21`).
+    /// Ghost toggle press fill matching warm stone/bone surfaces.
     pub fn ghost_press_bg(&self) -> Color {
         if self.dark {
-            Color::srgba(0xffffff21)
+            Color::srgba(0xefede721)
         } else {
-            Color::srgba(0x0000001a)
+            Color::srgba(0x4a463f1f)
         }
     }
 
@@ -319,14 +336,14 @@ impl Palette {
         }
     }
 
-    /// Crisp 1px top inner specular highlight for floating dark surfaces on OLED `#0a0a0a`.
+    /// Crisp 1px top inner specular highlight for floating dark surfaces on warm obsidian.
     pub fn top_specular(&self) -> Option<Shadow> {
         self.dark.then_some(Shadow {
             x: 0.0,
             y: 1.0,
             blur: 0.0,
             spread: 0.0,
-            color: Color::srgba(0xffffff12),
+            color: Color::srgba(0xd1bc8c18),
             inset: true,
         })
     }
@@ -338,7 +355,7 @@ impl Palette {
             y: 1.0,
             blur: 0.0,
             spread: 0.0,
-            color: Color::srgba(0xffffff0a),
+            color: Color::srgba(0xd1bc8c10),
             inset: true,
         })
     }

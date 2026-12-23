@@ -7,6 +7,7 @@ use crate::bridge::{NoteSummary, SearchHit, format_relative_time};
 use crate::icons;
 use crate::state::{AppState, FilterMode, resting_text_len};
 use crate::sync_worker::SyncStatus;
+use crate::updater::UpdateStatus;
 use crate::theme::{
     FRAME_INSET, HEADER_HEIGHT, HEADER_HEIGHT_MOBILE, MOBILE_GUTTER, Palette, TOUCH_TARGET,
     radius, space, ty,
@@ -59,6 +60,7 @@ pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32)
     }
     rail.children(active_filters(s, t, mobile))
         .child(note_list_scroll(s, t, mobile))
+        .children(update_banner(s, t, mobile))
         .child(if mobile {
             mobile_bottom_bar(s, t)
         } else {
@@ -382,7 +384,7 @@ fn filter_chip(
             chip.child(
                 text(name)
                     .font(if tag { ty::meta(mobile) } else { ty::SMALL })
-                    .color(t.ink)
+                    .color(if tag { t.accent_warm_ink } else { t.ink })
                     .truncate()
                     .min_w(0.0),
             )
@@ -492,8 +494,8 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
             let active = s.selected_tag.as_deref() == Some(tag.as_str());
             let name = text(format!("#{tag}"))
                 .font(ty::mono_field(mobile))
-                .color(if active { t.ink } else { t.ink_muted })
-                .group_color(t.ink)
+                .color(if active { t.accent_warm_ink } else { t.ink_muted })
+                .group_color(if active { t.accent_warm_ink } else { t.ink })
                 .truncate()
                 .grow(1.0)
                 .min_w(0.0);
@@ -943,6 +945,68 @@ fn theme_button(t: Palette, mobile: bool) -> El {
         mobile,
         t,
         |s: &mut AppState| s.toggle_theme(),
+    )
+}
+
+/// Quiet Geist update pill shown only when a verified update is ready to apply (macOS) or
+/// available for 1-tap download (Android / non-bundle macOS). Hidden while idle.
+fn update_banner(s: &AppState, t: Palette, mobile: bool) -> Option<El> {
+    let (version, action_label) = match &s.update_status {
+        UpdateStatus::ReadyToInstall { version, .. } => (version.as_str(), "Restart"),
+        UpdateStatus::Available { version, .. } => (version.as_str(), "Download"),
+        _ => return None,
+    };
+    let h = if mobile { TOUCH_TARGET } else { 30.0 };
+    let banner = row()
+        .key("sidebar-update-btn")
+        .label(format!("{action_label} Blood Notes v{version}"))
+        .w_full()
+        .h(h)
+        .px(if mobile { 14.0 } else { 10.0 })
+        .shrink_by(0.0)
+        .justify_between()
+        .center_y()
+        .radius(radius::MD)
+        .continuous_corners()
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .hover_group()
+        .hover_fill(t.surface_hover)
+        .press_scale(0.98)
+        .press_motion(press_down(), press_up())
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.apply_or_open_update(tx))
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .min_w(0.0)
+                .child(
+                    el().size(5.0, 5.0)
+                        .shrink_by(0.0)
+                        .radius(radius::PILL)
+                        .fill(t.accent_red),
+                )
+                .child(
+                    text(format!("Update v{version}"))
+                        .font(ty::SMALL_MEDIUM)
+                        .color(t.ink)
+                        .truncate(),
+                ),
+        )
+        .child(
+            text(action_label)
+                .font(ty::SMALL)
+                .color(t.ink_muted)
+                .group_color(t.ink)
+                .shrink_by(0.0),
+        );
+    Some(
+        el().w_full()
+            .px(gutter(mobile))
+            .pb(if mobile { 8.0 } else { 4.0 })
+            .shrink_by(0.0)
+            .child(banner),
     )
 }
 

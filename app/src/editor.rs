@@ -26,12 +26,12 @@ pub fn editor_view(
 ) -> El {
     let base_style = ty::body(mobile);
     let rich_style = RichStyle {
-        code_fg: Some(t.ink),
+        code_fg: Some(t.accent_warm_ink),
         code_bg: t.surface_hover,
         code_block_bg: t.surface,
-        link: t.ink,
-        quote_bar: t.border_strong,
-        marker: Some(t.ink_muted),
+        link: t.accent_warm_ink,
+        quote_bar: t.accent_warm,
+        marker: Some(t.stone),
     };
     let code_style = CodeBlockStyle::new().padding(14.0, 12.0).spacing(8.0);
     let mut doc_field = text_input(&s.doc_edit, base_style)
@@ -777,7 +777,7 @@ fn note_tags_strip(note: &NoteDetail, t: Palette, mobile: bool) -> El {
             .child(
                 text(format!("#{tag}"))
                     .font(ty::meta(mobile))
-                    .color(t.ink_muted)
+                    .color(t.accent_warm_ink)
                     .group_color(t.ink),
             );
         let mut btn = if idx == 0 {
@@ -826,7 +826,7 @@ pub fn meta_tags_row(note: &NoteDetail, now_ms: i64, t: Palette, mobile: bool) -
             .child(
                 text(format!("#{tag}"))
                     .font(ty::meta(mobile))
-                    .color(t.ink_muted)
+                    .color(t.accent_warm_ink)
                     .group_color(t.ink),
             );
         let mut btn = if idx == 0 {
@@ -996,7 +996,7 @@ pub fn divider_row(
             el().size(3.0, 3.0)
                 .shrink_by(0.0)
                 .radius(radius::PILL)
-                .fill(t.border_strong),
+                .fill(t.accent_warm),
         )
         .child(el().grow(1.0).h(1.0).fill(t.border_strong));
     if !editable {

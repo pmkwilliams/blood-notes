@@ -12,6 +12,7 @@ pub mod sync_worker;
 pub mod theme;
 pub mod todo_list;
 pub mod ui;
+pub mod updater;
 
 use crate::command_palette::command_palette_view;
 use crate::editor::{

@@ -249,7 +249,11 @@ fn palette_row(entry: &PaletteEntry, idx: usize, active: bool, t: Palette, mobil
                 .child(
                     text(title)
                         .font(ty::row_title(mobile))
-                        .color(t.ink)
+                        .color(if matches!(entry, PaletteEntry::Tag(_)) {
+                            t.accent_warm_ink
+                        } else {
+                            t.ink
+                        })
                         .truncate()
                         .w_full(),
                 )

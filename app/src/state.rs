@@ -10,6 +10,7 @@ use crate::bridge::{
 use crate::sync_worker::{
     PairingConfig, SyncStatus, SyncWorker, format_pairing_uri, parse_pairing_uri,
 };
+use crate::updater::{self, CURRENT_VERSION, UpdateStatus, UpdateWorker};
 use rune::prefs::Prefs;
 use rune::{InputCause, TextEdit, Tx, WakeKey};
 use std::cell::Cell;
@@ -404,6 +405,10 @@ pub struct AppState {
     pub core: Arc<dyn CoreClient>,
     pub sync_worker: Option<SyncWorker>,
     pub last_sync_revision: u64,
+    pub update_worker: Option<UpdateWorker>,
+    last_update_revision: u64,
+    pub update_status: UpdateStatus,
+    update_swap_spawned: bool,
     /// Last seen fingerprint of external SQLite DB writers (e.g. `blood-notes-mcp`).
     last_external_stamp: Option<u64>,
     next_external_check_secs: f64,
@@ -622,12 +627,21 @@ impl AppState {
         } else {
             None
         };
+        let update_worker = if enable_sync_worker {
+            Some(UpdateWorker::spawn())
+        } else {
+            None
+        };
 
         let last_external_stamp = core.external_change_stamp();
         let mut state = Self {
             core,
             sync_worker,
             last_sync_revision: 0,
+            update_worker,
+            last_update_revision: 0,
+            update_status: UpdateStatus::Idle,
+            update_swap_spawned: false,
             last_external_stamp,
             next_external_check_secs: 0.0,
             is_temporary_session: false,
@@ -733,10 +747,13 @@ impl AppState {
         state
     }
 
-    /// Attaches Rune's frame waker to the live background `SyncWorker`.
+    /// Attaches Rune's frame waker to the live background workers.
     pub fn attach_waker(&mut self, waker: rune::Waker) {
         if let Some(worker) = &self.sync_worker {
-            worker.set_waker(waker);
+            worker.set_waker(waker.clone());
+        }
+        if let Some(updater) = &self.update_worker {
+            updater.set_waker(waker);
         }
     }
 
@@ -821,6 +838,34 @@ impl AppState {
                 self.last_external_stamp = self.core.external_change_stamp();
                 self.reload_active_note_tracking_remote_flips();
                 changed = true;
+            }
+        }
+
+        // 2b. Reflect live background UpdateWorker status.
+        if let Some(updater) = &self.update_worker {
+            let rev = updater.revision();
+            if rev != self.last_update_revision {
+                self.last_update_revision = rev;
+                let live = updater.status();
+                if live != self.update_status {
+                    match &live {
+                        UpdateStatus::ReadyToInstall { version, .. } => {
+                            self.show_toast(format!("Update v{version} ready — restart to apply"));
+                        }
+                        UpdateStatus::UpToDate => {
+                            self.show_toast(format!("Blood Notes v{CURRENT_VERSION} is up to date"));
+                        }
+                        UpdateStatus::Failed {
+                            message,
+                            manual: true,
+                        } => {
+                            self.show_toast(message.clone());
+                        }
+                        _ => {}
+                    }
+                    self.update_status = live;
+                    changed = true;
+                }
             }
         }
 
@@ -1198,8 +1243,47 @@ impl AppState {
         }
     }
 
-    /// Before the app quits.
-    pub fn finish_session(&mut self) {
+    /// Triggers an immediate background check for a newer GitHub Release.
+    pub fn check_for_updates(&mut self) {
+        if let UpdateStatus::ReadyToInstall { version, .. } = &self.update_status {
+            self.show_toast(format!("Update v{version} is ready — click Restart"));
+            return;
+        }
+        if let Some(updater) = &self.update_worker {
+            updater.check_now();
+            self.update_status = UpdateStatus::Checking;
+            self.show_toast("Checking for updates…");
+        } else {
+            self.show_toast(format!("Blood Notes v{CURRENT_VERSION}"));
+        }
+    }
+
+    /// Applies a staged macOS update (atomic swap + relaunch) or opens the release download URL
+    /// (e.g. Android APK or macOS DMG) in the system handler.
+    pub fn apply_or_open_update(&mut self, tx: &mut Tx) {
+        match self.update_status.clone() {
+            UpdateStatus::ReadyToInstall { staged_app, .. } => {
+                self.finish_session_core();
+                match updater::spawn_macos_bundle_swap(&staged_app, true) {
+                    Ok(()) => {
+                        self.update_swap_spawned = true;
+                        std::process::exit(0);
+                    }
+                    Err(err) => {
+                        self.show_toast(err);
+                    }
+                }
+            }
+            UpdateStatus::Available { download_url, .. } => {
+                if let Err(err) = tx.open_url(&download_url) {
+                    self.show_toast(format!("Couldn't open update link: {err:?}"));
+                }
+            }
+            _ => self.check_for_updates(),
+        }
+    }
+
+    fn finish_session_core(&mut self) {
         self.stash_draft();
         self.flush_pending_edits();
         self.leave_detached();
@@ -1207,6 +1291,18 @@ impl AppState {
         self.undo_stack.clear();
         self.toast = None;
         self.discard_untouched_notes(None);
+    }
+
+    /// Before the app quits.
+    pub fn finish_session(&mut self) {
+        self.finish_session_core();
+        if !self.update_swap_spawned
+            && let UpdateStatus::ReadyToInstall { staged_app, .. } = &self.update_status
+        {
+            if updater::spawn_macos_bundle_swap(staged_app, false).is_ok() {
+                self.update_swap_spawned = true;
+            }
+        }
     }
 
     /// Whether the core works but no longer has the note, so its unsaved text has nowhere to go.
@@ -5916,6 +6012,31 @@ impl AppState {
             ("system_theme", "Use System Theme", "", "appearance auto"),
             ("sync_settings", "Sync Settings & Pairing", "⌘,", ""),
         ]);
+        match &self.update_status {
+            UpdateStatus::ReadyToInstall { .. } => {
+                commands.push((
+                    "install_update",
+                    "Restart to Install Update",
+                    "",
+                    "upgrade version latest",
+                ));
+            }
+            UpdateStatus::Available { .. } => {
+                commands.push((
+                    "install_update",
+                    "Download Latest Update",
+                    "",
+                    "upgrade version latest",
+                ));
+            }
+            _ => {}
+        }
+        commands.push((
+            "check_updates",
+            "Check for Updates",
+            "",
+            "upgrade version latest",
+        ));
         commands
     }
 
@@ -5988,6 +6109,8 @@ impl AppState {
                 "toggle_theme" => self.toggle_theme(),
                 "system_theme" => self.use_system_theme(),
                 "sync_settings" => self.open_sync_modal(),
+                "install_update" => self.apply_or_open_update(tx),
+                "check_updates" => self.check_for_updates(),
                 _ => {}
             },
         }
