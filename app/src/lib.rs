@@ -46,7 +46,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let t = Palette::for_mode(s.is_dark());
     let window_h = cx.window_height();
     let [top, right, bottom, left] = cx.safe_area();
-    let titlebar_inset = if mobile { 0.0 } else { cx.titlebar_inset() };
+    let titlebar_inset = cx.titlebar_inset();
     let bottom_pad = bottom
         .max(cx.keyboard_inset())
         .max(s.simulated_keyboard_inset);
@@ -66,7 +66,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .w_full()
             .h_full()
             .min_h(0.0)
-            .child(sidebar_view(s, t, true, 0.0).hidden(editor_visible));
+            .child(sidebar_view(s, t, true, titlebar_inset).hidden(editor_visible));
         if editor_visible {
             stack = stack.child(main_pane.grow(1.0).min_h(0.0));
         }
@@ -243,14 +243,14 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
 }
 
 fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
-    let leading = if !mobile && !s.sidebar_open && titlebar_inset > 0.0 {
+    let leading = if (mobile || !s.sidebar_open) && titlebar_inset > 0.0 {
         titlebar_inset + 12.0
     } else {
         0.0
     };
     let mut header = toolbar_bar(t, mobile, leading);
     if mobile {
-        header = header.child(back_button(t));
+        header = header.child(back_button(t, leading > 0.0));
     } else if !s.sidebar_open {
         header = header.child(collapsed_sidebar_buttons(t));
     }

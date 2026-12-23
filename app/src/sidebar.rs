@@ -85,7 +85,7 @@ fn view_menu_label(s: &AppState) -> String {
 fn view_menu_trigger(s: &AppState, t: Palette, mobile: bool) -> El {
     let label = view_menu_label(s);
     let has_tag = s.selected_tag.is_some();
-    let trigger_h = if mobile { TOUCH_TARGET } else { 28.0 };
+    let trigger_h = if mobile { TOUCH_TARGET } else { 30.0 };
     let mut btn = row()
         .key("btn-view-menu")
         .label(format!("Switch view ({label})"))
@@ -132,7 +132,7 @@ fn view_menu_trigger(s: &AppState, t: Palette, mobile: bool) -> El {
                 .min_w(0.0),
         )
         .child(
-            icon(&icons::CHEVRON_DOWN, if mobile { 15.0 } else { 13.0 })
+            icon(&icons::CHEVRON_DOWN, if mobile { 15.0 } else { 14.0 })
                 .color(t.ink_muted)
                 .group_color(t.ink)
                 .shrink_by(0.0),
@@ -169,15 +169,25 @@ fn view_menu_trigger(s: &AppState, t: Palette, mobile: bool) -> El {
 
 fn header_row(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
     if mobile {
+        let on_macos_window = titlebar_inset > 0.0;
         return row()
             .key("sidebar-header")
             .w_full()
-            .h(HEADER_HEIGHT_MOBILE)
+            .h(if on_macos_window {
+                HEADER_HEIGHT
+            } else {
+                HEADER_HEIGHT_MOBILE
+            })
             .shrink_by(0.0)
-            .pl(gutter(true))
+            .pl(if on_macos_window {
+                titlebar_inset + 16.0
+            } else {
+                gutter(true)
+            })
             .pr(icon_gutter(true))
             .justify_between()
             .center_y()
+            .window_drag()
             .child(view_menu_trigger(s, t, true))
             .child(chrome_button(
                 "btn-mobile-search-toggle",
@@ -261,7 +271,7 @@ fn desktop_view_row(s: &AppState, t: Palette) -> El {
     row()
         .key("desktop-view-row")
         .w_full()
-        .h(34.0)
+        .h(38.0)
         .shrink_by(0.0)
         .pl(gutter(false) + inset(false))
         .pr(gutter(false))
@@ -392,7 +402,7 @@ fn filter_chip(
 /// Unified UpNote-style dropdown menu for Views (`All Notes`, `Lists`, `Trash`) and `#tags`.
 /// Mounted at the root and anchored cleanly under `btn-view-menu`.
 pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
-    let row_h = if mobile { TOUCH_TARGET } else { 32.0 };
+    let row_h = if mobile { TOUCH_TARGET } else { 34.0 };
 
     let mut list = col().w_full();
     let views = [
@@ -443,7 +453,7 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
             .children(kb_selected.then(|| selection_tick("tag-active-tick", 12.0, t)))
             .child(
                 text(label)
-                    .font(if active { ty::SMALL_MEDIUM } else { ty::SMALL })
+                    .font(if active { ty::UI_MEDIUM } else { ty::UI })
                     .color(if active { t.ink } else { t.ink_muted })
                     .group_color(t.ink)
                     .grow(1.0)
@@ -779,7 +789,7 @@ fn note_row(
     let second = if show_list_progress {
         row()
             .w_full()
-            .h(if mobile { 22.0 } else { 16.0 })
+            .h(if mobile { 22.0 } else { 18.0 })
             .gap(8.0)
             .center_y()
             .child(
@@ -793,7 +803,7 @@ fn note_row(
     } else {
         row()
             .w_full()
-            .h(if mobile { 22.0 } else { 16.0 })
+            .h(if mobile { 22.0 } else { 18.0 })
             .center_y()
             .child(
                 text(preview_text)
@@ -858,7 +868,7 @@ fn note_row(
 
     let lines = col()
         .w_full()
-        .py(9.0)
+        .py(10.0)
         .gap(3.0)
         .child(top)
         .child(second);

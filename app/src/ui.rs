@@ -281,7 +281,7 @@ pub fn chrome_button<M>(
     t: Palette,
     on_press: impl IntoPressHandler<M>,
 ) -> El {
-    let size = if mobile { TOUCH_TARGET } else { 28.0 };
+    let size = if mobile { TOUCH_TARGET } else { 30.0 };
     let button = el()
         .key(key)
         .label(label)
@@ -297,7 +297,7 @@ pub fn chrome_button<M>(
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .child(
-            icon(glyph, if mobile { 21.0 } else { 16.0 })
+            icon(glyph, if mobile { 21.0 } else { 17.0 })
                 .color(t.ink_muted)
                 .group_color(t.ink),
         );

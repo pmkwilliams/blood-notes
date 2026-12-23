@@ -922,7 +922,7 @@ fn the_tag_popover_lists_every_tag_and_dismisses() {
                 popover[0] + popover[2] <= SIDEBAR_WIDTH,
                 "view & tag popover must stay inside the sidebar rail: {popover:?}"
             );
-            assert_eq!(popover[2], 248.0);
+            assert_eq!(popover[2], SIDEBAR_WIDTH - 24.0);
             assert!(popover[3] <= 360.0);
         } else {
             assert_eq!(popover[2], 264.0);
@@ -1033,7 +1033,7 @@ fn desktop_chrome_is_two_rows_of_named_icons() {
     let rt = demo("note-arch", DESKTOP);
     let rail = element(&rt, "sidebar-rail").rect;
     let list = element(&rt, "note-list-scroll").rect;
-    assert_eq!(list[1] - rail[1], 80.0);
+    assert_eq!(list[1] - rail[1], 86.0);
     for (key, label) in [
         ("sidebar-search-trigger", "Search notes (⌘K)"),
         ("btn-new-note", "New note (⌘N)"),
@@ -1043,11 +1043,11 @@ fn desktop_chrome_is_two_rows_of_named_icons() {
     ] {
         let button = element(&rt, key);
         assert_eq!(button.label.as_deref(), Some(label));
-        assert_eq!(button.rect[2..], [28.0, 28.0], "{key}");
+        assert_eq!(button.rect[2..], [30.0, 30.0], "{key}");
     }
     let view_btn = element(&rt, "btn-view-menu");
     assert_eq!(view_btn.label.as_deref(), Some("Switch view (All Notes)"));
-    assert_eq!(view_btn.rect[3], 28.0);
+    assert_eq!(view_btn.rect[3], 30.0);
     // Every row is the same two lines tall, tags or not.
     let heights: Vec<f32> = rt
         .elements()
@@ -1392,7 +1392,7 @@ fn headers_and_titles_line_up() {
     let mut rt = demo("note-arch", DESKTOP);
     let (side, bar) = (element(&rt, "sidebar-header").rect, element(&rt, "editor-toolbar").rect);
     assert_eq!((side[1], side[3]), (bar[1], bar[3]));
-    assert_eq!(bar[3], 46.0);
+    assert_eq!(bar[3], 48.0);
     for size in [DESKTOP, MOBILE] {
         let first_top = |id: &str| {
             let rt = demo(id, size);
@@ -4271,7 +4271,7 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
 
     // 1. Sidebar open: header reserves 76pt on the left for native traffic lights.
     let header = element(&rt, "sidebar-header").rect;
-    assert_eq!(header[3], 46.0);
+    assert_eq!(header[3], 48.0);
     assert!(
         !on_screen(&rt, "Blood Notes"),
         "title text must yield to macOS traffic lights when titlebar_inset > 0"
@@ -4293,7 +4293,7 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
     command(&mut rt, '\\', false);
     assert!(!rt.state.sidebar_open);
     let toolbar = element(&rt, "editor-toolbar").rect;
-    assert_eq!(toolbar[3], 46.0);
+    assert_eq!(toolbar[3], 48.0);
     for key in [
         "sidebar-open-btn",
         "toolbar-search-btn",
@@ -4315,5 +4315,23 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
     assert!(
         open_btn[0] >= 76.0,
         "empty canvas sidebar-open-btn at {open_btn:?} must clear 76pt inset"
+    );
+
+    // 4. Narrow macOS window (< 720px): both editor (`‹ Notes`) and list view (`All Notes ▾`)
+    //    clear the 76pt macOS traffic lights too.
+    let mut narrow = runtime(AppState::new_demo(), MOBILE);
+    narrow.set_titlebar_inset(76.0);
+    finish_animations(&mut narrow);
+    let back_btn = element(&narrow, "mobile-back-btn").rect;
+    assert!(
+        back_btn[0] >= 76.0,
+        "narrow macOS mobile-back-btn at {back_btn:?} must clear 76pt inset"
+    );
+    click(&mut narrow, "mobile-back-btn");
+    finish_animations(&mut narrow);
+    let view_btn = element(&narrow, "btn-view-menu").rect;
+    assert!(
+        view_btn[0] >= 76.0,
+        "narrow macOS btn-view-menu at {view_btn:?} must clear 76pt inset"
     );
 }

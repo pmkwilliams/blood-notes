@@ -31,7 +31,7 @@ fn metrics(mobile: bool) -> Metrics {
     if mobile {
         Metrics { row: 54.0, checkbox: 22.0, text_pad: 13.0, control: TOUCH_TARGET }
     } else {
-        Metrics { row: 42.0, checkbox: 18.0, text_pad: 8.0, control: 24.0 }
+        Metrics { row: 44.0, checkbox: 19.0, text_pad: 9.0, control: 26.0 }
     }
 }
 

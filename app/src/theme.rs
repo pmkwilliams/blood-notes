@@ -38,10 +38,10 @@ pub mod space {
 pub const MOBILE_BREAKPOINT: f32 = 720.0;
 
 /// Desktop sidebar rail width.
-pub const SIDEBAR_WIDTH: f32 = 272.0;
+pub const SIDEBAR_WIDTH: f32 = 288.0;
 
 /// Desktop sidebar header and editor toolbar height, so their bottom hairlines meet.
-pub const HEADER_HEIGHT: f32 = 46.0;
+pub const HEADER_HEIGHT: f32 = 48.0;
 
 /// Mobile header height for both panes.
 pub const HEADER_HEIGHT_MOBILE: f32 = 54.0;
@@ -53,7 +53,7 @@ pub const TOUCH_TARGET: f32 = 44.0;
 pub const MOBILE_GUTTER: f32 = 20.0;
 
 /// Distraction-free centered editor canvas maximum width (~75–78 chars/line).
-pub const EDITOR_MAX_WIDTH: f32 = 640.0;
+pub const EDITOR_MAX_WIDTH: f32 = 680.0;
 
 /// Geist-Blood color palette (verbatim from DESIGN.md Section 6).
 #[derive(Clone, Copy, Debug)]
@@ -296,9 +296,9 @@ impl Palette {
 pub mod ty {
     use super::*;
 
-    pub const TITLE: TextStyle = TextStyle::new(28.0, 600.0)
+    pub const TITLE: TextStyle = TextStyle::new(30.0, 600.0)
         .family(Family::Sans)
-        .lh(34.0)
+        .lh(38.0)
         .tracking(-0.55);
 
     pub const TITLE_MOBILE: TextStyle = TextStyle::new(28.0, 600.0)
@@ -306,19 +306,19 @@ pub mod ty {
         .lh(36.0)
         .tracking(-0.5);
 
-    pub const H1: TextStyle = TextStyle::new(22.0, 600.0)
+    pub const H1: TextStyle = TextStyle::new(24.0, 600.0)
         .family(Family::Sans)
-        .lh(28.0)
+        .lh(30.0)
         .tracking(-0.35);
 
-    pub const H2: TextStyle = TextStyle::new(19.0, 600.0)
+    pub const H2: TextStyle = TextStyle::new(20.0, 600.0)
         .family(Family::Sans)
-        .lh(26.0)
+        .lh(28.0)
         .tracking(-0.25);
 
-    pub const H3: TextStyle = TextStyle::new(16.5, 600.0)
+    pub const H3: TextStyle = TextStyle::new(17.5, 600.0)
         .family(Family::Sans)
-        .lh(23.0)
+        .lh(24.0)
         .tracking(-0.1);
 
     pub const BODY: TextStyle = TextStyle::new(16.0, 400.0)
@@ -334,42 +334,42 @@ pub mod ty {
         .italic()
         .lh(26.0);
 
-    pub const UI: TextStyle = TextStyle::new(13.0, 400.0)
+    pub const UI: TextStyle = TextStyle::new(14.0, 400.0)
         .family(Family::Sans)
-        .lh(18.0);
-
-    pub const UI_MEDIUM: TextStyle = TextStyle::new(13.0, 500.0)
-        .family(Family::Sans)
-        .lh(18.0);
-
-    pub const UI_SEMIBOLD: TextStyle = TextStyle::new(13.0, 600.0)
-        .family(Family::Sans)
-        .lh(18.0);
-
-    pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0)
-        .family(Family::Sans)
-        .lh(16.0);
-
-    pub const SMALL_MEDIUM: TextStyle = TextStyle::new(12.0, 500.0)
-        .family(Family::Sans)
-        .lh(16.0);
-
-    pub const SECTION: TextStyle = TextStyle::new(10.5, 600.0)
-        .family(Family::Sans)
-        .lh(14.0)
-        .tracking(0.6);
-
-    pub const MONO: TextStyle = TextStyle::new(13.0, 400.0)
-        .family(Family::Mono)
         .lh(20.0);
 
-    pub const MONO_SM: TextStyle = TextStyle::new(11.5, 400.0)
+    pub const UI_MEDIUM: TextStyle = TextStyle::new(14.0, 500.0)
+        .family(Family::Sans)
+        .lh(20.0);
+
+    pub const UI_SEMIBOLD: TextStyle = TextStyle::new(14.0, 600.0)
+        .family(Family::Sans)
+        .lh(20.0);
+
+    pub const SMALL: TextStyle = TextStyle::new(13.0, 400.0)
+        .family(Family::Sans)
+        .lh(18.0);
+
+    pub const SMALL_MEDIUM: TextStyle = TextStyle::new(13.0, 500.0)
+        .family(Family::Sans)
+        .lh(18.0);
+
+    pub const SECTION: TextStyle = TextStyle::new(11.5, 600.0)
+        .family(Family::Sans)
+        .lh(16.0)
+        .tracking(0.6);
+
+    pub const MONO: TextStyle = TextStyle::new(14.5, 400.0)
+        .family(Family::Mono)
+        .lh(22.0);
+
+    pub const MONO_SM: TextStyle = TextStyle::new(13.0, 400.0)
+        .family(Family::Mono)
+        .lh(18.0);
+
+    pub const MONO_XS: TextStyle = TextStyle::new(12.0, 500.0)
         .family(Family::Mono)
         .lh(16.0);
-
-    pub const MONO_XS: TextStyle = TextStyle::new(10.5, 500.0)
-        .family(Family::Mono)
-        .lh(14.0);
 
     // Mobile is read at arm's length: generous UpNote-grade type scale.
 
@@ -415,9 +415,9 @@ pub mod ty {
         .lh(23.0)
         .tracking(-0.15);
 
-    const GROUP: TextStyle = TextStyle::new(11.0, 500.0)
+    const GROUP: TextStyle = TextStyle::new(12.0, 500.0)
         .family(Family::Sans)
-        .lh(14.0);
+        .lh(16.0);
 
     const GROUP_MOBILE: TextStyle = TextStyle::new(13.0, 500.0)
         .family(Family::Sans)
@@ -512,9 +512,9 @@ pub mod ty {
         pick(mobile, BRAND_MOBILE, UI_SEMIBOLD)
     }
 
-    /// `All`, `Lists` and `Trash`.
+    /// `All Notes`, `Lists` and `Trash` view switcher.
     pub const fn filter(mobile: bool) -> TextStyle {
-        pick(mobile, FILTER_MOBILE, SMALL_MEDIUM)
+        pick(mobile, FILTER_MOBILE, UI_SEMIBOLD)
     }
 
     /// `Pinned` and `Recent` in the note list: sentence case, so they whisper.

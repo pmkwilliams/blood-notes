@@ -481,7 +481,7 @@ pub fn editor_toolbar(
 ) -> El {
     let mut left = row().center_y();
     if mobile {
-        left = left.child(back_button(t));
+        left = left.child(back_button(t, titlebar_inset > 0.0));
     } else if !s.sidebar_open {
         left = left.child(collapsed_sidebar_buttons(t));
     }
@@ -537,7 +537,7 @@ pub fn editor_toolbar(
     }
     actions = actions.child(more);
 
-    let leading = if !mobile && !s.sidebar_open && titlebar_inset > 0.0 {
+    let leading = if (mobile || !s.sidebar_open) && titlebar_inset > 0.0 {
         titlebar_inset + 12.0
     } else {
         0.0
@@ -547,17 +547,17 @@ pub fn editor_toolbar(
 
 /// The empty top bar of the main pane; its hairline lines up with the sidebar header's.
 pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32) -> El {
-    let left_pad = if mobile {
-        MOBILE_GUTTER
-    } else if leading_inset > 0.0 {
+    let left_pad = if leading_inset > 0.0 {
         leading_inset
+    } else if mobile {
+        MOBILE_GUTTER
     } else {
         12.0
     };
-    let bar = row()
+    row()
         .key("editor-toolbar")
         .w_full()
-        .h(if mobile {
+        .h(if mobile && leading_inset == 0.0 {
             HEADER_HEIGHT_MOBILE
         } else {
             HEADER_HEIGHT
@@ -567,25 +567,29 @@ pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32) -> El {
         .pr(if mobile { 4.0 } else { 12.0 })
         .justify_between()
         .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border);
-    if mobile { bar } else { bar.window_drag() }
+        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
+        .window_drag()
 }
 
-/// `‹ Notes`, optically nudged left so the chevron tip aligns flush with the mobile title gutter.
-pub fn back_button(t: Palette) -> El {
-    row()
+/// `‹ Notes`, optically nudged left on phones so the chevron tip aligns flush with the title
+/// gutter (without overhanging macOS traffic lights when `has_titlebar_inset` is true).
+pub fn back_button(t: Palette, has_titlebar_inset: bool) -> El {
+    let mut btn = row()
         .key("mobile-back-btn")
         .label("Back to notes")
         .h(TOUCH_TARGET)
         .min_w(TOUCH_TARGET)
-        .ml(-6.0)
         .pr(space::S3)
         .gap(6.0)
         .center_y()
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut AppState| s.return_to_list())
         .child(rune::icon(&icons::CHEVRON_LEFT, 20.0).color(t.ink))
-        .child(text("Notes").font(ty::toolbar(true)).color(t.ink))
+        .child(text("Notes").font(ty::toolbar(true)).color(t.ink));
+    if !has_titlebar_inset {
+        btn = btn.ml(-6.0);
+    }
+    btn
 }
 
 /// What the hidden sidebar's header offered: show it again, search, and a new note.
