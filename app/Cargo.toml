@@ -2,7 +2,7 @@
 name = "blood-notes"
 version = "0.1.0"
 edition = "2024"
-description = "Minimal, local-first notes and shopping list app built with Blood and Rune"
+description = "Minimal, local-first notes and checklists app built with Blood and Rune"
 
 [lib]
 name = "blood_notes"

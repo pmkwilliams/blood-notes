@@ -440,7 +440,7 @@ pub struct AppState {
     /// Monotonic frame counter advanced once per `poll_frame`.
     frame_seq: u64,
 
-    // Shopping list UI
+    // List UI
     pub completed_expanded: bool,
     /// Completed row tapped on mobile, which shows its delete control.
     pub active_completed_id: Option<String>,
@@ -4498,7 +4498,7 @@ impl AppState {
     }
 
     // ------------------------------------------------------------------------
-    // To-Do / Shopping List Operations
+    // List / To-Do Operations
     // ------------------------------------------------------------------------
 
     pub fn toggle_todo(&mut self, block_id: &str) {

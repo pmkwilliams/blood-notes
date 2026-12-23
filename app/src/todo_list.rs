@@ -1,4 +1,4 @@
-//! Dedicated To-Do / Shopping List mode (`note.kind == "list"`).
+//! Dedicated List / To-Do mode (`note.kind == "list"`).
 //!
 //! Rows show a checkbox and text, nothing else. Desktop reveals row controls on hover or focus
 //! in slots that are always reserved, so text never shifts. Mobile puts them in the bottom dock

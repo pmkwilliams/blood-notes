@@ -1,6 +1,6 @@
 # Blood Notes — Architecture & Design Contract
 
-A minimal, local-first notes and to-do/shopping-list application built with **Blood** (core engine, `bsqlite` storage, sync engine/server, MCP connector) and **Rune** (native GPU-rendered macOS & Android UI), styled after `shadcn-geist` with Blood's crimson micro-accent.
+A minimal, local-first notes and checklists application built with **Blood** (core engine, `bsqlite` storage, sync engine/server, MCP connector) and **Rune** (native GPU-rendered macOS & Android UI), styled after `shadcn-geist` with Blood's crimson micro-accent.
 
 ---
 
@@ -32,7 +32,7 @@ Every entity uses stable string UUID/ULID IDs and Hybrid Logical Clock (HLC) tim
 
 ### 2.1 Note (`kind`: `"note"` | `"list"`)
 - `id: str` — unique note ID
-- `kind: str` — `"note"` (freeform document with optional inline checkboxes) or `"list"` (dedicated to-do / shopping list)
+- `kind: str` — `"note"` (freeform document with optional inline checkboxes) or `"list"` (dedicated to-do list / checklist)
 - `title: str` — note/list title
 - `pinned: bool` — pinned to top of flat list
 - `trashed: bool` — soft-deleted (restorable; MCP never hard-deletes)
@@ -148,7 +148,7 @@ Tools exposed (identical across local `stdio` and remote HTTP `/mcp`):
 - `get_note` — read note metadata, tags, blocks, and rendered Markdown
 - `list_tags` — list all `#tags` with note counts
 - `create_note` — create a note from title + optional Markdown body
-- `create_list` — create a to-do / shopping list from title + initial items array
+- `create_list` — create a to-do list / checklist from title + initial items array
 - `update_note` — update title, pinned state, or replace Markdown body
 - `append_blocks` — append Markdown/blocks to an existing note
 - `add_todo_items` — append one or more checkable items to a note/list

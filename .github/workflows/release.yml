@@ -216,7 +216,7 @@ jobs:
           NOTES="$(cat <<'EOF'
           ## Blood Notes — macOS & Android Release
 
-          Ultra-minimal, local-first notes and shopping-list app built with **Blood** (`bsqlite`, HLC sync, MCP) and **Rune** (native GPU UI).
+          Ultra-minimal, local-first notes and checklists app built with **Blood** (`bsqlite`, HLC sync, MCP) and **Rune** (native GPU UI).
 
           ### Downloads
 

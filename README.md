@@ -2,7 +2,7 @@
 
 # Blood Notes
 
-An ultra-minimal, local-first notes and shopping-list application for **macOS** and **Android**, built with **[Blood](https://github.com/anomalyco/blood)** (core engine, `bsqlite` storage, HLC sync engine/server, and MCP connector) and **[Rune](https://github.com/anomalyco/rune)** (native GPU-rendered UI), styled with a restrained Geist Light/Dark aesthetic and Blood's crimson (`#dc1f3a`) ink-drop signature.
+An ultra-minimal, local-first notes and checklists application for **macOS** and **Android**, built with **[Blood](https://github.com/anomalyco/blood)** (core engine, `bsqlite` storage, HLC sync engine/server, and MCP connector) and **[Rune](https://github.com/anomalyco/rune)** (native GPU-rendered UI), styled with a restrained Geist Light/Dark aesthetic and Blood's crimson (`#dc1f3a`) ink-drop signature.
 
 See [DESIGN.md](DESIGN.md) for the full product, sync, MCP, and design-token specification.
 
@@ -28,7 +28,7 @@ Pre-built native binaries for **macOS (Apple Silicon)** and **Android (ARM64)** 
 - **`blood/ffi`** — 5-function C ABI shared library (`libblood_notes_core.{dylib,so}` + `blood_notes.h`) linking Blood Core directly into Rune.
 - **`blood/mcp`** — Local `stdio` MCP binary (`blood-notes-mcp`) sharing your local SQLite DB.
 - **`blood/server`** — Single-binary HTTP + WebSocket sync and remote Streamable HTTP `/mcp` server (`blood-notes-server`).
-- **`app`** — Cross-platform Rune UI (macOS Metal + Android `RuneActivity`/`RuneView`) with Light/Dark Geist-Blood theme, bundled Geist Sans & Geist Mono fonts, Notion-style block editor (`/` slash menu + Markdown shortcuts), dedicated Shopping / To-Do List mode, `Cmd+K` palette, unified whole-note Undo/Redo, and live HTTP+WebSocket background sync.
+- **`app`** — Cross-platform Rune UI (macOS Metal + Android `RuneActivity`/`RuneView`) with Light/Dark Geist-Blood theme, bundled Geist Sans & Geist Mono fonts, Notion-style block editor (`/` slash menu + Markdown shortcuts), dedicated List / To-Do mode, `Cmd+K` palette, unified whole-note Undo/Redo, and live HTTP+WebSocket background sync.
 - **`deploy`** — Docker & Railway deployment configuration and MCP setup guide.
 
 ---
