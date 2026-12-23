@@ -29,8 +29,8 @@ use crate::theme::{
 use crate::todo_list::todo_list_view;
 use crate::ui::{ghost_button, toast_view};
 use rune::{
-    App, AppSpec, BackGestureEvent, Color, Cursor, Cx, El, Key, KeyEvent, Spring, TextEdit,
-    Titlebar, Tx, col, el, row, text,
+    Anim, App, AppSpec, BackGestureEvent, Color, Curve, Cursor, Cx, Drag, Easing, El, Key,
+    KeyEvent, Phase, Spring, TextEdit, Titlebar, Tx, col, el, row, text,
 };
 use rune_kit::ControlSize;
 use rune_kit::shell::{self, PaneMotion, SidebarPeek, SidebarToggle, SplitView};
@@ -151,6 +151,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .on_sidebar_width_change(|s: &mut AppState, w| s.save_sidebar_width(w))
             .build(&kit);
 
+        let mut shell_wrap = el()
+            .w_full()
+            .grow(1.0)
+            .min_h(0.0)
+            .child(split.key(CONTENT_KEY).w_full().h_full());
+        if s.sidebar_open() || s.sidebar_drag.is_some() {
+            shell_wrap = shell_wrap.child(sidebar_resize_handle(s, t));
+        }
+
         col()
             .w_full()
             .h_full()
@@ -159,7 +168,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .pr(right)
             .pb(bottom_pad)
             .pl(left)
-            .child(split.key(CONTENT_KEY).grow(1.0).min_h(0.0))
+            .child(shell_wrap)
     };
 
     let mut root = el()
@@ -223,6 +232,55 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
 
     root
+}
+
+/// Straddling 10pt resize handle centered right on the seam between the sidebar and the
+/// bordered body card (`x = sidebar_width ± 5pt`). Shows a crisp Geist vertical hover/drag
+/// indicator line and `Cursor::ResizeColumn` so grabbing the visible card border always works.
+fn sidebar_resize_handle(s: &AppState, t: Palette) -> El {
+    let dragging = s.sidebar_drag.is_some();
+    let x = if s.sidebar_open() {
+        s.sidebar.width() - 5.0
+    } else {
+        -5.0
+    };
+    let mut rail = el()
+        .w(2.0)
+        .h_full()
+        .radius(radius::PILL)
+        .fill(if dragging { t.ink_muted } else { t.ink_subtle })
+        .group_opacity(if dragging { 1.0 } else { 0.0 }, 1.0)
+        .opacity_motion(Anim::from(Curve::tween(0.12, Easing::EASE_OUT)));
+    if !dragging {
+        rail = rail.group_fill(t.ink_subtle);
+    }
+
+    el().key("sidebar-resize-handle")
+        .role("separator")
+        .label("Resize sidebar")
+        .pin(
+            Some(x),
+            Some(FRAME_INSET + 10.0),
+            None,
+            Some(FRAME_INSET + 10.0),
+        )
+        .w(10.0)
+        .center()
+        .hover_group()
+        .cursor(Cursor::ResizeColumn)
+        .on_drag(|s: &mut AppState, d: &mut Drag, tx: &mut Tx| match d.phase {
+            Phase::Down => s.begin_sidebar_resize(d.window_point()[0]),
+            Phase::Move => {
+                if s.move_sidebar_resize(d.window_point()[0]) {
+                    tx.instant();
+                } else {
+                    tx.live_only();
+                }
+            }
+            Phase::Up => s.end_sidebar_resize(d.cancelled()),
+        })
+        .on_double_press(|s: &mut AppState| s.reset_sidebar_width())
+        .child(rail)
 }
 
 /// Stands in for the soft keyboard in headless snapshots.

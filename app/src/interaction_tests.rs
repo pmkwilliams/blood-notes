@@ -4348,24 +4348,40 @@ fn geist_split_view_card_padding_resize_and_shortcut() {
     assert_eq!(DESKTOP.0 - (pane_open[0] + pane_open[2]), 8.0);
     assert_eq!(DESKTOP.1 - (pane_open[1] + pane_open[3]), 8.0);
 
-    // Dragging the inner-edge grip widens the sidebar live and double-clicking resets to 288pt.
-    let grip = element(&rt, "sidebar-grip").rect;
-    let gx = grip[0] + grip[2] / 2.0;
-    let gy = grip[1] + grip[3] / 2.0;
-    rt.pointer_down(gx, gy);
-    rt.pointer_move(gx + 60.0, gy);
-    rt.pointer_up(gx + 60.0, gy);
+    // Hovering directly on the visible card left border (and ±4pt around it) shows the column
+    // resize cursor, and dragging straight from the border widens the sidebar live.
+    for x in [SIDEBAR_WIDTH - 4.0, SIDEBAR_WIDTH, SIDEBAR_WIDTH + 4.0] {
+        rt.pointer_move(x, 400.0);
+        assert_eq!(
+            rt.cursor(),
+            rune::Cursor::ResizeColumn,
+            "expected ResizeColumn cursor at x={x}"
+        );
+    }
+    rt.pointer_down(SIDEBAR_WIDTH, 400.0);
+    rt.pointer_move(SIDEBAR_WIDTH + 60.0, 400.0);
+    rt.pointer_up(SIDEBAR_WIDTH + 60.0, 400.0);
     finish_animations(&mut rt);
     assert_eq!(rt.state.sidebar.width(), SIDEBAR_WIDTH + 60.0);
     assert_eq!(element(&rt, "main-pane").rect[0], SIDEBAR_WIDTH + 60.0);
 
-    // Double-click grip resets width back to default.
-    rt.click("sidebar-grip");
-    rt.click("sidebar-grip");
+    // Double-click handle resets width back to default.
+    rt.click("sidebar-resize-handle");
+    rt.click("sidebar-resize-handle");
     finish_animations(&mut rt);
     assert_eq!(rt.state.sidebar.width(), SIDEBAR_WIDTH);
 
-    // ⇧⌘B toggles the sidebar closed, framing the body card with 8pt padding on all four edges.
+    // Dragging below half-minimum (< 110pt) collapses the sidebar cleanly.
+    rt.pointer_down(SIDEBAR_WIDTH, 400.0);
+    rt.pointer_move(80.0, 400.0);
+    rt.pointer_up(80.0, 400.0);
+    finish_animations(&mut rt);
+    assert!(!rt.state.sidebar_open());
+
+    // ⇧⌘B toggles the sidebar back open, then closed again framing all four edges with 8pt inset.
+    command(&mut rt, 'b', true);
+    finish_animations(&mut rt);
+    assert!(rt.state.sidebar_open());
     command(&mut rt, 'b', true);
     finish_animations(&mut rt);
     assert!(!rt.state.sidebar_open());

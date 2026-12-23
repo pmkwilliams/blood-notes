@@ -403,6 +403,8 @@ pub struct AppState {
     prefs: Option<Prefs>,
     /// Resizable, collapsible desktop sidebar pane state.
     pub sidebar: rune_kit::shell::PaneState,
+    /// Active drag gesture on the straddling sidebar resize handle: `(start_window_x, start_width)`.
+    pub sidebar_drag: Option<(f32, f32)>,
     pub mobile_pane: MobilePane,
     pub filter_mode: FilterMode,
     pub selected_tag: Option<String>,
@@ -610,6 +612,7 @@ impl AppState {
             prefs: None,
             sidebar: rune_kit::shell::PaneState::new(crate::theme::SIDEBAR_WIDTH)
                 .range(crate::theme::SIDEBAR_MIN_WIDTH, crate::theme::SIDEBAR_MAX_WIDTH),
+            sidebar_drag: None,
             mobile_pane: MobilePane::List,
             filter_mode: FilterMode::All,
             selected_tag: None,
@@ -2040,6 +2043,8 @@ impl AppState {
             self.tag_popover_open = false;
         } else if self.slash_menu.is_some() {
             self.dismiss_slash_menu();
+        } else if self.sidebar_drag.is_some() {
+            self.end_sidebar_resize(true);
         } else if !self.window.get().mobile && self.sidebar.is_peeking() {
             self.sidebar.end_peek();
         } else if self.confirm_empty_trash || self.confirm_purge_active {
@@ -2389,6 +2394,36 @@ impl AppState {
         {
             eprintln!("[blood-notes] {err}");
         }
+    }
+
+    pub fn begin_sidebar_resize(&mut self, window_x: f32) {
+        self.sidebar_drag = Some((window_x, self.sidebar.width()));
+    }
+
+    pub fn move_sidebar_resize(&mut self, window_x: f32) -> bool {
+        let Some((start_x, start_w)) = self.sidebar_drag else {
+            return false;
+        };
+        let before = (self.sidebar.width(), self.sidebar.is_open());
+        self.sidebar.drag_to(start_w + (window_x - start_x));
+        (self.sidebar.width(), self.sidebar.is_open()) != before
+    }
+
+    pub fn end_sidebar_resize(&mut self, cancelled: bool) {
+        let Some((_, start_w)) = self.sidebar_drag.take() else {
+            return;
+        };
+        if cancelled {
+            self.sidebar.set_open(true);
+            self.sidebar.set_width(start_w);
+        } else if self.sidebar.is_open() {
+            self.save_sidebar_width(self.sidebar.width());
+        }
+    }
+
+    pub fn reset_sidebar_width(&mut self) {
+        self.sidebar.reset_width();
+        self.save_sidebar_width(self.sidebar.width());
     }
 
     pub fn on_title_changed(&mut self, tx: &mut Tx) {
