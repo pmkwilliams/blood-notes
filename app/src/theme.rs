@@ -234,6 +234,16 @@ impl Palette {
         }
     }
 
+    /// Translucent document-colored fill paired with a small backdrop blur for floating top
+    /// controls (`sidebar-toggle` in Focus Mode, `btn-toggle-pin`, `btn-overflow-menu`, mobile Back).
+    pub fn floating_control_bg(&self) -> Color {
+        if self.dark {
+            Color::srgba(0x11100ec2)
+        } else {
+            Color::srgba(0xfaf8f3c2)
+        }
+    }
+
     pub fn modal_contact_shadow(&self) -> Shadow {
         Shadow {
             x: 0.0,

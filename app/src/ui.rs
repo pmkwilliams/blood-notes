@@ -90,7 +90,8 @@ pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
         )
         .child(line);
 
-    el().key("sidebar-toggle")
+    let mut btn = el()
+        .key("sidebar-toggle")
         .label(label)
         .help(label)
         .expanded(open)
@@ -114,7 +115,13 @@ pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
             }
         })
         .on_press(|s: &mut AppState| s.toggle_sidebar())
-        .child(glyph)
+        .child(glyph);
+    // In Focus Mode the toggle floats over scrollable document prose, so give it a matching
+    // translucent document fill + subtle backdrop blur.
+    if !open {
+        btn = btn.fill(t.floating_control_bg()).backdrop_blur(6.0);
+    }
+    btn
 }
 
 /// Standard mechanical press curve: 70ms ease-out down, 130ms ease-out up.

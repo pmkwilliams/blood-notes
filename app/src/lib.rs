@@ -15,9 +15,7 @@ pub mod ui;
 pub mod updater;
 
 use crate::command_palette::command_palette_view;
-use crate::editor::{
-    back_button, editor_view, overflow_menu, slash_menu_popover, toolbar_bar,
-};
+use crate::editor::{back_button, editor_view, overflow_menu, slash_menu_popover};
 use crate::sidebar::{sidebar_view, tag_popover};
 use crate::state::{
     AppState, FilterMode, MobilePane, SlashMenuState, WindowFacts, block_input_key,
@@ -444,19 +442,9 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
 
 fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
     let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
-    let leading = if mobile && titlebar_inset > 0.0 {
-        titlebar_inset + 14.0
-    } else {
-        0.0
-    };
-    let mut header = toolbar_bar(t, mobile, leading, focus_mode);
-    if mobile {
-        header = header.child(back_button(t, leading > 0.0));
-    }
-
     let center_box = col()
-        .grow(1.0)
         .w_full()
+        .h_full()
         .center()
         .gap(12.0)
         .child(
@@ -518,12 +506,26 @@ fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32
                 )
         }));
 
-    col()
-        .w_full()
-        .h_full()
-        .fill(t.canvas)
-        .child(header)
-        .child(center_box)
+    let mut pane = el().w_full().h_full().fill(t.canvas).child(center_box);
+    if !mobile || titlebar_inset > 0.0 {
+        pane = pane.child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(if focus_mode { 36.0 } else { 24.0 })
+                .window_drag(),
+        );
+    }
+    if mobile {
+        let back_left = if titlebar_inset > 0.0 {
+            titlebar_inset + 14.0
+        } else {
+            crate::theme::MOBILE_GUTTER - 6.0
+        };
+        let top_inset = if titlebar_inset > 0.0 { 8.0 } else { 6.0 };
+        pane = pane.child(
+            back_button(t, titlebar_inset > 0.0).pin(Some(back_left), Some(top_inset), None, None),
+        );
+    }
+    pane
 }
 
 /// Global keyboard shortcuts. Runs before the focused field sees a key, so anything not meant

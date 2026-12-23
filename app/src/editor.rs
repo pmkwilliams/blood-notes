@@ -4,17 +4,17 @@
 use crate::bridge::{BlockItem, NoteDetail, format_relative_time};
 use crate::state::{AppState, block_input_key, resting_text_len};
 use crate::theme::{
-    EDITOR_MAX_WIDTH, FRAME_INSET, HEADER_HEIGHT, HEADER_HEIGHT_MOBILE, MOBILE_GUTTER, Palette,
-    TOUCH_TARGET, radius, space, ty,
+    EDITOR_MAX_WIDTH, MOBILE_GUTTER, Palette, TOUCH_TARGET, radius, space, ty,
 };
 use crate::icons;
 use crate::ui::{
-    chrome_button, danger_button, ghost_button, icon_button, ink_button, list_progress,
+    danger_button, ghost_button, icon_button, ink_button, list_progress,
     popover_surface, press_down, press_up, selection_tick, unbounded,
 };
 use rune::{
     Align, Anim, Block, CodeBlockStyle, Color, Curve, Cursor, Easing, El, Key, KeyEvent, Mark,
-    RichStyle, ScrollSpec, Side, TextStyle, Transition, col, el, icon, row, text, text_input,
+    RichStyle, ScrollFade, ScrollSpec, Side, TextStyle, Transition, col, el, icon, row, text,
+    text_input,
 };
 
 pub fn editor_view(
@@ -272,12 +272,14 @@ pub fn page_column(mobile: bool) -> El {
         .w_full()
         .max_w(EDITOR_MAX_WIDTH)
         .px(if mobile { MOBILE_GUTTER } else { 44.0 })
-        .pt(if mobile { 16.0 } else { 32.0 })
+        .pt(if mobile { 58.0 } else { 56.0 })
+        .pb(48.0)
         .gap(10.0)
 }
 
-/// Toolbar, Trash banner and the scrolling page around `inner`. Each note scrolls under a key of
-/// its own, so opening one always starts at its top.
+/// Borderless, header-free scrolling page around `inner` with top & bottom progressive blur and
+/// floating frosted controls (`Pin`, `⋯`, and mobile `‹ Notes`). Each note scrolls under a key
+/// of its own, so opening one always starts at its top.
 pub fn page(
     s: &AppState,
     note: &NoteDetail,
@@ -288,18 +290,22 @@ pub fn page(
     mobile: bool,
     titlebar_inset: f32,
 ) -> El {
-    let mut pane = col()
-        .key(pane_key.to_string())
-        .w_full()
-        .h_full()
-        .min_w(0.0)
-        .min_h(0.0)
-        .fill(t.canvas)
-        .child(editor_toolbar(s, note, t, mobile, titlebar_inset));
+    let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
+    let mut stack = col().w_full().h_full().min_w(0.0).min_h(0.0);
     if s.detached_deleted_note {
-        pane = pane.child(deleted_banner(t, mobile));
+        stack = stack.child(
+            el().w_full()
+                .pt(if mobile { 54.0 } else { 44.0 })
+                .shrink_by(0.0)
+                .child(deleted_banner(t, mobile)),
+        );
     } else if note.trashed {
-        pane = pane.child(trash_banner(s, t, mobile));
+        stack = stack.child(
+            el().w_full()
+                .pt(if mobile { 54.0 } else { 44.0 })
+                .shrink_by(0.0)
+                .child(trash_banner(s, t, mobile)),
+        );
     }
     let mut content = col()
         .key(format!("{scroll_key}-{}-{}", note.id, s.opened))
@@ -319,16 +325,78 @@ pub fn page(
             .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.focus_canvas_tail(tx));
     }
     content = content.child(tail);
-    pane.child(
+    stack = stack.child(
         content
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
             .scroll_margin(space::S3)
-            .scroll_edge_fade(20.0)
+            .scroll_fade(ScrollFade::strength(48.0).blur(7.0))
             .grow(1.0)
             .min_h(0.0),
-    )
+    );
+
+    let top_inset = if mobile {
+        if titlebar_inset > 0.0 { 8.0 } else { 6.0 }
+    } else if focus_mode {
+        10.0
+    } else {
+        6.0
+    };
+    let right_inset = if mobile {
+        8.0
+    } else if focus_mode {
+        12.0
+    } else {
+        8.0
+    };
+
+    let mut canvas_area = el()
+        .w_full()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(0.0)
+        .child(stack);
+
+    // Subtle top drag strip so the window remains draggable from the top margin without a header.
+    if !mobile || titlebar_inset > 0.0 {
+        canvas_area = canvas_area.child(
+            el().pin(Some(0.0), Some(0.0), Some(0.0), None)
+                .h(if focus_mode { 36.0 } else { 24.0 })
+                .window_drag(),
+        );
+    }
+
+    // Floating mobile Back button with translucent document fill + subtle backdrop blur.
+    if mobile {
+        let back_left = if titlebar_inset > 0.0 {
+            titlebar_inset + 14.0
+        } else {
+            MOBILE_GUTTER - 6.0
+        };
+        canvas_area = canvas_area.child(
+            back_button(t, titlebar_inset > 0.0).pin(Some(back_left), Some(top_inset), None, None),
+        );
+    }
+
+    // Floating top-right Pin & More icons with document-colored fill + small backdrop blur.
+    let mut actions = row().gap(space::S1).center_y();
+    if !note.trashed {
+        actions = actions.child(pin_button(note, t, mobile));
+    }
+    actions = actions.child(more_button(s, t, mobile));
+    canvas_area = canvas_area.child(actions.pin(None, Some(top_inset), Some(right_inset), None));
+
+    // Outer container stays a `col()` so callers (`editor_view`, `todo_list_view`) can append
+    // mobile bottom docks directly beneath the document area.
+    col()
+        .key(pane_key.to_string())
+        .w_full()
+        .h_full()
+        .min_w(0.0)
+        .min_h(0.0)
+        .fill(t.canvas)
+        .child(canvas_area)
 }
 
 /// Above a note another device deleted for good while it was open: what is on screen is the
@@ -501,6 +569,8 @@ fn pin_button(note: &NoteDetail, t: Palette, mobile: bool) -> El {
         .center()
         .radius(radius::MD)
         .continuous_corners()
+        .fill(t.floating_control_bg())
+        .backdrop_blur(6.0)
         .hover_group()
         .press_scale(0.96)
         .press_motion(press_down(), press_up())
@@ -519,115 +589,56 @@ fn pin_button(note: &NoteDetail, t: Palette, mobile: bool) -> El {
 }
 
 fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
-    let mut more = chrome_button(
-        "btn-overflow-menu",
-        &icons::MORE_HORIZONTAL,
-        "More actions",
-        mobile,
-        t,
-        |s: &mut AppState| s.overflow_open = !s.overflow_open,
-    )
-    .expanded(s.overflow_open);
-    if s.overflow_open {
-        more = more.fill(if mobile { t.surface } else { t.surface_hover });
+    let size = if mobile { TOUCH_TARGET } else { 30.0 };
+    let mut more = el()
+        .key("btn-overflow-menu")
+        .label("More actions")
+        .size(size, size)
+        .shrink_by(0.0)
+        .center()
+        .radius(radius::MD)
+        .continuous_corners()
+        .fill(if s.overflow_open {
+            if mobile { t.surface } else { t.surface_hover }
+        } else {
+            t.floating_control_bg()
+        })
+        .backdrop_blur(6.0)
+        .hover_group()
+        .press_scale(0.96)
+        .press_motion(press_down(), press_up())
+        .cursor(Cursor::Pointer)
+        .expanded(s.overflow_open)
+        .on_press(|s: &mut AppState| s.overflow_open = !s.overflow_open)
+        .child(
+            icon(&icons::MORE_HORIZONTAL, if mobile { 20.0 } else { 16.0 })
+                .color(t.ink_muted)
+                .group_color(t.ink),
+        );
+    if !mobile {
+        more = more.hover_fill(t.surface_hover).help("More actions");
     }
     more
 }
 
-pub fn editor_toolbar(
-    s: &AppState,
-    note: &NoteDetail,
-    t: Palette,
-    mobile: bool,
-    titlebar_inset: f32,
-) -> El {
-    let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
-    let mut left = row().center_y();
-    if mobile {
-        left = left.child(back_button(t, titlebar_inset > 0.0));
-    }
-
-    let mut actions = row().gap(space::S1).center_y();
-    if !note.trashed {
-        actions = actions.child(pin_button(note, t, mobile));
-    }
-    actions = actions.child(more_button(s, t, mobile));
-
-    let leading = if mobile && titlebar_inset > 0.0 {
-        titlebar_inset + 14.0
-    } else {
-        0.0
-    };
-    toolbar_bar(t, mobile, leading, focus_mode)
-        .child(left)
-        .child(actions)
-}
-
-/// The top bar of the editor/list/empty canvas pane.
-/// In desktop Focus Mode (`focus_mode == true`), the body is full-bleed with zero outer padding
-/// and border, so the toolbar absorbs the `FRAME_INSET + 1.0` (9pt) top inset to keep its icons
-/// and bottom hairline aligned dead-center with the macOS traffic lights (`y = 31pt`) and the
-/// permanently pinned `sidebar-toggle` button without any vertical shift.
-pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32, focus_mode: bool) -> El {
-    let on_macos_window = mobile && leading_inset > 0.0;
-    let top_inset = if focus_mode && !mobile {
-        FRAME_INSET + 1.0
-    } else if on_macos_window {
-        FRAME_INSET
-    } else {
-        0.0
-    };
-    let left_pad = if leading_inset > 0.0 {
-        leading_inset
-    } else if mobile {
-        MOBILE_GUTTER
-    } else {
-        12.0
-    };
-    let mut bar = row()
-        .key("editor-toolbar")
-        .w_full()
-        .h(if focus_mode && !mobile {
-            HEADER_HEIGHT + FRAME_INSET + 1.0
-        } else if on_macos_window {
-            TOUCH_TARGET + FRAME_INSET
-        } else if mobile {
-            HEADER_HEIGHT_MOBILE
-        } else {
-            HEADER_HEIGHT
-        })
-        .shrink_by(0.0)
-        .pl(left_pad)
-        .pr(if mobile { 4.0 } else { 12.0 })
-        .justify_between()
-        .center_y()
-        .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
-        .window_drag();
-    if top_inset > 0.0 {
-        bar = bar.pt(top_inset);
-    }
-    bar
-}
-
-/// `‹ Notes`, optically nudged left on phones so the chevron tip aligns flush with the title
-/// gutter (without overhanging macOS traffic lights when `has_titlebar_inset` is true).
+/// `‹ Notes` floating pill on mobile with translucent document background + small backdrop blur.
 pub fn back_button(t: Palette, has_titlebar_inset: bool) -> El {
-    let mut btn = row()
+    row()
         .key("mobile-back-btn")
         .label("Back to notes")
         .h(TOUCH_TARGET)
         .min_w(TOUCH_TARGET)
-        .pr(space::S3)
+        .px(if has_titlebar_inset { 10.0 } else { 8.0 })
         .gap(6.0)
         .center_y()
+        .radius(radius::MD)
+        .continuous_corners()
+        .fill(t.floating_control_bg())
+        .backdrop_blur(6.0)
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut AppState| s.return_to_list())
         .child(rune::icon(&icons::CHEVRON_LEFT, 20.0).color(t.ink))
-        .child(text("Notes").font(ty::toolbar(true)).color(t.ink));
-    if !has_titlebar_inset {
-        btn = btn.ml(-6.0);
-    }
-    btn
+        .child(text("Notes").font(ty::toolbar(true)).color(t.ink))
 }
 
 /// `···` overflow menu for both desktop and mobile. Mounted at the root, anchored under

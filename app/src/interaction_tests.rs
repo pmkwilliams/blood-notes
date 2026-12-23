@@ -1398,9 +1398,14 @@ fn completed_actions_have_room_between_them_on_mobile() {
 #[test]
 fn headers_and_titles_line_up() {
     let mut rt = demo("note-arch", DESKTOP);
-    let (side, bar) = (element(&rt, "sidebar-header").rect, element(&rt, "editor-toolbar").rect);
-    assert_eq!((side[1], side[3]), (bar[1], bar[3]));
-    assert_eq!(bar[3], 32.0);
+    let side = element(&rt, "sidebar-header").rect;
+    assert_eq!((side[1], side[3]), (9.0, 32.0));
+    assert!(
+        rt.find("editor-toolbar").is_none(),
+        "document pane should have no top header bar"
+    );
+    assert!(rt.find("btn-toggle-pin").is_some());
+    assert!(rt.find("btn-overflow-menu").is_some());
     for size in [DESKTOP, MOBILE] {
         let first_top = |id: &str| {
             let rt = demo(id, size);
@@ -4311,13 +4316,12 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
     }
 
     // 2. Focus Mode (sidebar hidden): `sidebar-toggle` stays at the EXACT same rect beside the
-    //    traffic lights (zero jump/animation across traffic lights), right-aligned search/new
-    //    toolbar controls are hidden, and the full-bleed toolbar bottom aligns with open mode.
+    //    traffic lights (zero jump/animation across traffic lights), document has no top header,
+    //    right-aligned sidebar controls are hidden, and floating Pin / More stay top-right.
     command(&mut rt, '\\', false);
     finish_animations(&mut rt);
     assert!(!rt.state.sidebar_open());
-    let toolbar = element(&rt, "editor-toolbar").rect;
-    assert_eq!((toolbar[1], toolbar[3]), (0.0, 41.0));
+    assert!(rt.find("editor-toolbar").is_none());
     let toggle_closed = element(&rt, "sidebar-toggle").rect;
     assert_eq!(
         toggle_closed, toggle_open,
@@ -4325,6 +4329,8 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
     );
     assert!(rt.find("toolbar-search-btn").is_none());
     assert!(rt.find("toolbar-new-note-btn").is_none());
+    assert!(rt.find("btn-toggle-pin").is_some());
+    assert!(rt.find("btn-overflow-menu").is_some());
 
     // 3. Empty canvas with collapsed sidebar also clears 76pt.
     let mut empty = runtime(AppState::new_empty_for_test(), DESKTOP);
