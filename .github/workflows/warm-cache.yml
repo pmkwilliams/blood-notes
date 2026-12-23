@@ -1,0 +1,145 @@
+name: Warm Release Caches
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "app/Cargo.toml"
+      - "app/Cargo.lock"
+      - "blood/**/Blood.toml"
+      - ".github/workflows/release.yml"
+      - ".github/workflows/warm-cache.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: warm-release-caches
+  cancel-in-progress: true
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  RUNE_REV: "080b6271e3f0d3e15b2d7c0a718265217a6a8084"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  warm-macos:
+    name: Warm macOS Cache
+    runs-on: macos-15
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain & packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('blood/**/Blood.toml') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (macos-arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -x "$HOME/.blood/bin/blood" ]]; then
+            ARCHIVE="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+            URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}"
+            TMP="$(mktemp -d)"
+            curl -fsSL "$URL" -o "$TMP/$ARCHIVE"
+            mkdir -p "$TMP/extract" "$HOME/.blood/toolchains" "$HOME/.blood/bin"
+            tar -xzf "$TMP/$ARCHIVE" -C "$TMP/extract"
+            BLOOD_BIN="$(find "$TMP/extract" -name blood -type f | head -n 1)"
+            BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+            rm -rf "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+            mv "$BLOOD_DIR" "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+            chmod +x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood"
+            ln -sfn "../toolchains/v${BLOOD_VERSION}/blood" "$HOME/.blood/bin/blood"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" pkg fetch
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          cd app
+          rustup show active-toolchain || rustup toolchain install
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+          shared-key: macos-arm64-release
+          cache-all-crates: true
+
+      - name: Build macOS release binary (warm cache)
+        shell: bash
+        run: |
+          cd app
+          cargo build --release --bin blood-notes
+
+  warm-android:
+    name: Warm Android Cache
+    runs-on: ubuntu-latest
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Blood toolchain & packages
+        uses: actions/cache@v4
+        with:
+          path: ~/.blood
+          key: blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-${{ hashFiles('blood/**/Blood.toml') }}
+          restore-keys: |
+            blood-${{ runner.os }}-${{ env.BLOOD_VERSION }}-
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (linux-x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ ! -x "$HOME/.blood/bin/blood" ]]; then
+            ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+            URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}"
+            TMP="$(mktemp -d)"
+            curl -fsSL "$URL" -o "$TMP/$ARCHIVE"
+            mkdir -p "$TMP/extract" "$HOME/.blood/toolchains" "$HOME/.blood/bin"
+            tar -xzf "$TMP/$ARCHIVE" -C "$TMP/extract"
+            BLOOD_BIN="$(find "$TMP/extract" -name blood -type f | head -n 1)"
+            BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+            rm -rf "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+            mv "$BLOOD_DIR" "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+            chmod +x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood"
+            ln -sfn "../toolchains/v${BLOOD_VERSION}/blood" "$HOME/.blood/bin/blood"
+          fi
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" pkg fetch
+
+      - name: Install Rust toolchain & Android target
+        shell: bash
+        run: |
+          cd app
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+          shared-key: android-arm64-release
+          cache-all-crates: true
+
+      - name: Cache rune-cli
+        id: cache-rune-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/rune
+          key: rune-cli-${{ runner.os }}-${{ env.RUNE_REV }}
+
+      - name: Install rune-cli
+        if: steps.cache-rune-cli.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cd app
+          cargo install --locked --git https://github.com/anomalyco/rune --rev "${RUNE_REV}" rune-cli
+
+      - name: Build Android cdylib (warm cache)
+        shell: bash
+        run: |
+          cd app
+          cargo build --release --target aarch64-linux-android --lib
