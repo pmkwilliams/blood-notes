@@ -1,0 +1,234 @@
+namespace bn_core
+
+@derive(std.Json)
+priv struct Reply<T> { priv ok: bool, priv data: T }
+
+@derive(std.Json)
+priv struct Failure { priv ok: bool, priv error: str }
+
+/// Run one op through the JSON protocol and decode its `data`.
+priv fn call<T: std.Json>(mut s: Store, op: str, params: str) -> T needs { StoreHost } fails { std.json.Bad } {
+    let reply = std.json.decode<Reply<T>>(dispatch_json(mut s, "{\"op\":\"$op\",\"params\":$params}"))?
+    let Reply { data, .. } = move reply
+    data
+}
+
+priv fn error_of(mut s: Store, op: str, params: str) -> str needs { StoreHost } {
+    let reply = dispatch_json(mut s, "{\"op\":\"$op\",\"params\":$params}")
+    let f = std.json.decode<Failure>(reply) catch { std.json.Bad { .. } => return "not an error: $reply" }
+    if f.ok { "ok" } else { f.error.clone() }
+}
+
+priv fn contents(blocks: Vec<Block>) -> Vec<str> { [b.content.clone() for b in blocks] }
+
+priv fn titles(notes: Vec<NoteSummary>) -> Vec<str> { [n.title.clone() for n in notes] }
+
+test "store: create, read, list and update" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let made: NoteDetail = call(mut s, "create_note", r#"{"title":"Trip #Travel","blocks":[{"block_type":"h1","content":"Plan"},{"block_type":"paragraph","content":"see #Maps"},{"block_type":"todo","content":"Pack","checked":true}]}"#)?
+        assert made.note.kind == "note" && made.note.tags == ["maps", "travel"]
+        assert made.note.todo_total == 1 && made.note.todo_done == 1 && made.note.preview == "Plan see #Maps Pack"
+        assert contents(made.blocks) == ["Plan", "see #Maps", "Pack"]
+        assert Hlc.parse(made.note.hlc) is .Some(_)
+        let read: NoteDetail = call(mut s, "get_note", "{\"id\":\"${made.note.id}\"}")?
+        assert read == made
+
+        let list: NoteDetail = call(mut s, "create_note", r#"{"title":"Shop","kind":"list","blocks":["Milk","Eggs"],"pinned":true}"#)?
+        assert list.blocks[1].block_type == "todo" && list.note.preview == "Milk, Eggs"
+        assert titles(call(mut s, "list_notes", "{}")?) == ["Shop", "Trip #Travel"]
+        assert titles(call(mut s, "list_notes", r#"{"kind":"note"}"#)?) == ["Trip #Travel"]
+        assert titles(call(mut s, "list_notes", r##"{"tag":"#MAPS"}"##)?) == ["Trip #Travel"]
+        assert titles(call(mut s, "list_notes", r#"{"query":"egg"}"#)?) == ["Shop"]
+
+        let up: NoteSummary = call(mut s, "update_note_meta", "{\"id\":\"${made.note.id}\",\"title\":\"Trip\",\"pinned\":true}")?
+        assert up.title == "Trip" && up.pinned && up.tags == ["maps"] && up.hlc > made.note.hlc
+        let tags: Vec<TagCount> = call(mut s, "list_tags", "{}")?
+        assert tags == [TagCount { tag: "maps", count: 1 }]
+    }
+}
+
+test "store: blocks upsert, reorder, delete and revive" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let n: NoteDetail = call(mut s, "create_note", r#"{"title":"T","blocks":["a","b","c"]}"#)?
+        let id = n.note.id.clone()
+        let moved: Block = call(mut s, "reorder_block", "{\"id\":\"${n.blocks[2].id}\",\"after_id\":\"${n.blocks[0].id}\"}")?
+        assert moved.position > n.blocks[0].position && moved.position < n.blocks[1].position
+        assert contents(s.get_note(id)?.blocks) == ["a", "c", "b"]
+        let _: Block = call(mut s, "reorder_block", "{\"id\":\"${n.blocks[1].id}\",\"before_id\":\"${n.blocks[0].id}\"}")?
+        assert contents(s.get_note(id)?.blocks) == ["b", "a", "c"]
+
+        let edited: Block = call(mut s, "upsert_block", "{\"note_id\":\"$id\",\"id\":\"${n.blocks[0].id}\",\"block_type\":\"bullet\",\"content\":\"A\",\"indent\":9}")?
+        assert edited.block_type == "bullet" && edited.indent == 3 && edited.position == n.blocks[0].position
+        let again: Block = call(mut s, "upsert_block", "{\"note_id\":\"$id\",\"id\":\"${n.blocks[0].id}\",\"block_type\":\"bullet\",\"content\":\"A\"}")?
+        assert again == edited
+        let own: Block = call(mut s, "upsert_block", "{\"note_id\":\"$id\",\"id\":\"mine\",\"block_type\":\"image\",\"content\":\"pic\",\"props_json\":\"{\\\"w\\\":1}\"}")?
+        assert own.id == "mine" && own.block_type == "image" && own.props_json == "{\"w\":1}"
+
+        let gone: Block = call(mut s, "delete_block", "{\"id\":\"mine\"}")?
+        assert gone.deleted && contents(s.get_note(id)?.blocks) == ["b", "A", "c"]
+        assert error_of(mut s, "delete_block", "{\"id\":\"mine\"}") == "block mine not found"
+        let back: Block = call(mut s, "upsert_block", "{\"note_id\":\"$id\",\"id\":\"mine\",\"block_type\":\"paragraph\",\"content\":\"back\"}")?
+        assert !back.deleted && s.get_note(id)?.blocks.len() == 4
+    }
+}
+
+test "store: 150 random reorders keep the order asked for" (seed: u64) {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let rng = std.rand.seeded(seed)
+        let n = s.create_note(NewNote { title: "T", blocks: todo_blocks(["0", "1", "2", "3", "4", "5"]) })?
+        let want: Vec<str> = [b.id.clone() for b in n.blocks]
+        for _ in 0..150 {
+            let id = want.remove(rng.below(want.len()))?
+            let at = rng.below(want.len())
+            let _ = s.reorder_block(id, .Some(want[at].clone()), .None)?
+            want.insert(at + 1, move id)?
+        }
+        let have: Vec<str> = [b.id.clone() for b in s.get_note(n.note.id)?.blocks]
+        assert have == want
+    }
+}
+
+test "store: equal positions from two devices still leave room between them" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let n = s.create_note(NewNote { title: "T", blocks: [
+            NewBlock { id: "a", position: "a0", block_type: "todo", content: "a" }
+            NewBlock { id: "b", position: "a0", block_type: "todo", content: "b" }
+            NewBlock { id: "c", position: "a5", block_type: "todo", content: "c" }
+        ] })?
+        let _ = s.reorder_block("c", .Some("a"), .None)?
+        assert contents(s.get_note(n.note.id)?.blocks) == ["a", "c", "b"]
+    }
+}
+
+test "store: shopping list" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let n: NoteDetail = call(mut s, "create_note", r#"{"title":"Shop","kind":"list"}"#)?
+        let id = n.note.id.clone()
+        let made: Vec<Block> = call(mut s, "add_todo_items", "{\"note_id\":\"$id\",\"items\":[\"Milk\",\" \",\"Eggs\",\" Bread \"]}")?
+        assert contents(made) == ["Milk", "Eggs", "Bread"]
+        let done: Block = call(mut s, "toggle_todo", "{\"id\":\"${made[0].id}\"}")?
+        assert done.checked
+        let set: Block = call(mut s, "toggle_todo", "{\"id\":\"${made[0].id}\",\"checked\":true}")?
+        assert set == done
+        let _ = s.toggle_todo(made[1].id, .Some(true))?
+        assert s.list_notes(NoteFilter {})?[0].todo_done == 2
+        assert dispatch_json(mut s, "{\"op\":\"uncheck_all\",\"params\":{\"note_id\":\"$id\"}}") == "{\"ok\":true,\"data\":{\"unchecked\":2}}"
+        let _ = s.toggle_todo(made[2].id, .None)?
+        assert dispatch_json(mut s, "{\"op\":\"clear_completed\",\"params\":{\"note_id\":\"$id\"}}") == "{\"ok\":true,\"data\":{\"cleared\":1}}"
+        let left = s.get_note(id)?
+        assert contents(left.blocks) == ["Milk", "Eggs"] && left.note.todo_done == 0 && left.note.todo_total == 2
+        assert s.export_markdown(id)? == "# Shop\n\n- [ ] Milk\n- [ ] Eggs\n"
+    }
+}
+
+test "store: replacing Markdown keeps the ids of what didn't change" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let n = s.create_from_markdown("T", "note", false, "# T\n\nintro\n\n- [ ] a\n- [ ] b\n- [ ] c\n")?
+        assert contents(n.blocks) == ["intro", "a", "b", "c"]
+        let id = n.note.id.clone()
+        // Exporting and importing the same text changes nothing at all.
+        let same: NoteDetail = call(mut s, "replace_note_blocks", "{\"note_id\":\"$id\",\"markdown\":${std.json.encode(s.export_markdown(id)?)}}")?
+        assert same == n
+        let next = s.replace_note_blocks(id, "intro\n\n- [ ] new\n- [ ] a\n- [x] c!\n\n## end")?
+        assert contents(next.blocks) == ["intro", "new", "a", "c!", "end"]
+        assert next.blocks[0] == n.blocks[0] && next.blocks[2] == n.blocks[1]
+        assert next.blocks[3].id == n.blocks[2].id || next.blocks[3].id == n.blocks[3].id
+        for i in 1..next.blocks.len() { assert next.blocks[i - 1].position < next.blocks[i].position }
+        assert s.replace_note_blocks(id, "")?.blocks.is_empty()
+    }
+}
+
+test "store: search ranks titles first and finds typos of omission" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let _ = s.create_from_markdown("Recipes", "note", false, "Pancakes need flour, **milk** and two eggs from the farm shop down the road #cooking")?
+        let _ = s.create_from_markdown("Milk run", "note", false, "route")?
+        let _ = s.create_from_markdown("Meeting", "note", false, "quarterly numbers")?
+        let hits: Vec<SearchHit> = call(mut s, "search_notes", r#"{"query":"MILK"}"#)?
+        assert [h.note.title.clone() for h in hits] == ["Milk run", "Recipes"]
+        assert hits[1].snippet.contains("flour, milk and") && !hits[1].block_id.is_empty()
+        assert hits[0].score > hits[1].score
+        assert s.search_notes("milk eggs", 10)?.len() == 1
+        assert s.search_notes("#cook", 10)?[0].note.title == "Recipes"
+        assert s.search_notes("recpes", 10)?[0].note.title == "Recipes"
+        assert s.search_notes("zebra", 10)?.is_empty() && s.search_notes("", 10)?.is_empty()
+        assert s.search_notes("milk", 1)?.len() == 1
+    }
+}
+
+test "store: trash, restore and purge" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let n = s.create_from_markdown("Secret #x", "note", false, "body")?
+        let id = n.note.id.clone()
+        assert error_of(mut s, "purge_trash", "{\"id\":\"$id\"}") == "note $id is not in Trash"
+        let t: NoteSummary = call(mut s, "update_note_meta", "{\"id\":\"$id\",\"trashed\":true}")?
+        assert t.trashed && t.updated_at == n.note.updated_at
+        assert s.list_notes(NoteFilter {})?.is_empty() && s.list_notes(NoteFilter { trashed: true })?.len() == 1
+        assert s.list_tags()?.is_empty() && s.search_notes("body", 10)?.is_empty()
+        let _ = s.update_note_meta(id, NotePatch { trashed: .Some(false) })?
+        assert s.get_note(id)?.blocks.len() == 1
+        let _ = s.update_note_meta(id, NotePatch { trashed: .Some(true) })?
+        assert dispatch_json(mut s, r#"{"op":"purge_trash"}"#) == r#"{"ok":true,"data":{"purged":1}}"#
+        assert error_of(mut s, "get_note", "{\"id\":\"$id\"}") == "note $id not found"
+        assert s.list_notes(NoteFilter { trashed: true })?.is_empty()
+        for op in s.sync_prepare_push()?.ops { assert !op.payload_json.contains("Secret") && !op.payload_json.contains("body") }
+    }
+}
+
+test "dispatch: malformed requests are errors, never traps" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        for req in ["", "nope", "[]", "{}", "{\"op\":1}", "{\"op\":\"nope\"}", "{\"op\":\"get_note\"}", "{\"op\":\"get_note\",\"params\":[]}", "{\"op\":\"get_note\",\"params\":{\"id\":7}}", "{\"op\":\"list_notes\"} x"] {
+            assert dispatch_json(mut s, req).starts_with("{\"ok\":false,\"error\":\"")
+        }
+        assert dispatch_json(mut s, "{\"op\":\"list_notes\",\"params\":null}").len() > 0
+        assert error_of(mut s, "create_note", r#"{"title":"x","kind":"memo"}"#).contains("kind")
+        assert error_of(mut s, "create_note", r#"{"title":"x","blocks":7}"#).contains("blocks")
+        // A create that fails half way leaves nothing behind.
+        assert error_of(mut s, "create_note", r#"{"title":"x","blocks":["ok",{"block_type":"p","position":"!"}]}"#).contains("position")
+        assert s.list_notes(NoteFilter {})?.is_empty() && s.sync_prepare_push()?.ops.is_empty()
+    }
+}
+
+test "store: a file keeps everything, and two connections share it" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("bn")?
+        defer std.r#test.TempDir.close(move dir)?
+        let path = dir.join("sub/notes.db")?
+        let (id, device) = edit_from_two(path)?
+        let c = Store.open(path)?
+        defer Store.close(move c)
+        assert c.sync_get_config()?.device_id == device
+        let back = c.get_note(id)?
+        assert back.note.title == "Kept 2" && back.note.pinned && back.note.tags == ["keep"]
+    }
+}
+
+/// Edit one note over two connections to `path`; returns its id and the database's device id.
+priv fn edit_from_two(path: str) -> (str, str) needs { StoreHost, std.test.Asserts } fails { StoreError } {
+    let a = Store.open(path)?
+    defer Store.close(move a)
+    let b = Store.open(path)?
+    defer Store.close(move b)
+    let n = a.create_from_markdown("Kept", "note", false, "x #keep")?
+    let edited = b.update_note_meta(n.note.id, NotePatch { title: .Some("Kept 2") })?
+    // The first connection stamps later than what the second wrote.
+    assert a.update_note_meta(n.note.id, NotePatch { pinned: .Some(true) })?.hlc > edited.hlc
+    (n.note.id.clone(), a.sync_get_config()?.device_id)
+}

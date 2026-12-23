@@ -1,0 +1,10 @@
+Package {
+    name: "bn_server"
+    entry: "bn_server.main"
+    caps: [.Clock, .Fs, .Stdio, .Random, .Env, .Net, .Process, .Scheduler]
+    deps: [
+        Dep { name: "bn_core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Stdio, .Random] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

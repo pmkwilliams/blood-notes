@@ -1,0 +1,210 @@
+namespace bn_server
+
+// The WebSocket side. The HTTP reactor hands over each upgraded socket and announces each new
+// sequence number; one task here owns every socket from then on, so a slow phone or a large sync
+// never holds up the other.
+
+/// How often each client is pinged. One that has said nothing since the last ping is dropped.
+/// Proxies commonly cut connections that are quiet for a minute.
+const PING_EVERY_NS: u64 = 25_000_000_000
+/// The longest frame accepted. Clients have nothing to say beyond ping, pong and close.
+const MAX_FRAME: u64 = 4096
+/// Unsent bytes after which a client that isn't reading is dropped.
+const MAX_UNSENT: u64 = 65_536
+const MAX_CLIENTS: u64 = 1000
+
+pub struct Hub {
+    /// Sockets the task hasn't taken over yet.
+    priv arrivals: std.sync.Channel<http.DetachedConn>
+    /// The newest sequence number announced.
+    priv seq: std.sync.Atomic<i64>
+    priv stopping: std.sync.Atomic<bool>
+    priv waker: std.sys.Waker
+    /// Held by `run` for as long as it runs.
+    priv poll: std.sync.Mutex<std.sys.Poller>
+}
+
+linear struct Client {
+    token: std.sys.Token
+    sock: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    /// Whether the poller also watches for room to write.
+    writing: bool
+    /// Nothing heard since the last ping.
+    quiet: bool
+    /// Our close frame is queued: send what is left, then hang up.
+    closing: bool
+    gone: bool
+}
+
+/// A hub that knows the server is at `seq`.
+pub fn Hub.open(seq: i64) -> Hub needs { std.sys.Poll } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let waker = poll.waker(std.sys.WAKE_TOKEN)?
+    Hub {
+        arrivals: std.sync.Channel.unbounded(), seq: std.sync.Atomic.new(seq), stopping: std.sync.Atomic.new(false)
+        waker, poll: std.sync.Mutex.new(move poll)
+    }
+}
+
+/// Close a hub whose `run` has ended.
+pub fn Hub.close(move h: Hub) needs { std.sys.Net, std.sys.Poll } {
+    let Hub { arrivals, waker, poll, .. } = move h
+    std.sys.Waker.release(move waker)
+    let queue = std.sync.Mutex.into_inner(move poll)
+    std.sys.Poll.close(mut queue) ?? ()
+    std.sync.Channel.close_drain(move arrivals) { move conn => http.DetachedConn.close(move conn) }
+}
+
+/// Tell every client the server is at `seq`, unless they have already heard so. Calls must not
+/// overlap; the endpoints make them while they hold the store.
+pub fn Hub.announce(h: Hub, seq: i64) {
+    if seq <= h.seq.load(.Acquire) { return }
+    h.seq.store(seq, .Release)
+    h.waker.wake()
+}
+
+/// Take over a socket whose `101` reply has gone out.
+pub fn Hub.join(h: Hub, move conn: http.DetachedConn) needs { std.sys.Net } {
+    match h.arrivals.send(move conn) {
+        .Ok(_) => h.waker.wake()
+        .Err(.Full { item } | .Closed { item }) => http.DetachedConn.close(move item)
+    }
+}
+
+/// Say goodbye to every client and end `run`.
+pub fn Hub.stop(h: Hub) {
+    h.stopping.store(true, .Release)
+    h.waker.wake()
+}
+
+/// Serve the clients until `stop`.
+pub fn Hub.run(h: Hub) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    h.poll.with { mut poll: std.sys.Poller => run_on(h, mut poll)? }
+}
+
+fn run_on(h: Hub, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll, std.sys.Clock } fails { std.sys.IoError } {
+    let clients: Vec<Client> = Vec.new_linear()
+    defer { for c in move clients { hang_up(move c) } }
+    let ready: Vec<std.sys.PollEvent> = []
+    let seq = h.seq.load(.Acquire)
+    let next_token: u64 = 1
+    let next_ping = std.sys.Clock.now() + PING_EVERY_NS
+    loop {
+        let stopping = h.stopping.load(.Acquire)
+        let newest = h.seq.load(.Acquire)
+        if newest > seq {
+            seq = newest
+            for c in mut clients { say(mut c, "sync_available", seq) }
+        }
+        while h.arrivals.try_recv() is .Ok(conn) {
+            if clients.len_linear() >= MAX_CLIENTS { http.DetachedConn.close(move conn); continue }
+            let (sock, early) = http.DetachedConn.into_fd(move conn)
+            let c = Client {
+                token: std.sys.Token { raw: next_token }, sock, rx: early, tx: std.bytes.Bytes.new()
+                writing: false, quiet: false, closing: false, gone: false
+            }
+            next_token += 1
+            say(mut c, "hello", seq)
+            hear(mut c)
+            match (try std.sys.Poll.register_fd(mut poll, c.sock.borrow(), c.token, std.sys.Interest.of(.Readable))) {
+                .Ok(_) => clients.push_linear(move c)
+                .Err(_) => hang_up(move c)
+            }
+        }
+        if stopping { for c in mut clients { goodbye(mut c, 1001) } }
+        let now = std.sys.Clock.now()
+        if now >= next_ping {
+            next_ping = now + PING_EVERY_NS
+            for c in mut clients {
+                if c.quiet { c.gone = true }
+                c.quiet = true
+                http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PING, "", .None)
+            }
+        }
+        for c in mut clients { flush(mut c, mut poll) }
+        let i: u64 = 0
+        while i < clients.len_linear() {
+            if !clients[i].gone { i += 1; continue }
+            let .Ok(c) = (try clients.swap_remove(i)) else { break }
+            std.sys.Poll.deregister_fd(mut poll, c.sock.borrow()) ?? ()
+            hang_up(move c)
+        }
+        if stopping { return }
+        ready.clear()
+        let _ = std.sys.Poll.wait(mut poll, mut ready, .Some(next_ping - now))?
+        for ev in ready {
+            if !ev.readable && !ev.hangup && !ev.error { continue }
+            for c in mut clients { if c.token == ev.token { receive(mut c) } }
+        }
+    }
+}
+
+fn hang_up(move c: Client) needs { std.sys.Net } {
+    let Client { sock, .. } = move c
+    std.sys.Net.close_quiet(move sock)
+}
+
+fn say(mut c: Client, kind: str, seq: i64) {
+    if !c.closing { http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_TEXT, "{\"type\":\"$kind\",\"seq\":$seq}", .None) }
+}
+
+fn goodbye(mut c: Client, code: u16) {
+    if c.closing { return }
+    c.closing = true
+    let body: [u8; 2] = [(code >> 8).to_u8(), (code & 0xff).to_u8()]
+    http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_CLOSE, body, .None)
+}
+
+fn would_block(e: std.sys.IoError) -> bool {
+    let code = http.errno_of(e)
+    code == std.os.EAGAIN || code == std.os.EINTR
+}
+
+/// Read what has arrived and act on it.
+fn receive(mut c: Client) needs { std.sys.Net } {
+    match (try std.sys.Net.recv_upto(c.sock, mut c.rx, MAX_FRAME)) {
+        .Ok(n) => if n == 0 { c.gone = true } else { c.quiet = false; hear(mut c) }
+        .Err(e) => if !would_block(e) { c.gone = true }
+    }
+}
+
+/// Answer the complete frames in `rx`, and keep the rest.
+fn hear(mut c: Client) {
+    while !c.closing {
+        let code: u16 = match http.ws_decode_frame(c.rx.view_of(), MAX_FRAME) {
+            .Incomplete => return
+            .TooLarge { .. } => 1009
+            .Malformed => 1002
+            .Frame { frame, consumed } => {
+                c.rx.consume(consumed)
+                if !frame.masked { 1002 }
+                else if frame.opcode == http.WS_OPCODE_CLOSE { 1000 }
+                else {
+                    if frame.opcode == http.WS_OPCODE_PING { http.ws_encode_frame_into(mut c.tx, true, http.WS_OPCODE_PONG, frame.payload, .None) }
+                    continue
+                }
+            }
+        }
+        goodbye(mut c, code)
+    }
+    c.rx.clear()
+}
+
+/// Send what the socket will take, and watch for room if some is left.
+fn flush(mut c: Client, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    while !c.gone && !c.tx.is_empty() {
+        match (try std.sys.Net.send_from(c.sock, c.tx, 0)) {
+            .Ok(n) => if n == 0 { c.gone = true } else { c.tx.consume(n) }
+            .Err(e) => { if !would_block(e) { c.gone = true }; break }
+        }
+    }
+    let left = c.tx.len()
+    if (c.closing && left == 0) || left > MAX_UNSENT { c.gone = true }
+    if c.gone || c.writing == (left > 0) { return }
+    c.writing = left > 0
+    let want = std.sys.Interest.of(.Readable)
+    if c.writing { want = want.with(.Writable) }
+    if (try std.sys.Poll.modify_fd(mut poll, c.sock.borrow(), c.token, want)) is .Err(_) { c.gone = true }
+}

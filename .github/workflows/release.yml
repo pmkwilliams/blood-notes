@@ -1,0 +1,240 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to publish (e.g. v0.1.0)"
+        required: true
+        default: "v0.1.0"
+
+permissions:
+  contents: write
+
+env:
+  BLOOD_VERSION: "0.0.19"
+  RUNE_REV: "080b6271e3f0d3e15b2d7c0a718265217a6a8084"
+  CARGO_TERM_COLOR: always
+
+jobs:
+  macos-arm64:
+    name: macOS (Apple Silicon)
+    runs-on: macos-15
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (macos-arm64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-macos-arm64.tar.gz"
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}"
+          TMP="$(mktemp -d)"
+          curl -fsSL "$URL" -o "$TMP/$ARCHIVE"
+          mkdir -p "$TMP/extract" "$HOME/.blood/toolchains" "$HOME/.blood/bin"
+          tar -xzf "$TMP/$ARCHIVE" -C "$TMP/extract"
+          BLOOD_BIN="$(find "$TMP/extract" -name blood -type f | head -n 1)"
+          BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+          rm -rf "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mv "$BLOOD_DIR" "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          chmod +x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood"
+          ln -sfn "../toolchains/v${BLOOD_VERSION}/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install Rust toolchain
+        shell: bash
+        run: |
+          cd app
+          rustup show active-toolchain || rustup toolchain install
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+          shared-key: macos-arm64-release
+
+      - name: Run Blood checks & tests
+        shell: bash
+        run: |
+          blood check
+          blood test
+
+      - name: Build macOS .app, .dmg, and CLI bundle
+        shell: bash
+        run: |
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          VERSION="${TAG#v}" ./scripts/build-macos-app.sh
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            dist/Blood-Notes-macos-arm64.dmg
+            dist/Blood-Notes-macos-arm64.app.zip
+            dist/blood-notes-macos-arm64-cli.tar.gz
+          if-no-files-found: error
+
+  android-and-linux:
+    name: Android (arm64-v8a) & Linux Server
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Blood v${{ env.BLOOD_VERSION }} (linux-x86_64)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ARCHIVE="blood-${BLOOD_VERSION}-linux-x86_64.tar.gz"
+          URL="https://github.com/anomalyco/blood/releases/download/v${BLOOD_VERSION}/${ARCHIVE}"
+          TMP="$(mktemp -d)"
+          curl -fsSL "$URL" -o "$TMP/$ARCHIVE"
+          mkdir -p "$TMP/extract" "$HOME/.blood/toolchains" "$HOME/.blood/bin"
+          tar -xzf "$TMP/$ARCHIVE" -C "$TMP/extract"
+          BLOOD_BIN="$(find "$TMP/extract" -name blood -type f | head -n 1)"
+          BLOOD_DIR="$(dirname "$BLOOD_BIN")"
+          rm -rf "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          mv "$BLOOD_DIR" "$HOME/.blood/toolchains/v${BLOOD_VERSION}"
+          chmod +x "$HOME/.blood/toolchains/v${BLOOD_VERSION}/blood"
+          ln -sfn "../toolchains/v${BLOOD_VERSION}/blood" "$HOME/.blood/bin/blood"
+          echo "$HOME/.blood/bin" >> "$GITHUB_PATH"
+          "$HOME/.blood/bin/blood" --version
+
+      - name: Install Rust toolchain & Android target
+        shell: bash
+        run: |
+          cd app
+          rustup show active-toolchain || rustup toolchain install
+          rustup target add aarch64-linux-android
+          rustc --version
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: app
+          shared-key: android-arm64-release
+
+      - name: Cache rune-cli
+        id: cache-rune-cli
+        uses: actions/cache@v4
+        with:
+          path: ~/.cargo/bin/rune
+          key: rune-cli-${{ runner.os }}-${{ env.RUNE_REV }}
+
+      - name: Install rune-cli
+        if: steps.cache-rune-cli.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          cd app
+          cargo install --locked --git https://github.com/anomalyco/rune --rev "${RUNE_REV}" rune-cli
+
+      - name: Configure Android SDK & NDK (API 35)
+        shell: bash
+        run: |
+          set -euo pipefail
+          SDK="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+          echo "ANDROID_HOME=$SDK" >> "$GITHUB_ENV"
+          echo "ANDROID_SDK_ROOT=$SDK" >> "$GITHUB_ENV"
+          NDK="${ANDROID_NDK_LATEST_HOME:-${ANDROID_NDK_HOME:-}}"
+          if [[ -z "$NDK" || ! -d "$NDK" ]]; then
+            NDK="$(ls -1d "$SDK"/ndk/* 2>/dev/null | sort -V | tail -n 1 || true)"
+          fi
+          echo "ANDROID_NDK_HOME=$NDK" >> "$GITHUB_ENV"
+          echo "SDK=$SDK"
+          echo "NDK=$NDK"
+          SDKMANAGER="$(find "$SDK/cmdline-tools" -name sdkmanager -type f 2>/dev/null | head -n 1 || true)"
+          if [[ -n "$SDKMANAGER" ]]; then
+            if [[ ! -d "$SDK/platforms/android-35" ]]; then
+              yes | "$SDKMANAGER" "platforms;android-35" >/dev/null
+            fi
+            if [[ ! -d "$SDK/build-tools/35.0.0" && -z "$(ls -1d "$SDK"/build-tools/35.* 2>/dev/null || true)" ]]; then
+              yes | "$SDKMANAGER" "build-tools;35.0.0" >/dev/null
+            fi
+          fi
+          ls -la "$SDK/platforms" "$SDK/build-tools"
+
+      - name: Build & verify Android APK (arm64-v8a)
+        shell: bash
+        run: ./scripts/build-android.sh
+
+      - name: Build Linux x86_64 Sync Server & MCP CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          blood build bn_mcp.main --release -o blood/mcp/blood-notes-mcp
+          blood build bn_server.main --release -o blood/server/blood-notes-server
+          STAGE="$(mktemp -d)"
+          mkdir -p "$STAGE/blood-notes-linux-x86_64"
+          cp blood/mcp/blood-notes-mcp "$STAGE/blood-notes-linux-x86_64/"
+          cp blood/server/blood-notes-server "$STAGE/blood-notes-linux-x86_64/"
+          mkdir -p dist
+          tar -czf dist/blood-notes-linux-x86_64-server.tar.gz -C "$STAGE" blood-notes-linux-x86_64
+          rm -rf "$STAGE"
+          ls -lh dist/
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: android-and-linux
+          path: |
+            dist/Blood-Notes-android-arm64.apk
+            dist/blood-notes-linux-x86_64-server.tar.gz
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release
+    needs: [macos-arm64, android-and-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        shell: bash
+        run: |
+          cd release-artifacts
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ github.event.inputs.tag || github.ref_name }}"
+          NOTES="$(cat <<'EOF'
+          ## Blood Notes — macOS & Android Release
+
+          Ultra-minimal, local-first notes and shopping-list app built with **Blood** (`bsqlite`, HLC sync, MCP) and **Rune** (native GPU UI).
+
+          ### Downloads
+
+          | Platform | Asset | How to install |
+          |---|---|---|
+          | **macOS (Apple Silicon)** | `Blood-Notes-macos-arm64.dmg` | Open the DMG, drag **Blood Notes.app** to **Applications**. On first launch (ad-hoc signed), run `xattr -cr "/Applications/Blood Notes.app"` or Right-click → **Open**. |
+          | **macOS (ZIP)** | `Blood-Notes-macos-arm64.app.zip` | Unzip and move **Blood Notes.app** to **Applications**. |
+          | **Android (ARM64, Android 9+)** | `Blood-Notes-android-arm64.apk` | Download on your phone and tap to install (enable *Install unknown apps* if prompted). |
+          | **macOS CLI (MCP + Sync Server)** | `blood-notes-macos-arm64-cli.tar.gz` | Contains `blood-notes-mcp`, `blood-notes-server`, and `libblood_notes_core.dylib`. |
+          | **Linux x86_64 Sync + MCP Server** | `blood-notes-linux-x86_64-server.tar.gz` | Contains `blood-notes-server` and `blood-notes-mcp` for self-hosted sync. |
+
+          ### Cross-Device Sync
+          Open **Sync Settings** (`⌘,` on macOS or tap the sync dot in the footer), enter your sync server URL + token, and copy/share the `bloodnotes://pair?url=...&token=...` pairing link to your Android device.
+          EOF
+          )"
+
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-artifacts/* --clobber
+            gh release edit "$TAG" --notes "$NOTES"
+          else
+            gh release create "$TAG" release-artifacts/* \
+              --title "Blood Notes $TAG" \
+              --notes "$NOTES"
+          fi

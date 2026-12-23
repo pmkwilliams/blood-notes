@@ -1,0 +1,204 @@
+namespace bn_core
+
+/// One round trip: push, the server's merge, and applying its reply, all as JSON.
+priv fn sync(mut device: Store, mut server: Store) -> PullResult needs { StoreHost } fails { StoreError, std.json.Bad } {
+    let push = device.sync_prepare_push()?
+    let id = device.sync_get_config()?.device_id
+    let wire = std.json.encode(SyncRequest { device_id: id, since_seq: push.since_seq, ops: push.ops })
+    let req = std.json.decode<SyncRequest>(wire)?
+    let res = server.server_apply_sync(req.device_id, req.since_seq, req.ops)?
+    call(mut device, "sync_apply_pull", std.json.encode(res.payload))?
+}
+
+/// Everything a device shows, Trash included.
+priv fn state(mut s: Store) -> str needs { std.sys.Fs } fails { StoreError } {
+    let out: Vec<NoteDetail> = []
+    for trashed in [false, true] {
+        for n in s.list_notes(NoteFilter { trashed })? { out.push(s.get_note(n.id)?) }
+    }
+    std.json.encode(out)
+}
+
+test "sync: two offline devices edit one list and converge" {
+    provide { std.sys.Host } {
+        let server = Store.open_server(":memory:")?
+        defer Store.close(move server)
+        let a = Store.open(":memory:")?
+        defer Store.close(move a)
+        let b = Store.open(":memory:")?
+        defer Store.close(move b)
+        let list = a.create_note(NewNote { title: "Shop", kind: "list", blocks: todo_blocks(["Milk", "Bread"]) })?
+        let note = a.create_from_markdown("Draft", "note", false, "text")?
+        assert sync(mut a, mut server)?.acked == 5
+        assert sync(mut b, mut server)?.applied == 5
+        assert state(mut a)? == state(mut b)?
+
+        // Both offline.
+        let _ = a.toggle_todo(list.blocks[0].id, .None)?
+        let _ = b.add_todo_items(list.note.id, ["Eggs"])?
+        let _ = b.update_note_meta(note.note.id, NotePatch { title: .Some("Final #done") })?
+        let _ = b.update_note_meta(list.note.id, NotePatch { title: .Some("Groceries") })?
+        for _ in 0..2 {
+            let _ = sync(mut a, mut server)?
+            let _ = sync(mut b, mut server)?
+        }
+        let merged = a.get_note(list.note.id)?
+        assert merged.note.title == "Groceries" && contents(merged.blocks) == ["Milk", "Bread", "Eggs"]
+        assert merged.blocks[0].checked && merged.note.todo_done == 1
+        assert a.get_note(note.note.id)?.note.tags == ["done"]
+        assert state(mut a)? == state(mut b)? && state(mut a)? == state(mut server)?
+        assert a.sync_prepare_push()?.ops.is_empty() && b.sync_prepare_push()?.ops.is_empty()
+        assert sync(mut a, mut server)?.applied == 0
+    }
+}
+
+test "sync: a lost reply is safe to retry, and the later edit of one block wins everywhere" {
+    provide { std.sys.Host } {
+        let server = Store.open_server(":memory:")?
+        defer Store.close(move server)
+        let a = Store.open(":memory:")?
+        defer Store.close(move a)
+        let b = Store.open(":memory:")?
+        defer Store.close(move b)
+        let n = a.create_note(NewNote { title: "T", blocks: todo_blocks(["x"]) })?
+        let id = a.sync_get_config()?.device_id
+        let push = a.sync_prepare_push()?
+        let first = server.server_apply_sync(id, push.since_seq, push.ops)?
+        let again = server.server_apply_sync(id, push.since_seq, push.ops)?
+        assert first.changed && !again.changed
+        assert again.payload.server_seq == 2 && again.payload.acked_op_ids.len() == 2 && again.payload.ops.is_empty()
+        let _ = sync(mut a, mut server)?
+        let _ = sync(mut b, mut server)?
+        let block = n.blocks[0].id.clone()
+        let _ = a.upsert_block(BlockPatch { note_id: n.note.id.clone(), id: block.clone(), block_type: "todo", content: "from a" })?
+        std.sys.Clock.sleep(std.time.millis(3))
+        let _ = b.upsert_block(BlockPatch { note_id: n.note.id.clone(), id: block.clone(), block_type: "todo", content: "from b" })?
+        // The winner reaches the server first, so `a`'s op arrives late and loses.
+        let _ = sync(mut b, mut server)?
+        let _ = sync(mut a, mut server)?
+        let _ = sync(mut b, mut server)?
+        assert contents(a.get_note(n.note.id)?.blocks) == ["from b"]
+        assert state(mut a)? == state(mut b)? && state(mut a)? == state(mut server)?
+    }
+}
+
+test "sync: a purge beats a restore made elsewhere, in either order" {
+    provide { std.sys.Host } {
+        for purge_first in [true, false] {
+            let server = Store.open_server(":memory:")?
+            defer Store.close(move server)
+            let a = Store.open(":memory:")?
+            defer Store.close(move a)
+            let b = Store.open(":memory:")?
+            defer Store.close(move b)
+            let n = a.create_from_markdown("Old", "note", false, "secret")?
+            let _ = a.update_note_meta(n.note.id, NotePatch { trashed: .Some(true) })?
+            let _ = sync(mut a, mut server)?
+            let _ = sync(mut b, mut server)?
+            let _ = a.purge_trash("")?
+            std.sys.Clock.sleep(std.time.millis(3))
+            let _ = b.update_note_meta(n.note.id, NotePatch { trashed: .Some(false) })?
+            let _ = b.append_markdown(n.note.id, "more")?
+            for i in 0..4 {
+                if (i % 2 == 0) == purge_first { let _ = sync(mut a, mut server)? } else { let _ = sync(mut b, mut server)? }
+            }
+            assert state(mut a)? == "[]" && state(mut b)? == "[]" && state(mut server)? == "[]"
+        }
+    }
+}
+
+test "sync: three devices, random edits and random syncs converge" (seed: u64) {
+    provide { std.sys.Host } {
+        let rng = std.rand.seeded(seed)
+        let server = Store.open_server(":memory:")?
+        defer Store.close(move server)
+        let a = Store.open(":memory:")?
+        defer Store.close(move a)
+        let b = Store.open(":memory:")?
+        defer Store.close(move b)
+        let c = Store.open(":memory:")?
+        defer Store.close(move c)
+        let n = a.create_note(NewNote { title: "T", blocks: todo_blocks(["1", "2", "3"]) })?
+        let _ = sync(mut a, mut server)?
+        let _ = sync(mut b, mut server)?
+        let _ = sync(mut c, mut server)?
+        for step in 0..60 {
+            match rng.below(3) {
+                0 => random_edit(mut a, mut server, mut rng, n.note.id, step)?
+                1 => random_edit(mut b, mut server, mut rng, n.note.id, step)?
+                _ => random_edit(mut c, mut server, mut rng, n.note.id, step)?
+            }
+        }
+        for _ in 0..2 {
+            let _ = sync(mut a, mut server)?
+            let _ = sync(mut b, mut server)?
+            let _ = sync(mut c, mut server)?
+        }
+        let want = state(mut server)?
+        assert state(mut a)? == want && state(mut b)? == want && state(mut c)? == want
+    }
+}
+
+priv fn random_edit(mut s: Store, mut server: Store, mut rng: std.rand.Rng, note: str, step: u64) needs { StoreHost } fails { StoreError, std.json.Bad } {
+    let blocks = s.get_note(note)?.blocks
+    let pick = if blocks.is_empty() { "" } else { blocks[rng.below(blocks.len())].id.clone() }
+    let what = rng.below(8)
+    if what == 0 { let _ = s.add_todo_items(note, ["item $step"])? }
+    if what == 1 { let _ = s.update_note_meta(note, NotePatch { title: .Some("title $step #t$step") })? }
+    if what == 2 { let _ = s.clear_completed(note)? }
+    if what == 3 { let _ = s.replace_note_blocks(note, "${s.export_markdown(note)?}\nline $step")? }
+    if what >= 6 { let _ = sync(mut s, mut server)? }
+    if pick.is_empty() { return }
+    if what == 4 && blocks[0].id != pick { let _ = s.reorder_block(pick, .Some(blocks[0].id.clone()), .None)? }
+    if what == 5 { if (try s.toggle_todo(pick, .None)) is .Err(_) { let _ = s.delete_block(pick)? } }
+}
+
+test "sync: config, moving to another server, and bad ops" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let first: SyncConfig = call(mut s, "sync_get_config", "{}")?
+        assert first.device_id.len() == 16 && first.server_url == "" && first.last_server_seq == 0
+        let _ = s.create_note(NewNote { title: "T", blocks: todo_blocks(["x"]) })?
+        let set: SyncConfig = call(mut s, "sync_set_config", r#"{"server_url":"https://one","auth_token":"t"}"#)?
+        assert set.server_url == "https://one" && set.auth_token == "t" && set.device_id == first.device_id
+        let ids: Vec<str> = [op.op_id.clone() for op in s.sync_prepare_push()?.ops]
+        let pull = s.sync_apply_pull(PullPayload { server_seq: 9, acked_op_ids: ids, ops: [] })?
+        assert pull.acked == 2 && s.sync_prepare_push()?.since_seq == 9 && s.sync_prepare_push()?.ops.is_empty()
+        let _ = s.sync_set_config(SyncPatch { server_url: .Some("https://two") })?
+        assert s.sync_prepare_push()?.since_seq == 0 && s.sync_prepare_push()?.ops.len() == 2
+
+        let junk = SyncOp { seq: 1, op_id: "o", device_id: "d", hlc: "zzz", entity_type: "note", entity_id: "n", payload_json: "{" }
+        let after = s.sync_apply_pull(PullPayload { server_seq: 10, acked_op_ids: [], ops: [junk] })?
+        assert after.applied == 0 && after.last_server_seq == 10
+    }
+}
+
+test "sync: a server that lost its database is filled again" {
+    provide { std.sys.Host } {
+        let a = Store.open(":memory:")?
+        defer Store.close(move a)
+        let b = Store.open(":memory:")?
+        defer Store.close(move b)
+        let n = a.create_note(NewNote { title: "T", blocks: todo_blocks(["x", "y"]) })?
+        let _ = first_server(mut a, mut b)?
+        let server = Store.open_server(":memory:")?
+        defer Store.close(move server)
+        let _ = b.add_todo_items(n.note.id, ["z"])?
+        for _ in 0..3 {
+            let _ = sync(mut a, mut server)?
+            let _ = sync(mut b, mut server)?
+        }
+        assert contents(server.get_note(n.note.id)?.blocks) == ["x", "y", "z"]
+        assert state(mut a)? == state(mut b)? && state(mut a)? == state(mut server)?
+        assert a.sync_prepare_push()?.ops.is_empty() && b.sync_prepare_push()?.ops.is_empty()
+    }
+}
+
+/// Sync both devices with a server that then goes away.
+priv fn first_server(mut a: Store, mut b: Store) -> PullResult needs { StoreHost } fails { StoreError, std.json.Bad } {
+    let server = Store.open_server(":memory:")?
+    defer Store.close(move server)
+    let _ = sync(mut a, mut server)?
+    sync(mut b, mut server)?
+}

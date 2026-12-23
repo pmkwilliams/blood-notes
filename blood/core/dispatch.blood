@@ -1,0 +1,154 @@
+namespace bn_core
+
+// `{"op": ..., "params": {...}}` in, `{"ok": true, "data": ...}` or `{"ok": false, "error": ...}` out.
+
+@derive(std.Json)
+priv struct Markdown { priv markdown: str }
+
+@derive(Copy, std.Json)
+priv struct Cleared { priv cleared: i64 }
+
+@derive(Copy, std.Json)
+priv struct Unchecked { priv unchecked: i64 }
+
+@derive(Copy, std.Json)
+priv struct Purged { priv purged: i64 }
+
+priv fn bad_json(e: std.json.Bad) -> StoreError { StoreError.Invalid { message: e.format() } }
+
+/// A required string parameter.
+priv fn need_text(params: std.json.Cursor, key: str) -> str fails { StoreError } {
+    let .Some(v) = opt_text(params, key)? else { fail invalid("$key is required") }
+    v.clone()
+}
+
+priv fn opt_text(params: std.json.Cursor, key: str) -> Option<str> fails { StoreError } {
+    try { params.opt_str(key)? } catch { std.json.Bad { .. } => fail invalid("$key must be a string") }
+}
+
+priv fn opt_flag(params: std.json.Cursor, key: str) -> Option<bool> fails { StoreError } {
+    try { params.opt_bool(key)? } catch { std.json.Bad { .. } => fail invalid("$key must be true or false") }
+}
+
+priv fn opt_int(params: std.json.Cursor, key: str) -> Option<i64> fails { StoreError } {
+    try { params.opt_i64(key)? } catch { std.json.Bad { .. } => fail invalid("$key must be an integer") }
+}
+
+/// An optional array of strings; missing is empty.
+priv fn text_list(params: std.json.Cursor, key: str) -> Vec<str> fails { StoreError } {
+    try {
+        match params.opt_field(key)? { .Some(c) => c.decode<Vec<str>>()?, .None => [] }
+    } catch { std.json.Bad { .. } => fail invalid("$key must be an array of strings") }
+}
+
+/// `create_note`'s `blocks`: objects, or plain strings that become to-dos in a list and
+/// paragraphs in a note.
+priv fn block_list(params: std.json.Cursor, kind: str) -> Vec<NewBlock> fails { StoreError } {
+    let out: Vec<NewBlock> = []
+    let found = try { params.opt_field("blocks")? } catch { e => fail bad_json(e) }
+    let .Some(list) = found else { return out }
+    let plain: str = if kind == "list" { "todo" } else { "paragraph" }
+    while (try { list.next_elem()? } catch { std.json.Bad { .. } => fail invalid("blocks must be an array") }) is .Some(b) {
+        if (try { b.kind()? } catch { e => fail bad_json(e) }) is .Str {
+            out.push(NewBlock { block_type: plain.clone(), content: try { b.as_str()? } catch { e => fail bad_json(e) } })
+            continue
+        }
+        out.push(NewBlock {
+            id: opt_text(b, "id")? ?? "", position: opt_text(b, "position")? ?? ""
+            block_type: opt_text(b, "block_type")? ?? plain.clone(), content: opt_text(b, "content")? ?? ""
+            checked: opt_flag(b, "checked")? ?? false, indent: opt_int(b, "indent")? ?? 0
+            props_json: opt_text(b, "props_json")? ?? ""
+        })
+    }
+    out
+}
+
+/// Run one request against `store`. Never fails: every problem becomes an error reply.
+pub fn dispatch_json(mut store: Store, req_json: str) -> str needs { StoreHost } {
+    match (try dispatch(mut store, req_json)) {
+        .Ok(data) => "{\"ok\":true,\"data\":$data}"
+        .Err(e) => error_reply(e.message())
+    }
+}
+
+/// `{"ok": false, "error": message}`
+pub fn error_reply(message: str) -> str { "{\"ok\":false,\"error\":${std.json.encode(message)}}" }
+
+priv fn dispatch(mut s: Store, req_json: str) -> str needs { StoreHost } fails { StoreError } {
+    let doc = try { std.json.Doc.parse(req_json)? } catch { e => fail bad_json(e) }
+    if !doc.root().is_object() { fail invalid("a request is an object with op and params") }
+    let req = std.json.Cursor.new(doc.raw())
+    let op = need_text(req, "op")?
+    let found = try { req.opt_field("params")? } catch { e => fail bad_json(e) }
+    let empty: str = "{}"
+    let params = if found is .Some(c) { c } else { std.json.Cursor.new(empty) }
+    if !((try { params.kind()? } catch { e => fail bad_json(e) }) is .Object) { fail invalid("params must be an object") }
+    if op == "list_notes" {
+        return std.json.encode(s.list_notes(NoteFilter {
+            tag: opt_text(params, "tag")? ?? "", kind: opt_text(params, "kind")? ?? ""
+            trashed: opt_flag(params, "trashed")? ?? false, query: opt_text(params, "query")? ?? ""
+        })?)
+    }
+    if op == "get_note" { return std.json.encode(s.get_note(need_text(params, "id")?)?) }
+    if op == "create_note" {
+        let kind = opt_text(params, "kind")? ?? "note"
+        let blocks = block_list(params, kind)?
+        for b in todo_blocks(text_list(params, "items")?) { blocks.push(b.clone()) }
+        let title = opt_text(params, "title")? ?? ""
+        return std.json.encode(s.create_note(NewNote { title, kind, pinned: opt_flag(params, "pinned")? ?? false, blocks })?)
+    }
+    if op == "update_note_meta" {
+        return std.json.encode(s.update_note_meta(need_text(params, "id")?, NotePatch {
+            title: opt_text(params, "title")?, pinned: opt_flag(params, "pinned")?
+            trashed: opt_flag(params, "trashed")?, kind: opt_text(params, "kind")?
+        })?)
+    }
+    if op == "upsert_block" {
+        return std.json.encode(s.upsert_block(BlockPatch {
+            note_id: need_text(params, "note_id")?, id: opt_text(params, "id")? ?? ""
+            position: opt_text(params, "position")? ?? "", block_type: need_text(params, "block_type")?
+            content: need_text(params, "content")?, checked: opt_flag(params, "checked")?
+            indent: opt_int(params, "indent")?, props_json: opt_text(params, "props_json")?
+        })?)
+    }
+    if op == "delete_block" { return std.json.encode(s.delete_block(need_text(params, "id")?)?) }
+    if op == "reorder_block" {
+        return std.json.encode(s.reorder_block(need_text(params, "id")?, opt_text(params, "after_id")?, opt_text(params, "before_id")?)?)
+    }
+    if op == "toggle_todo" { return std.json.encode(s.toggle_todo(need_text(params, "id")?, opt_flag(params, "checked")?)?) }
+    if op == "add_todo_items" { return std.json.encode(s.add_todo_items(need_text(params, "note_id")?, text_list(params, "items")?)?) }
+    if op == "clear_completed" { return std.json.encode(Cleared { cleared: s.clear_completed(need_text(params, "note_id")?)? }) }
+    if op == "uncheck_all" { return std.json.encode(Unchecked { unchecked: s.uncheck_all(need_text(params, "note_id")?)? }) }
+    if op == "replace_note_blocks" {
+        return std.json.encode(s.replace_note_blocks(need_text(params, "note_id")?, need_text(params, "markdown")?)?)
+    }
+    if op == "export_markdown" { return std.json.encode(Markdown { markdown: s.export_markdown(need_text(params, "id")?)? }) }
+    if op == "list_tags" { return std.json.encode(s.list_tags()?) }
+    if op == "search_notes" { return std.json.encode(s.search_notes(need_text(params, "query")?, opt_int(params, "limit")? ?? 50)?) }
+    if op == "purge_trash" { return std.json.encode(Purged { purged: s.purge_trash(opt_text(params, "id")? ?? "")? }) }
+    if op == "sync_get_config" { return std.json.encode(s.sync_get_config()?) }
+    if op == "sync_set_config" {
+        return std.json.encode(s.sync_set_config(SyncPatch {
+            server_url: opt_text(params, "server_url")?, auth_token: opt_text(params, "auth_token")?
+            device_id: opt_text(params, "device_id")?, last_server_seq: opt_int(params, "last_server_seq")?
+        })?)
+    }
+    if op == "sync_prepare_push" { return std.json.encode(s.sync_prepare_push()?) }
+    if op == "sync_apply_pull" {
+        let pull = try { params.decode<PullPayload>()? } catch { e => fail bad_json(e) }
+        return std.json.encode(s.sync_apply_pull(pull)?)
+    }
+    if op == "tx_begin" {
+        s.begin_tx()?
+        return "true"
+    }
+    if op == "tx_commit" {
+        s.commit_tx()?
+        return "true"
+    }
+    if op == "tx_rollback" {
+        s.rollback_tx()
+        return "true"
+    }
+    fail invalid("unknown op \"$op\"")
+}

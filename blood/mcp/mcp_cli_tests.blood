@@ -1,0 +1,88 @@
+namespace bn_mcp
+
+/// Feed `input` to a server on `db` and return what it wrote.
+fn talk(db: str, input: [u8]) -> str needs { bn_core.StoreHost, std.sys.Stdio, std.sys.Stdio.CaptureControl, std.test.Asserts } {
+    std.sys.Stdio.Capture.clear_stdout()
+    std.sys.Stdio.Capture.feed(input)
+    let store = try { bn_core.Store.open(db)? } catch { e => { assert false; return e.message() } }
+    defer bn_core.Store.close(move store)
+    let err = try { serve(mut store)?; "" } catch { std.sys.IoError { kind, .. } => "$kind" }
+    assert err == "" && std.sys.Stdio.Capture.stdin_left() == 0
+    std.sys.Stdio.Capture.stdout_text() ?? "not UTF-8"
+}
+
+fn call(id: u64, tool: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":$id,\"method\":\"tools/call\",\"params\":{\"name\":\"$tool\",\"arguments\":$args}}\n"
+}
+
+/// The JSON a tool returned, from its one-line reply.
+fn result_of(reply: str) -> str fails { std.json.Bad } {
+    let content = std.json.Cursor.new(reply).field("result")?.field("content")?
+    let .Some(first) = content.next_elem()? else { return "" }
+    first.field("text")?.as_str()?
+}
+
+test "stdio: one reply line per request, none for notifications or blank lines" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let input = "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\"}\n{\"jsonrpc\":\"2.0\",\"method\":\"notifications/initialized\"}\n\n"
+        // A Windows line end, and a last line with none.
+        input.push("{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"ping\"}\r\n{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"ping\"}")
+        let out = talk(":memory:", input)
+        let lines = out.lines()
+        assert out.ends_with("\n") && lines.len() == 3
+        for i in 0..3 { assert lines[i].contains("\"id\":${i + 1}") && lines[i].contains("\"result\":{}") }
+        assert talk(":memory:", "") == ""
+        assert std.sys.Stdio.Capture.stderr_text()? == ""
+    }
+}
+
+test "stdio: bad JSON and bad UTF-8 are parse errors, and the session goes on" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let lines = talk(":memory:", b"{nope\n\xff\xfe\n{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"ping\"}\n").lines()
+        assert lines.len() == 3
+        assert lines[0].contains("-32700") && lines[1].contains("-32700") && lines[2].contains("\"id\":9")
+    }
+}
+
+test "stdio: a message longer than one read arrives whole" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let body = "word ".repeat(60_000)
+        let input = call(1, "create_note", "{\"title\":\"Long\",\"markdown\":\"${body}end\"}")
+        input.push(call(2, "search_notes", "{\"query\":\"long\"}"))
+        let lines = talk(":memory:", input).lines()
+        assert lines.len() == 2 && lines[0].contains("word end") && lines[1].contains("\\\"title\\\":\\\"Long\\\"")
+    }
+}
+
+test "stdio: a list made in one session is edited in the next, as this device" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.SystemEnv, std.sys.Stdio.Capture } {
+        let dir = std.r#test.TempDir.with_prefix("bn-mcp")?
+        defer std.r#test.TempDir.close(move dir) ?? ()
+        let db = dir.join("notes.db")?
+        let made = result_of(talk(db, call(1, "create_list", r#"{"title":"Shop","items":["Milk"]}"#)))?
+        let id = std.json.Cursor.new(made).field("id")?.as_str()?
+        let input = call(2, "add_todo_items", "{\"id\":\"$id\",\"items\":[\"Eggs\"]}")
+        input.push(call(3, "toggle_todo_item", "{\"note_id\":\"$id\",\"match\":\"milk\"}"))
+        input.push(call(4, "get_note", "{\"id\":\"$id\"}"))
+        let lines = talk(db, input).lines()
+        assert lines.len() == 3
+        let note = std.json.Cursor.new(result_of(lines[2])?)
+        assert note.field("markdown")?.as_str()? == "# Shop\n\n- [x] Milk\n- [ ] Eggs\n"
+
+        // The app sharing this file must see the edits as its own, still to be synced.
+        let store = bn_core.Store.open(db)?
+        defer bn_core.Store.close(move store)
+        let me = store.sync_get_config()?.device_id
+        let ops = store.sync_prepare_push()?.ops
+        assert ops.len() == 3
+        for op in ops { assert op.device_id == me }
+    }
+}
+
+test "stdio: where the database is" {
+    assert db_path(.Some("/x/a.db"), "/home/me", "/data", false) == .Some("/x/a.db")
+    assert db_path(.Some(""), "/home/me", "", false) == .Some("/home/me/.local/share/blood-notes/notes.db")
+    assert db_path(.None, "/home/me", "/data", false) == .Some("/data/blood-notes/notes.db")
+    assert db_path(.None, "/Users/me", "/data", true) == .Some("/Users/me/Library/Application Support/Blood Notes/notes.db")
+    assert db_path(.None, "", "", false) == .None
+}

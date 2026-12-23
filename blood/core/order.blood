@@ -1,0 +1,170 @@
+namespace bn_core
+
+// Base-62 fractional indexing. A key is an integer part, whose first letter says how long it is
+// (`a` + 1 digit, `b` + 2 digits, ... and `Z`, `Y`, ... downwards), then an optional fraction that
+// never ends in `0`. Keys compare as plain bytes, so SQLite and every client sort them the same.
+
+@derive(Copy)
+pub struct BadPosition {}
+
+priv const DIGITS: str = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+
+/// The bytes of `s`, for a `for` loop.
+priv fn bytes_of(s: view str) -> [u8] from { s } { s }
+
+/// An owned copy of `s[from..to]`.
+priv fn cut(s: view str, from: u64, to: u64) -> str {
+    let part: view str = s[from..to]
+    part.to_owned()
+}
+
+priv fn digit_value(c: u8) -> Option<u64> {
+    if c >= '0' && c <= '9' { return .Some((c - '0').to_u64()) }
+    if c >= 'A' && c <= 'Z' { return .Some((c - 'A').to_u64() + 10) }
+    if c >= 'a' && c <= 'z' { return .Some((c - 'a').to_u64() + 36) }
+    .None
+}
+
+priv fn digit(n: u64) -> str { cut(DIGITS, n, n + 1) }
+
+/// Length of the integer part that starts with `head`, or `None` for a byte that can't start one.
+priv fn integer_len(head: u8) -> Option<u64> {
+    if head >= 'a' && head <= 'z' { return .Some((head - 'a').to_u64() + 2) }
+    if head >= 'A' && head <= 'Z' { return .Some(('Z' - head).to_u64() + 2) }
+    .None
+}
+
+priv fn integer_part(key: str) -> str fails { BadPosition } {
+    if key.is_empty() { fail BadPosition {} }
+    let .Some(n) = integer_len(key.byte(0)) else { fail BadPosition {} }
+    if n > key.len() { fail BadPosition {} }
+    cut(key, 0, n)
+}
+
+priv fn smallest_integer() -> str { "A${std.text.repeat("0", 26)}" }
+
+/// Whether `key` is one this module could have made.
+pub fn is_position(key: str) -> bool {
+    for c in bytes_of(key) { if digit_value(c) is .None { return false } }
+    let int = try { integer_part(key)? } catch { BadPosition {} => return false }
+    if key == smallest_integer() { return false }
+    key.len() == int.len() || !key.ends_with("0")
+}
+
+priv fn step_integer(int: str, up: bool) -> Option<str> {
+    let head = int.byte(0)
+    let digits: Vec<u64> = []
+    for i in 1..int.len() { digits.push(digit_value(int.byte(i)) ?? 0) }
+    let carry = true
+    let i = digits.len()
+    while carry && i > 0 {
+        i -= 1
+        if up {
+            if digits[i] == 61 { digits[i] = 0 } else { digits[i] += 1; carry = false }
+        } else {
+            if digits[i] == 0 { digits[i] = 61 } else { digits[i] -= 1; carry = false }
+        }
+    }
+    let next_head = head
+    if carry {
+        if up {
+            if head == 'z' { return .None }
+            next_head = if head == 'Z' { 'a' } else { head + 1 }
+        } else {
+            if head == 'A' { return .None }
+            next_head = if head == 'a' { 'Z' } else { head - 1 }
+        }
+        let want = (integer_len(next_head) ?? 2) - 1
+        let fill: u64 = if up { 0 } else { 61 }
+        digits = []
+        for _ in 0..want { digits.push(fill) }
+    }
+    let out: str = ""
+    out.push_byte(next_head & 127)
+    for d in digits { out.push(digit(d)) }
+    .Some(out)
+}
+
+/// A fraction strictly between `a` and `b`; `None` for `b` means no upper bound.
+priv fn midpoint(a: str, b: Option<str>) -> str {
+    let out: str = ""
+    let at: u64 = 0
+    let bounded = b.is_some()
+    let hi: str = b.clone() ?? ""
+    loop {
+        let lo_digit: u64 = if at < a.len() { digit_value(a.byte(at)) ?? 0 } else { 0 }
+        let hi_digit: u64 = if bounded && at < hi.len() { digit_value(hi.byte(at)) ?? 0 } else { 62 }
+        if bounded && lo_digit == hi_digit {
+            out.push(digit(lo_digit))
+            at += 1
+            continue
+        }
+        if hi_digit - lo_digit > 1 {
+            out.push(digit((lo_digit + hi_digit + 1) / 2))
+            return out
+        }
+        // Adjacent digits. Stopping on `b`'s digit is below `b` when `b` goes on.
+        if bounded && hi.len() > at + 1 {
+            out.push(digit(hi_digit))
+            return out
+        }
+        out.push(digit(lo_digit))
+        bounded = false
+        at += 1
+    }
+}
+
+/// The position of the first block in an empty note.
+pub fn pos_first() -> str { "a0" }
+
+pub fn pos_after(a: str) -> str fails { BadPosition } { position_in(.Some(a.clone()), .None)? }
+
+pub fn pos_before(b: str) -> str fails { BadPosition } { position_in(.None, .Some(b.clone()))? }
+
+/// A key with `a < key < b`. Fails when either is malformed or `a >= b`.
+pub fn pos_between(a: str, b: str) -> str fails { BadPosition } {
+    position_in(.Some(a.clone()), .Some(b.clone()))?
+}
+
+/// The general form: a missing bound is the open end of the list.
+pub fn position_in(a: Option<str>, b: Option<str>) -> str fails { BadPosition } {
+    if a is .Some(x) && !is_position(x) { fail BadPosition {} }
+    if b is .Some(y) && !is_position(y) { fail BadPosition {} }
+    match a {
+        .None => match b {
+            .None => pos_first()
+            .Some(hi) => {
+                let int = integer_part(hi)?
+                let frac = cut(hi, int.len(), hi.len())
+                if int == smallest_integer() { return "$int${midpoint("", .Some(frac))}" }
+                if int < hi { return int }
+                step_integer(int, false) ?? "$int${midpoint("", .Some(frac))}"
+            }
+        }
+        .Some(lo) => {
+            let int = integer_part(lo)?
+            let frac = cut(lo, int.len(), lo.len())
+            match b {
+                .None => step_integer(int, true) ?? "$int${midpoint(frac, .None)}"
+                .Some(hi) => {
+                    if lo >= hi { fail BadPosition {} }
+                    let hi_int = integer_part(hi)?
+                    if int == hi_int {
+                        return "$int${midpoint(frac, .Some(cut(hi, hi_int.len(), hi.len())))}"
+                    }
+                    if step_integer(int, true) is .Some(next) && next < hi { return next.clone() }
+                    "$int${midpoint(frac, .None)}"
+                }
+            }
+        }
+    }
+}
+
+/// `position_in`, then two digits taken from `noise`, so two offline devices inserting at the
+/// same spot almost never pick the same key.
+pub fn position_in_with(a: Option<str>, b: Option<str>, noise: u64) -> str fails { BadPosition } {
+    let base = position_in(a, b)?
+    let spread = "$base${digit(noise / 61 % 62)}${digit(noise % 61 + 1)}"
+    if b is .Some(hi) && spread >= hi { return base }
+    spread
+}

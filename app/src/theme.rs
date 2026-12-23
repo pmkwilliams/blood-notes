@@ -1,0 +1,511 @@
+//! Geist-Blood design system tokens (Light & Dark), typography scale, and bundled Geist fonts.
+
+use rune::{Color, Family, Shadow, TextStyle};
+
+/// Bundled Geist Sans & Geist Mono TTF font files for `AppSpec::fonts`.
+pub const BUNDLED_FONTS: &[&[u8]] = &[
+    include_bytes!("../assets/fonts/Geist-Regular.ttf"),
+    include_bytes!("../assets/fonts/Geist-Medium.ttf"),
+    include_bytes!("../assets/fonts/Geist-SemiBold.ttf"),
+    include_bytes!("../assets/fonts/Geist-Bold.ttf"),
+    include_bytes!("../assets/fonts/GeistMono-Regular.ttf"),
+    include_bytes!("../assets/fonts/GeistMono-Medium.ttf"),
+];
+
+/// Primary sans and monospace family names registered by `BUNDLED_FONTS`.
+pub const FONT_FAMILIES: (&str, &str) = ("Geist", "Geist Mono");
+
+/// Geometry radii matching DESIGN.md Section 6 (base 6px).
+pub mod radius {
+    pub const SM: f32 = 4.0;
+    pub const MD: f32 = 6.0;
+    pub const LG: f32 = 8.0;
+    pub const XL: f32 = 12.0;
+    pub const PILL: f32 = 999.0;
+}
+
+/// 4px base grid spacing scale.
+pub mod space {
+    pub const S1: f32 = 4.0;
+    pub const S2: f32 = 8.0;
+    pub const S3: f32 = 12.0;
+    pub const S4: f32 = 16.0;
+    pub const S6: f32 = 24.0;
+    pub const S8: f32 = 32.0;
+}
+
+/// Breakpoint below which Blood Notes switches to Android/mobile single-pane layout.
+pub const MOBILE_BREAKPOINT: f32 = 720.0;
+
+/// Desktop sidebar rail width.
+pub const SIDEBAR_WIDTH: f32 = 272.0;
+
+/// Desktop sidebar header and editor toolbar height, so their bottom hairlines meet.
+pub const HEADER_HEIGHT: f32 = 46.0;
+
+/// Mobile header height for both panes.
+pub const HEADER_HEIGHT_MOBILE: f32 = 52.0;
+
+/// Smallest touch target on mobile.
+pub const TOUCH_TARGET: f32 = 44.0;
+
+/// Horizontal gutter shared by everything in the mobile layout.
+pub const MOBILE_GUTTER: f32 = 16.0;
+
+/// Distraction-free centered editor canvas maximum width (~75–78 chars/line).
+pub const EDITOR_MAX_WIDTH: f32 = 640.0;
+
+/// Geist-Blood color palette (verbatim from DESIGN.md Section 6).
+#[derive(Clone, Copy, Debug)]
+pub struct Palette {
+    pub dark: bool,
+    pub canvas: Color,
+    pub sidebar: Color,
+    pub surface: Color,
+    pub surface_hover: Color,
+    pub ink: Color,
+    pub ink_muted: Color,
+    pub ink_subtle: Color,
+    pub border: Color,
+    pub border_strong: Color,
+    /// Unchecked checkbox outline: at least 3:1 against `canvas`, unlike the hairlines.
+    pub checkbox_border: Color,
+    pub primary_bg: Color,
+    pub primary_fg: Color,
+    pub accent_red: Color,
+    pub accent_red_soft: Color,
+    /// Crimson for small error text: at least 4.5:1 on `modal_bg`, which `accent_red` misses in dark.
+    pub error_text: Color,
+    /// Destructive hover foreground: at least 4.5:1 over `accent_red_soft` on every surface.
+    pub destructive_hover_text: Color,
+    pub scrim: Color,
+    pub modal_bg: Color,
+    pub selection_bg: Color,
+}
+
+impl Palette {
+    pub fn for_mode(dark: bool) -> Self {
+        if dark {
+            Self::dark()
+        } else {
+            Self::light()
+        }
+    }
+
+    pub fn light() -> Self {
+        Self {
+            dark: false,
+            canvas: Color::srgb(0xffffff),
+            sidebar: Color::srgb(0xf9f9f9),
+            surface: Color::srgb(0xf4f4f4),
+            surface_hover: Color::srgb(0xebebeb),
+            ink: Color::srgb(0x171717),
+            ink_muted: Color::srgb(0x4d4d4d),
+            ink_subtle: Color::srgb(0x616161),
+            border: Color::srgb(0xe8e8e8),
+            border_strong: Color::srgba(0x00000024),
+            checkbox_border: Color::srgba(0x00000070),
+            primary_bg: Color::srgb(0x171717),
+            primary_fg: Color::srgb(0xffffff),
+            accent_red: Color::srgb(0xdc1f3a),
+            accent_red_soft: Color::srgba(0xdc1f3a18),
+            error_text: Color::srgb(0xdc1f3a),
+            destructive_hover_text: Color::srgb(0xb0122b),
+            scrim: Color::srgba(0x00000040),
+            modal_bg: Color::srgb(0xffffff),
+            selection_bg: Color::srgba(0xdc1f3a24),
+        }
+    }
+
+    pub fn dark() -> Self {
+        Self {
+            dark: true,
+            canvas: Color::srgb(0x0a0a0a),
+            sidebar: Color::srgb(0x000000),
+            surface: Color::srgb(0x171717),
+            surface_hover: Color::srgb(0x242424),
+            ink: Color::srgb(0xededed),
+            ink_muted: Color::srgb(0xa1a1a1),
+            ink_subtle: Color::srgb(0x8a8a8a),
+            border: Color::srgb(0x1f1f1f),
+            border_strong: Color::srgba(0xffffff26),
+            checkbox_border: Color::srgba(0xffffff5c),
+            primary_bg: Color::srgb(0xededed),
+            primary_fg: Color::srgb(0x0a0a0a),
+            accent_red: Color::srgb(0xdc1f3a),
+            accent_red_soft: Color::srgba(0xdc1f3a26),
+            error_text: Color::srgb(0xf0566c),
+            destructive_hover_text: Color::srgb(0xff6b80),
+            scrim: Color::srgba(0x0000008c),
+            modal_bg: Color::srgb(0x141414),
+            selection_bg: Color::srgba(0xdc1f3a36),
+        }
+    }
+
+    pub fn modal_contact_shadow(&self) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 2.0,
+            blur: 6.0,
+            spread: 0.0,
+            color: if self.dark {
+                Color::srgba(0x00000080)
+            } else {
+                Color::srgba(0x00000014)
+            },
+            inset: false,
+        }
+    }
+
+    pub fn modal_shadow(&self) -> Shadow {
+        if self.dark {
+            Shadow {
+                x: 0.0,
+                y: 20.0,
+                blur: 48.0,
+                spread: 0.0,
+                color: Color::srgba(0x000000aa),
+                inset: false,
+            }
+        } else {
+            Shadow {
+                x: 0.0,
+                y: 16.0,
+                blur: 40.0,
+                spread: 0.0,
+                color: Color::srgba(0x00000024),
+                inset: false,
+            }
+        }
+    }
+
+    pub fn popover_contact_shadow(&self) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 1.5,
+            blur: 4.0,
+            spread: 0.0,
+            color: if self.dark {
+                Color::srgba(0x00000070)
+            } else {
+                Color::srgba(0x00000012)
+            },
+            inset: false,
+        }
+    }
+
+    pub fn popover_shadow(&self) -> Shadow {
+        if self.dark {
+            Shadow {
+                x: 0.0,
+                y: 8.0,
+                blur: 24.0,
+                spread: 0.0,
+                color: Color::srgba(0x00000088),
+                inset: false,
+            }
+        } else {
+            Shadow {
+                x: 0.0,
+                y: 8.0,
+                blur: 20.0,
+                spread: 0.0,
+                color: Color::srgba(0x00000018),
+                inset: false,
+            }
+        }
+    }
+
+    pub fn fab_contact_shadow(&self) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 3.0,
+            spread: 0.0,
+            color: if self.dark {
+                Color::srgba(0x00000090)
+            } else {
+                Color::srgba(0x0000001c)
+            },
+            inset: false,
+        }
+    }
+
+    pub fn fab_shadow(&self) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 6.0,
+            blur: 16.0,
+            spread: 0.0,
+            color: if self.dark {
+                Color::srgba(0x00000070)
+            } else {
+                Color::srgba(0x00000022)
+            },
+            inset: false,
+        }
+    }
+
+    /// Crisp 1px top inner specular highlight for floating dark surfaces on OLED `#0a0a0a`.
+    pub fn top_specular(&self) -> Option<Shadow> {
+        self.dark.then_some(Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: Color::srgba(0xffffff12),
+            inset: true,
+        })
+    }
+
+    /// Subtle 1px top inner specular hairline for recessed dark cards (code blocks, keycaps).
+    pub fn card_specular(&self) -> Option<Shadow> {
+        self.dark.then_some(Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: Color::srgba(0xffffff0a),
+            inset: true,
+        })
+    }
+
+    /// Crisp 1px mechanical bottom bevel for keyboard keycaps.
+    pub fn keycap_bevel(&self) -> Shadow {
+        Shadow {
+            x: 0.0,
+            y: 1.0,
+            blur: 0.0,
+            spread: 0.0,
+            color: self.border_strong,
+            inset: false,
+        }
+    }
+
+    /// Softer completed strikethrough (~72% alpha of `ink_subtle`) so completed items stay legible.
+    pub fn strike_color(&self) -> Color {
+        if self.dark {
+            Color::srgba(0x8a8a8ab8)
+        } else {
+            Color::srgba(0x616161b8)
+        }
+    }
+}
+
+/// Geist typography tokens.
+pub mod ty {
+    use super::*;
+
+    pub const TITLE: TextStyle = TextStyle::new(28.0, 600.0)
+        .family(Family::Sans)
+        .lh(34.0)
+        .tracking(-0.55);
+
+    pub const TITLE_MOBILE: TextStyle = TextStyle::new(24.0, 600.0)
+        .family(Family::Sans)
+        .lh(30.0)
+        .tracking(-0.45);
+
+    pub const H1: TextStyle = TextStyle::new(22.0, 600.0)
+        .family(Family::Sans)
+        .lh(28.0)
+        .tracking(-0.35);
+
+    pub const H2: TextStyle = TextStyle::new(19.0, 600.0)
+        .family(Family::Sans)
+        .lh(26.0)
+        .tracking(-0.25);
+
+    pub const H3: TextStyle = TextStyle::new(16.5, 600.0)
+        .family(Family::Sans)
+        .lh(23.0)
+        .tracking(-0.1);
+
+    pub const BODY: TextStyle = TextStyle::new(16.0, 400.0)
+        .family(Family::Sans)
+        .lh(26.0);
+
+    pub const BODY_MEDIUM: TextStyle = TextStyle::new(16.0, 500.0)
+        .family(Family::Sans)
+        .lh(26.0);
+
+    pub const QUOTE: TextStyle = TextStyle::new(16.0, 400.0)
+        .family(Family::Sans)
+        .italic()
+        .lh(26.0);
+
+    pub const UI: TextStyle = TextStyle::new(13.0, 400.0)
+        .family(Family::Sans)
+        .lh(18.0);
+
+    pub const UI_MEDIUM: TextStyle = TextStyle::new(13.0, 500.0)
+        .family(Family::Sans)
+        .lh(18.0);
+
+    pub const UI_SEMIBOLD: TextStyle = TextStyle::new(13.0, 600.0)
+        .family(Family::Sans)
+        .lh(18.0);
+
+    pub const SMALL: TextStyle = TextStyle::new(12.0, 400.0)
+        .family(Family::Sans)
+        .lh(16.0);
+
+    pub const SMALL_MEDIUM: TextStyle = TextStyle::new(12.0, 500.0)
+        .family(Family::Sans)
+        .lh(16.0);
+
+    pub const SECTION: TextStyle = TextStyle::new(10.5, 600.0)
+        .family(Family::Sans)
+        .lh(14.0)
+        .tracking(0.6);
+
+    pub const MONO: TextStyle = TextStyle::new(13.0, 400.0)
+        .family(Family::Mono)
+        .lh(20.0);
+
+    pub const MONO_SM: TextStyle = TextStyle::new(11.5, 400.0)
+        .family(Family::Mono)
+        .lh(16.0);
+
+    pub const MONO_XS: TextStyle = TextStyle::new(10.5, 500.0)
+        .family(Family::Mono)
+        .lh(14.0);
+
+    // Mobile is read at arm's length: 16pt body, nothing under 12pt.
+
+    const BODY_MOBILE: TextStyle = TextStyle::new(16.0, 400.0)
+        .family(Family::Sans)
+        .lh(24.0);
+
+    const BODY_MEDIUM_MOBILE: TextStyle = TextStyle::new(16.0, 500.0)
+        .family(Family::Sans)
+        .lh(24.0);
+
+    const QUOTE_MOBILE: TextStyle = TextStyle::new(16.0, 400.0)
+        .family(Family::Sans)
+        .italic()
+        .lh(24.0);
+
+    const H2_MOBILE: TextStyle = TextStyle::new(19.0, 600.0)
+        .family(Family::Sans)
+        .lh(26.0)
+        .tracking(-0.2);
+
+    const H3_MOBILE: TextStyle = TextStyle::new(17.0, 600.0)
+        .family(Family::Sans)
+        .lh(24.0)
+        .tracking(-0.1);
+
+    const BRAND_MOBILE: TextStyle = TextStyle::new(16.0, 600.0)
+        .family(Family::Sans)
+        .lh(22.0)
+        .tracking(-0.1);
+
+    const FILTER_MOBILE: TextStyle = TextStyle::new(14.0, 500.0)
+        .family(Family::Sans)
+        .lh(20.0);
+
+    const GROUP: TextStyle = TextStyle::new(11.0, 500.0)
+        .family(Family::Sans)
+        .lh(14.0);
+
+    const GROUP_MOBILE: TextStyle = TextStyle::new(12.0, 500.0)
+        .family(Family::Sans)
+        .lh(16.0);
+
+    const PREVIEW_MOBILE: TextStyle = TextStyle::new(14.0, 400.0)
+        .family(Family::Sans)
+        .lh(20.0);
+
+    const CODE_MOBILE: TextStyle = TextStyle::new(14.0, 400.0)
+        .family(Family::Mono)
+        .lh(21.0);
+
+    const SECTION_MOBILE: TextStyle = TextStyle::new(12.0, 600.0)
+        .family(Family::Sans)
+        .lh(16.0)
+        .tracking(0.6);
+
+    const META_MOBILE: TextStyle = TextStyle::new(12.0, 500.0)
+        .family(Family::Mono)
+        .lh(16.0);
+
+    const MONO_FIELD_MOBILE: TextStyle = TextStyle::new(14.0, 400.0)
+        .family(Family::Mono)
+        .lh(20.0);
+
+    const fn pick(mobile: bool, on_mobile: TextStyle, on_desktop: TextStyle) -> TextStyle {
+        if mobile { on_mobile } else { on_desktop }
+    }
+
+    /// Paragraphs, list items and the fields they are typed into.
+    pub const fn body(mobile: bool) -> TextStyle {
+        pick(mobile, BODY_MOBILE, BODY)
+    }
+
+    /// Line height of [`body`], for centering controls on a first line.
+    pub const fn body_line(mobile: bool) -> f32 {
+        if mobile { 24.0 } else { 26.0 }
+    }
+
+    pub const fn body_medium(mobile: bool) -> TextStyle {
+        pick(mobile, BODY_MEDIUM_MOBILE, BODY_MEDIUM)
+    }
+
+    pub const fn quote(mobile: bool) -> TextStyle {
+        pick(mobile, QUOTE_MOBILE, QUOTE)
+    }
+
+    pub const fn h2(mobile: bool) -> TextStyle {
+        pick(mobile, H2_MOBILE, H2)
+    }
+
+    pub const fn h3(mobile: bool) -> TextStyle {
+        pick(mobile, H3_MOBILE, H3)
+    }
+
+    /// Code block text.
+    pub const fn code(mobile: bool) -> TextStyle {
+        pick(mobile, CODE_MOBILE, MONO)
+    }
+
+    /// Note and palette row titles.
+    pub const fn row_title(mobile: bool) -> TextStyle {
+        pick(mobile, BODY_MEDIUM_MOBILE, UI_MEDIUM)
+    }
+
+    /// The line of text under a note row's title.
+    pub const fn preview(mobile: bool) -> TextStyle {
+        pick(mobile, PREVIEW_MOBILE, SMALL)
+    }
+
+    /// The app's name above the note list.
+    pub const fn brand(mobile: bool) -> TextStyle {
+        pick(mobile, BRAND_MOBILE, UI_SEMIBOLD)
+    }
+
+    /// `All`, `Lists` and `Trash`.
+    pub const fn filter(mobile: bool) -> TextStyle {
+        pick(mobile, FILTER_MOBILE, SMALL_MEDIUM)
+    }
+
+    /// `Pinned` and `Recent` in the note list: sentence case, so they whisper.
+    pub const fn group(mobile: bool) -> TextStyle {
+        pick(mobile, GROUP_MOBILE, GROUP)
+    }
+
+    /// All-caps section labels.
+    pub const fn section(mobile: bool) -> TextStyle {
+        pick(mobile, SECTION_MOBILE, SECTION)
+    }
+
+    /// `#tags`, timestamps, counts and shortcuts.
+    pub const fn meta(mobile: bool) -> TextStyle {
+        pick(mobile, META_MOBILE, MONO_XS)
+    }
+
+    /// URLs and tokens in the sync modal.
+    pub const fn mono_field(mobile: bool) -> TextStyle {
+        pick(mobile, MONO_FIELD_MOBILE, MONO_SM)
+    }
+}

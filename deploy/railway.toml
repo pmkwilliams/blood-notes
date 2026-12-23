@@ -1,0 +1,12 @@
+# Railway no longer lets new services use this file, and stops reading it everywhere on 2027-01-01.
+# deploy/README.md has the same settings for a new service.
+
+[build]
+builder = "DOCKERFILE"
+dockerfilePath = "deploy/Dockerfile"
+watchPatterns = ["blood/**", "deploy/**", "package.lock", "workspace.blood"]
+
+[deploy]
+healthcheckPath = "/health"
+healthcheckTimeout = 60
+restartPolicyType = "ON_FAILURE"

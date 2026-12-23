@@ -1,0 +1,9 @@
+Package {
+    name: "bn_mcp"
+    entry: "bn_mcp.main"
+    caps: [.Clock, .Fs, .Stdio, .Random, .Env]
+    deps: [
+        Dep { name: "bn_core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Stdio, .Random] }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

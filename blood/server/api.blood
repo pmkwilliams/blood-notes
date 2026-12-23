@@ -1,0 +1,109 @@
+namespace bn_server
+
+const VERSION: str = "0.1.0"
+
+const HEALTH: u32 = 1
+const SYNC: u32 = 2
+const LIVE: u32 = 3
+const MCP: u32 = 4
+
+/// A device's first sync sends everything it has.
+const MAX_SYNC_BODY: u64 = 67_108_864
+const MAX_MCP_BODY: u64 = 8_388_608
+
+/// The server's endpoints. Everything but `/health` needs `token`. That and the route are checked
+/// before the body is read.
+pub layer Api(store: std.sync.Mutex<bn_core.Store>, hub: Hub, token: str): http.Exchange needs { bn_core.StoreHost, std.sys.Stdio, std.sys.Net } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(.Get, "/health", HEALTH)?
+        b.add_with_plan(.Post, "/api/sync", SYNC, .Buffer { max_bytes: .Some(MAX_SYNC_BODY) })?
+        b.add(.Get, "/ws", LIVE)?
+        b.add_with_plan(.Post, "/mcp", MCP, .Buffer { max_bytes: .Some(MAX_MCP_BODY) })?
+    }
+
+    fn check_head(_meta: http.RequestMeta, req: http.Request) -> http.ExchangeHeadVerdict {
+        if http.unmatched_response(req) is .Some(r) {
+            let reply = failure(r.status, if r.status == 405 { "method not allowed" } else { "not found" })
+            if r.header("Allow") is .Some(allow) { reply = reply.with_header("Allow", allow) }
+            return .Reply(reply)
+        }
+        if req.route_id() == HEALTH || authorized(req, token) { return .Proceed }
+        .Reply(failure(401, "unauthorized").with_header("WWW-Authenticate", "Bearer"))
+    }
+
+    fn handle(_meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
+        if req.route_id() == LIVE { return upgrade(req) }
+        .Reply(store.with { mut s: bn_core.Store =>
+            if req.route_id() == HEALTH { health(mut s) }
+            else if req.route_id() == SYNC { sync(mut s, hub, req.body_bytes()) }
+            else { mcp(mut s, hub, req.body_bytes()) }
+        })
+    }
+
+    fn on_upgrade(_meta: http.RequestMeta, _flight: http.FlightId, move conn: http.DetachedConn) -> Option<http.DetachedConn> {
+        hub.join(move conn)
+        .None
+    }
+}
+
+fn json(status: u16, body: str) -> http.Response { http.Response.text(status, body.clone()).with_content_type("application/json") }
+
+fn failure(status: u16, why: str) -> http.Response { json(status, "{\"ok\":false,\"error\":${std.json.encode(why)}}") }
+
+/// The reply to a failed Store call: the caller's mistake, or ours, which is also logged.
+fn store_failure(e: bn_core.StoreError) -> http.Response needs { std.sys.Stdio } {
+    if e is .Invalid(_) | .NotFound(_) { return failure(400, e.message()) }
+    std.sys.Stdio.eprintln("blood-notes-server: ${e.message()}")
+    failure(500, "the notes database is unavailable")
+}
+
+/// Whether the request carries `token`: as a bearer token, or for `/ws` as `?token=`, since
+/// browsers can't set headers on a WebSocket.
+fn authorized(req: http.Request, token: str) -> bool {
+    if req.bearer() is .Some(given) && std.crypto.ct_eq(given, token) { return true }
+    if req.route_id() != LIVE { return false }
+    let pairs = http.parse_query_pairs(std.text.from_utf8_slice(req.query()) ?? "") ?? []
+    http.Form.get_cloned(pairs, "token") is .Some(given) && std.crypto.ct_eq(given, token)
+}
+
+fn health(mut s: bn_core.Store) -> http.Response needs { std.sys.Fs, std.sys.Stdio } {
+    let seq = try { s.server_seq()? } catch { e => return store_failure(e) }
+    json(200, "{\"ok\":true,\"version\":\"$VERSION\",\"seq\":$seq}")
+}
+
+/// `POST /api/sync`: take a device's edits and return the ones it hasn't seen.
+fn sync(mut s: bn_core.Store, hub: Hub, body: [u8]) -> http.Response needs { bn_core.StoreHost, std.sys.Stdio } {
+    let req = try { std.json.decode<bn_core.SyncRequest>(std.text.from_utf8_slice(body)?)? } catch {
+        std.json.Bad { .. } | std.Malformed { .. } => return failure(400, "the body isn't a sync request")
+    }
+    let done = try { s.server_apply_sync(req.device_id, req.since_seq, req.ops)? } catch { e => return store_failure(e) }
+    hub.announce(done.payload.server_seq)
+    json(200, std.json.encode(done.payload))
+}
+
+/// `POST /mcp`: one JSON-RPC message or batch over MCP's Streamable HTTP transport.
+fn mcp(mut s: bn_core.Store, hub: Hub, body: [u8]) -> http.Response needs { bn_core.StoreHost, std.sys.Stdio } {
+    // Bytes that aren't UTF-8 aren't JSON either; the replacement character makes them a parse error.
+    let msg = std.text.from_utf8_slice(body) ?? "\u{fffd}"
+    let valid = (try jsonrpc.parse_incoming(msg)).is_ok()
+    let reply = bn_core.handle_mcp_jsonrpc(mut s, msg, "mcp-server")
+    hub.announce(try { s.server_seq()? } catch { e => return store_failure(e) })
+    let .Some(text) = reply else { return http.Response.empty(202) }
+    json(if valid { 200 } else { 400 }, text)
+}
+
+/// `GET /ws`: switch to WebSocket. `Hub` takes the socket over once the reply is out.
+fn upgrade(req: http.Request) -> http.Outcome {
+    let offered = req.head().upgrade_protocol(req.rx.view_of()) ?? ""
+    if std.text.lower(offered) != "websocket" || req.header("Sec-WebSocket-Version") != .Some("13") {
+        return .Reply(failure(426, "this endpoint speaks WebSocket").with_header("Upgrade", "websocket").with_header("Sec-WebSocket-Version", "13"))
+    }
+    let accept = http.websocket_accept_key(req.header("Sec-WebSocket-Key") ?? "")
+    if accept.is_empty() { return .Reply(failure(400, "bad Sec-WebSocket-Key")) }
+    let head = try { switching(accept)? } catch { e => return .Reply(failure(400, "bad websocket header: $e")) }
+    .Upgrade { head }
+}
+
+fn switching(accept: str) -> http.ResponseHead fails { http.InvalidHeader } {
+    http.ResponseHead.new(101).with_header("Upgrade", "websocket")?.with_header("Connection", "Upgrade")?.with_header("Sec-WebSocket-Accept", accept)?
+}

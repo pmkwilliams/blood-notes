@@ -1,0 +1,9 @@
+Package {
+    name: "bn_ffi"
+    caps: [.Clock, .Fs, .Stdio, .Random]
+    test_caps: [.Env, .Scheduler]
+    ffi: Ffi { symbols: ["bn_*"] }
+    deps: [
+        Dep { name: "bn_core", source: .Path { path: "../core" }, caps: [.Clock, .Fs, .Stdio, .Random] }
+    ]
+}

@@ -1,0 +1,206 @@
+namespace bn_core
+
+// The Model Context Protocol server, without its transport. `blood/mcp` feeds it lines from stdin
+// and `blood/server` feeds it HTTP bodies.
+
+priv const LATEST_PROTOCOL: str = "2025-03-26"
+priv const OLDER_PROTOCOL: str = "2024-11-05"
+
+priv const INSTRUCTIONS: str = "Blood Notes holds notes (kind \"note\") and to-do or shopping lists (kind \"list\"). Use search_notes or list_notes to find an id, then get_note to read it. For lists, prefer add_todo_items and toggle_todo_item to rewriting the body. Tags come from #tag words in the title or text. trash_note is reversible with update_note (trashed: false)."
+
+priv const TOOLS: str = r#"[
+{"name":"list_notes","description":"List notes and lists, pinned first, then most recently edited. Returns ids, titles, tags, previews and to-do counts.","inputSchema":{"type":"object","properties":{"tag":{"type":"string","description":"Only notes with this #tag"},"kind":{"type":"string","enum":["note","list"]},"trashed":{"type":"boolean","description":"List Trash instead","default":false}}},"annotations":{"readOnlyHint":true}},
+{"name":"search_notes","description":"Search titles, tags and text, best match first. Every word must match; small gaps are tolerated.","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"limit":{"type":"integer","minimum":1,"default":20}},"required":["query"]},"annotations":{"readOnlyHint":true}},
+{"name":"get_note","description":"Read one note or list: metadata, tags, blocks with their ids, and the whole note as Markdown.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":true}},
+{"name":"list_tags","description":"List every #tag and how many notes use it.","inputSchema":{"type":"object","properties":{}},"annotations":{"readOnlyHint":true}},
+{"name":"create_note","description":"Create a note from a title and an optional Markdown body. Write #tags in the body to tag it.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"markdown":{"type":"string","description":"Body, without the title"},"pinned":{"type":"boolean","default":false}},"required":["title"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+{"name":"create_list","description":"Create a to-do or shopping list with its first items.","inputSchema":{"type":"object","properties":{"title":{"type":"string"},"items":{"type":"array","items":{"type":"string"}},"pinned":{"type":"boolean","default":false}},"required":["title"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+{"name":"update_note","description":"Change a note's title, pin it, restore it from Trash, or replace its whole Markdown body. Lines you keep the same keep their ids.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"title":{"type":"string"},"pinned":{"type":"boolean"},"trashed":{"type":"boolean","description":"false restores it from Trash"},"markdown":{"type":"string","description":"The new body, replacing the old one"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":true}},
+{"name":"append_blocks","description":"Add Markdown to the end of a note.","inputSchema":{"type":"object","properties":{"id":{"type":"string"},"markdown":{"type":"string"}},"required":["id","markdown"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+{"name":"add_todo_items","description":"Add unchecked items to the end of a list or note.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"The list or note"},"items":{"type":"array","items":{"type":"string"},"minItems":1}},"required":["id","items"]},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+{"name":"toggle_todo_item","description":"Check or uncheck one item, named by block_id, or by note_id and part of its text.","inputSchema":{"type":"object","properties":{"block_id":{"type":"string"},"note_id":{"type":"string"},"match":{"type":"string","description":"Text of the item, ignoring case; needs note_id"},"checked":{"type":"boolean","description":"Omit to flip it"}}},"annotations":{"readOnlyHint":false,"destructiveHint":false}},
+{"name":"trash_note","description":"Move a note or list to Trash. Nothing is deleted; update_note with trashed: false brings it back.","inputSchema":{"type":"object","properties":{"id":{"type":"string"}},"required":["id"]},"annotations":{"readOnlyHint":false,"destructiveHint":false,"idempotentHint":true}}
+]"#
+
+@derive(std.Json)
+priv struct NoteReply {
+    @std.Json(flatten: true) priv note: NoteDetail
+    priv markdown: str
+}
+
+@derive(std.Json)
+priv struct TextContent {
+    @std.Json(rename: "type") priv kind: str
+    priv text: str
+}
+
+@derive(std.Json)
+priv struct ToolResult {
+    priv content: Vec<TextContent>
+    @std.Json(rename: "isError") priv is_error: bool
+}
+
+/// Handle one JSON-RPC message, or a batch, and return the reply; `None` when it was all
+/// notifications. Edits are attributed to `device_id`, or to the store's own id when it is empty.
+pub fn handle_mcp_jsonrpc(mut store: Store, msg_json: str, device_id: str) -> Option<str> needs { StoreHost } {
+    let incoming = try { jsonrpc.parse_incoming(msg_json)? } catch {
+        jsonrpc.Error { kind, .. } => {
+            let e = if kind == .ParseError { jsonrpc.RpcError.parse_error() } else { jsonrpc.RpcError.invalid_request() }
+            return .Some(error_message(jsonrpc.Id.null(), e))
+        }
+    }
+    let before = store.actor.clone()
+    store.set_actor(device_id)
+    let reply = match incoming {
+        .Single(item) => answer(mut store, item)
+        .Batch(items) => {
+            let parts: Vec<str> = []
+            for item in items { if answer(mut store, item) is .Some(r) { parts.push(r.clone()) } }
+            if parts.is_empty() { .None } else { .Some("[${std.text.join(parts, ",")}]") }
+        }
+    }
+    store.set_actor(before)
+    reply
+}
+
+priv fn error_message(id: jsonrpc.Id, e: jsonrpc.RpcError) -> str {
+    let out = std.bytes.Bytes.new()
+    jsonrpc.encode_error_into(id, e, mut out)
+    out.to_str() ?? ""
+}
+
+priv fn result_message(id: jsonrpc.Id, result_json: str) -> str {
+    let out = std.bytes.Bytes.new()
+    try { jsonrpc.encode_result_raw_into(id, result_json, mut out)? } catch {
+        jsonrpc.Error { message, .. } => return error_message(id, jsonrpc.RpcError.new(jsonrpc.ERR_INTERNAL_ERROR, message))
+    }
+    out.to_str() ?? ""
+}
+
+priv fn answer(mut s: Store, item: jsonrpc.IncomingItem) -> Option<str> needs { StoreHost } {
+    match item {
+        .Notification(_) => .None
+        .Invalid { id, error } => .Some(error_message(id, error))
+        .Request(req) => .Some(match (try call_method(mut s, req.method, req.params ?? "{}")) {
+            .Ok(result) => result_message(req.id, result)
+            .Err(e) => error_message(req.id, e)
+        })
+    }
+}
+
+priv fn rpc_error(code: i32, message: str) -> jsonrpc.RpcError { jsonrpc.RpcError.new(code, message.clone()) }
+
+priv fn call_method(mut s: Store, method: str, params_json: str) -> str needs { StoreHost } fails { jsonrpc.RpcError } {
+    let params = std.json.Cursor.new(params_json)
+    if method == "initialize" {
+        let asked = params.str_or("protocolVersion", "") ?? ""
+        let version = if asked == OLDER_PROTOCOL { OLDER_PROTOCOL } else { LATEST_PROTOCOL }
+        return "{\"protocolVersion\":\"$version\",\"capabilities\":{\"tools\":{\"listChanged\":false}},\"serverInfo\":{\"name\":\"blood-notes\",\"title\":\"Blood Notes\",\"version\":\"${version_text()}\"},\"instructions\":${std.json.encode(INSTRUCTIONS)}}"
+    }
+    if method == "ping" { return "{}" }
+    if method == "tools/list" { return "{\"tools\":${TOOLS.replace("\n", "")}}" }
+    if method != "tools/call" { fail rpc_error(jsonrpc.ERR_METHOD_NOT_FOUND, "method not found: $method") }
+    let bad = "tools/call needs a tool name, and arguments that are an object"
+    let name = params.str_or("name", "") ?? ""
+    let found = try { params.opt_field("arguments")? } catch { std.json.Bad { .. } => fail rpc_error(jsonrpc.ERR_INVALID_PARAMS, bad) }
+    let empty: str = "{}"
+    let args = if found is .Some(c) { c } else { std.json.Cursor.new(empty) }
+    if !((try args.kind()).ok() is .Some(.Object)) || name.is_empty() { fail rpc_error(jsonrpc.ERR_INVALID_PARAMS, bad) }
+    if !is_tool(name) { fail rpc_error(jsonrpc.ERR_INVALID_PARAMS, "unknown tool: $name") }
+    // A tool that fails is a result the model can read and act on, not a protocol error.
+    let (reply, is_error) = match (try call_tool(mut s, name, args)) {
+        .Ok(json) => (json.clone(), false)
+        .Err(e) => (e.message(), true)
+    }
+    std.json.encode(ToolResult { content: [TextContent { kind: "text", text: reply }], is_error })
+}
+
+priv fn version_text() -> str { version() }
+
+priv fn is_tool(name: str) -> bool { TOOLS.contains("{\"name\":${std.json.encode(name)},") }
+
+priv fn note_reply(mut s: Store, id: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let note = s.get_note(id)?
+    let markdown = blocks_to_markdown(note.note.to_note(), note.blocks)
+    std.json.encode(NoteReply { note, markdown })
+}
+
+/// The note an argument names: `id`, or `note_id` as the C ABI spells it.
+priv fn note_arg(args: std.json.Cursor) -> str fails { StoreError } {
+    if opt_text(args, "id")? is .Some(id) { return id.clone() }
+    if opt_text(args, "note_id")? is .Some(id) { return id.clone() }
+    fail invalid("id is required")
+}
+
+priv fn call_tool(mut s: Store, name: str, args: std.json.Cursor) -> str needs { StoreHost } fails { StoreError } {
+    if name == "list_notes" {
+        return std.json.encode(s.list_notes(NoteFilter {
+            tag: opt_text(args, "tag")? ?? "", kind: opt_text(args, "kind")? ?? "", trashed: opt_flag(args, "trashed")? ?? false
+        })?)
+    }
+    if name == "search_notes" { return std.json.encode(s.search_notes(need_text(args, "query")?, opt_int(args, "limit")? ?? 20)?) }
+    if name == "get_note" { return note_reply(mut s, note_arg(args)?)? }
+    if name == "list_tags" { return std.json.encode(s.list_tags()?) }
+    if name == "create_note" {
+        let made = s.create_from_markdown(need_text(args, "title")?, "note", opt_flag(args, "pinned")? ?? false, opt_text(args, "markdown")? ?? "")?
+        return note_reply(mut s, made.note.id)?
+    }
+    if name == "create_list" {
+        let made = s.create_note(NewNote {
+            title: need_text(args, "title")?, kind: "list", pinned: opt_flag(args, "pinned")? ?? false
+            blocks: todo_blocks(text_list(args, "items")?)
+        })?
+        return note_reply(mut s, made.note.id)?
+    }
+    if name == "update_note" {
+        let id = note_arg(args)?
+        let markdown = opt_text(args, "markdown")?
+        let _ = s.update_note_meta(id, NotePatch {
+            title: opt_text(args, "title")?, pinned: opt_flag(args, "pinned")?, trashed: opt_flag(args, "trashed")?
+        })?
+        if markdown is .Some(body) { let _ = s.replace_note_blocks(id, body)? }
+        return note_reply(mut s, id)?
+    }
+    if name == "append_blocks" {
+        let id = note_arg(args)?
+        let _ = s.append_markdown(id, need_text(args, "markdown")?)?
+        return note_reply(mut s, id)?
+    }
+    if name == "add_todo_items" {
+        let id = note_arg(args)?
+        let items = text_list(args, "items")?
+        if todo_blocks(items).is_empty() { fail invalid("items needs at least one item") }
+        let _ = s.add_todo_items(id, items)?
+        return note_reply(mut s, id)?
+    }
+    if name == "toggle_todo_item" {
+        let block_id = opt_text(args, "block_id")? ?? ""
+        if block_id.is_empty() { block_id = find_todo(mut s, note_arg(args)?, need_text(args, "match")?)? }
+        return std.json.encode(s.toggle_todo(block_id, opt_flag(args, "checked")?)?)
+    }
+    if name == "trash_note" { return std.json.encode(s.update_note_meta(note_arg(args)?, NotePatch { trashed: .Some(true) })?) }
+    fail invalid("unknown tool: $name")
+}
+
+/// The one to-do of a note whose text contains `needle`. The whole text beats a part of it, and
+/// anything still ambiguous is refused with the candidates, rather than checking the wrong item.
+priv fn find_todo(mut s: Store, note_id: str, needle: str) -> str needs { std.sys.Fs } fails { StoreError } {
+    let want = std.text.lower(std.text.trim(needle))
+    if want.is_empty() { fail invalid("match can't be empty") }
+    let exact: Vec<str> = []
+    let partial: Vec<str> = []
+    let names: Vec<str> = []
+    for b in s.get_note(note_id)?.blocks {
+        if b.block_type != "todo" { continue }
+        let have = std.text.lower(b.content)
+        if have == want { exact.push(b.id.clone()) }
+        if have.contains(want) {
+            partial.push(b.id.clone())
+            names.push("\"${b.content}\" (block_id ${b.id})")
+        }
+    }
+    if exact.len() == 1 { return exact[0].clone() }
+    if partial.len() == 1 { return partial[0].clone() }
+    if partial.is_empty() { fail missing("a to-do matching \"$needle\"") }
+    fail invalid("\"$needle\" matches several items: ${std.text.join(names, ", ")}")
+}

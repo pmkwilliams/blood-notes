@@ -1,0 +1,45 @@
+[package]
+name = "blood-notes"
+version = "0.1.0"
+edition = "2024"
+description = "Minimal, local-first notes and shopping list app built with Blood and Rune"
+
+[lib]
+name = "blood_notes"
+path = "src/lib.rs"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "blood-notes"
+path = "src/main.rs"
+
+[features]
+default = []
+# Marker feature for builds explicitly targeting the live Blood cdylib FFI backend.
+# Dynamic loading via BLOOD_CORE_LIB is always compiled on native targets.
+blood-ffi = []
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+libloading = "0.8"
+ureq = { version = "3", default-features = false, features = ["rustls", "json"] }
+tungstenite = { version = "0.26", default-features = false, features = ["handshake", "rustls-tls-webpki-roots"] }
+
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+[package.metadata.rune.android]
+package = "blood-notes"
+lib_name = "blood_notes"
+manifest = "android/AndroidManifest.xml"
+res = "android/res"
+min_sdk = 28
+compile_sdk = 35
+abis = ["arm64-v8a", "x86_64"]

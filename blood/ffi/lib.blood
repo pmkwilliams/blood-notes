@@ -1,0 +1,151 @@
+namespace bn_ffi
+
+// The C ABI of DESIGN.md section 3. A handle names a cell in the runtime's process-wide slot table
+// (`std.hot`), which checks that it is live and of the right type, so a stale or made-up handle is
+// an error rather than a bad read. Calling with a handle claims its cell for the length of the
+// call: calls on one handle take turns, whatever threads they come from, and different handles
+// run in parallel.
+//
+// Call `blood_thread_enter` once on each thread first. A trap returns 0 from every function here;
+// `blood_last_trap_msg` says what happened.
+
+priv linear struct Slot {
+    priv store: bn_core.Store
+    /// A reply that didn't fit its caller's buffer, until `bn_drain_out` takes it.
+    priv unread: str
+}
+
+priv const SLOT: std.hot.BoxKey<Vec<Slot>> = std.hot.box_key<Vec<Slot>>()
+
+/// How long a call waits for another thread's call on the same handle.
+priv const MAX_WAIT_NS: u64 = 60_000_000_000
+
+priv struct Claim { priv lease: std.hot.BoxLease<Vec<Slot>>, priv slot: Vec<Slot> }
+
+// The runtime's token for a cell is a random generation and a slot number in 64 bits, so half of
+// them would be negative as an `i64`. A handle leaves the top bit out, and `claim` tries both
+// values; the slot number is in the low bits and the generation is compared whole, so at most one
+// of them is live.
+priv const TOP_BIT: u64 = 0x8000_0000_0000_0000
+
+priv fn handle_of(raw: u64) -> i64 { (raw & (TOP_BIT - 1)).to_i64() }
+
+/// Take a handle's slot, waiting while another thread has it; `None` when there is no such handle.
+priv fn claim(handle: i64) -> Option<Claim> needs { std.sys.Clock } {
+    if handle < 1 { return .None }
+    let low = handle.to_u64()
+    let start = std.sys.Clock.now()
+    loop {
+        let busy = false
+        for raw in [low, low | TOP_BIT] {
+            match move std.hot.try_box_lease(raw, SLOT) {
+                .Claimed(held) => {
+                    let (lease, slot) = move held
+                    return .Some(Claim { lease: move lease, slot: move slot })
+                }
+                .Invalid => ()
+                .Busy => { busy = true }
+            }
+        }
+        if !busy || std.sys.Clock.now() - start > MAX_WAIT_NS { return .None }
+        std.sys.Clock.sleep(std.time.nanos(100_000))
+    }
+}
+
+priv fn restore(move c: Claim) {
+    let Claim { lease, slot } = move c
+    std.hot.box_restore(move lease, move slot)
+}
+
+/// Copy `reply` to `out` and return its length, or minus its length when it doesn't fit.
+priv fn deliver(reply: str, mut out: [u8]) -> i64 {
+    let n = reply.len()
+    if n > out.len() { return -n.to_i64() }
+    let _ = std.slice.copy_bytes(mut out, reply)
+    n.to_i64()
+}
+
+/// What a call on a dead handle gets. `bn_drain_out` gives it again, so the resize-and-drain loop
+/// works for this reply too.
+priv fn no_handle() -> str { bn_core.error_reply("invalid or closed handle") }
+
+priv fn close_all(move slots: Vec<Slot>) needs { std.sys.Fs } {
+    for s in move slots {
+        let Slot { store, .. } = move s
+        bn_core.Store.close(move store)
+    }
+}
+
+// Blood code can't call an `@export`, so each one below is a shell over one of these, which the
+// tests call.
+
+priv fn open_handle(path: [u8]) -> i64 needs { bn_core.StoreHost } {
+    let name = std.text.from_utf8_slice(path) catch { std.Malformed { .. } => return -1 }
+    if name.is_empty() { return -1 }
+    match move (try bn_core.Store.open(name)) {
+        .Err(_) => -1
+        .Ok(store) => {
+            let slot = Vec.new_linear<Slot>()
+            slot.push_linear(Slot { store: move store, unread: "" })
+            match move std.hot.try_box_new_shared_with_key(move slot, SLOT) {
+                .Ok(raw) => handle_of(raw)
+                .Err(back) => { close_all(move back); -1 }
+            }
+        }
+    }
+}
+
+priv fn close_handle(handle: i64) -> i32 needs { bn_core.StoreHost } {
+    let .Some(c) = claim(handle) else { return -1 }
+    let Claim { lease, slot } = move c
+    close_all(move slot)
+    std.hot.box_retire(move lease)
+    0
+}
+
+priv fn call_handle(handle: i64, req: [u8], mut out: [u8]) -> i64 needs { bn_core.StoreHost } {
+    let .Some(c) = claim(handle) else { return deliver(no_handle(), mut out) }
+    let reply = match (try std.text.from_utf8_slice(req)) {
+        .Ok(json) => bn_core.dispatch_json(mut c.slot[0].store, json)
+        .Err(_) => bn_core.error_reply("the request is not UTF-8")
+    }
+    let n = deliver(reply, mut out)
+    c.slot[0].unread = if n < 0 { reply } else { "" }
+    restore(move c)
+    n
+}
+
+priv fn drain_handle(handle: i64, mut out: [u8]) -> i64 needs { bn_core.StoreHost } {
+    let .Some(c) = claim(handle) else { return deliver(no_handle(), mut out) }
+    let n = deliver(c.slot[0].unread, mut out)
+    if n >= 0 { c.slot[0].unread = "" }
+    restore(move c)
+    n
+}
+
+@export("bn_version")
+pub fn bn_version() -> i32 { 1 }
+
+/// Open or create the database at `path` (UTF-8; `:memory:` for a private one). Returns a handle
+/// of at least 1, or -1 when it can't be opened.
+@export("bn_open")
+pub fn bn_open(path: [u8]) -> i64 { provide { std.sys.Host } { open_handle(path) } }
+
+/// Close a handle. Returns 0, or -1 when it isn't open.
+@export("bn_close")
+pub fn bn_close(handle: i64) -> i32 { provide { std.sys.Host } { close_handle(handle) } }
+
+/// Run one JSON request. Returns the bytes written to `out`, or minus the bytes needed when `out`
+/// is too small: the request has run, and its reply waits for `bn_drain_out`. The next `bn_call`
+/// on the handle discards a reply nobody drained.
+@export("bn_call")
+pub fn bn_call(handle: i64, req: [u8], mut out: [u8]) -> i64 {
+    provide { std.sys.Host } { call_handle(handle, req, mut out) }
+}
+
+/// Take the reply `bn_call` couldn't deliver. Returns its length and forgets it, minus its length
+/// when `out` is still too small, or 0 when nothing is waiting.
+@export("bn_drain_out")
+pub fn bn_drain_out(handle: i64, mut out: [u8]) -> i64 {
+    provide { std.sys.Host } { drain_handle(handle, mut out) }
+}

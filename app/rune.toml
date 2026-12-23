@@ -1,0 +1,8 @@
+[android]
+package = "blood-notes"
+lib_name = "blood_notes"
+manifest = "android/AndroidManifest.xml"
+res = "android/res"
+min_sdk = 28
+compile_sdk = 35
+abis = ["arm64-v8a", "x86_64"]

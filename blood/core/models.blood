@@ -1,0 +1,195 @@
+namespace bn_core
+
+/// Note metadata, exactly as DESIGN.md section 2.1 names it. `tags` is derived from the title and
+/// the live blocks; it travels with the note so readers don't need a second query.
+@derive(std.Eq, std.Show, std.Json)
+pub struct Note {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub pinned: bool
+    pub trashed: bool
+    pub created_at: i64
+    pub updated_at: i64
+    pub hlc: str
+    pub tags: Vec<str>
+}
+
+/// One row of `list_notes`: the note plus what a list cell shows.
+@derive(std.Eq, std.Show, std.Json)
+pub struct NoteSummary {
+    pub id: str
+    pub kind: str
+    pub title: str
+    pub pinned: bool
+    pub trashed: bool
+    pub created_at: i64
+    pub updated_at: i64
+    pub hlc: str
+    pub tags: Vec<str>
+    pub todo_total: i64
+    pub todo_done: i64
+    pub preview: str
+}
+
+/// `get_note`, `create_note`, `replace_note_blocks`: summary fields and `blocks` in one flat object.
+@derive(std.Eq, std.Show, std.Json)
+pub struct NoteDetail {
+    @std.Json(flatten: true) pub note: NoteSummary
+    pub blocks: Vec<Block>
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct Block {
+    pub id: str
+    pub note_id: str
+    pub position: str
+    pub block_type: str
+    pub content: str
+    @std.Json(default: true) pub checked: bool
+    @std.Json(default: true) pub indent: i64
+    @std.Json(default: true) pub deleted: bool
+    pub hlc: str
+    pub updated_at: i64
+    /// Type-specific extras as JSON text, for example `{"lang":"rust"}` on a code block.
+    /// Empty when there are none.
+    @std.Json(default: true) pub props_json: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct TagCount {
+    pub tag: str
+    pub count: i64
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SearchHit {
+    @std.Json(flatten: true) pub note: NoteSummary
+    pub score: i64
+    /// Text around the best match; the preview when only the title or a tag matched.
+    pub snippet: str
+    /// The block `snippet` came from, or empty.
+    pub block_id: str
+}
+
+@derive(std.Eq, std.Show, std.Json)
+pub struct SyncConfig {
+    @std.Json(default: true) pub server_url: str
+    @std.Json(default: true) pub auth_token: str
+    @std.Json(default: true) pub device_id: str
+    @std.Json(default: true) pub last_server_seq: i64
+}
+
+/// One entry of the op log. `payload_json` is a full entity snapshot (`Block`, or the note
+/// metadata in `NotePayload`), so applying an op never needs an earlier one.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SyncOp {
+    @std.Json(default: true) pub seq: i64
+    pub op_id: str
+    pub device_id: str
+    pub hlc: str
+    pub entity_type: str
+    pub entity_id: str
+    pub payload_json: str
+}
+
+/// What travels in a note op. `purged` is absorbing: once any device empties a note from Trash,
+/// no later edit brings it back (its blocks are gone, so there is nothing to bring back).
+@derive(std.Eq, std.Show, std.Json)
+pub struct NotePayload {
+    pub id: str
+    pub kind: str
+    pub title: str
+    @std.Json(default: true) pub pinned: bool
+    @std.Json(default: true) pub trashed: bool
+    pub created_at: i64
+    pub updated_at: i64
+    pub hlc: str
+    @std.Json(default: true) pub purged: bool
+}
+
+/// `sync_prepare_push`; add `device_id` to make it the body of `POST /api/sync`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PushBatch {
+    pub since_seq: i64
+    pub ops: Vec<SyncOp>
+}
+
+/// The body of `POST /api/sync`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct SyncRequest {
+    pub device_id: str
+    @std.Json(default: true) pub since_seq: i64
+    @std.Json(default: true) pub ops: Vec<SyncOp>
+}
+
+/// The reply to `POST /api/sync`, which is also the `params` of `sync_apply_pull`.
+@derive(std.Eq, std.Show, std.Json)
+pub struct PullPayload {
+    pub server_seq: i64
+    @std.Json(default: true) pub acked_op_ids: Vec<str>
+    @std.Json(default: true) pub ops: Vec<SyncOp>
+}
+
+pub struct SyncResponse {
+    pub payload: PullPayload
+    /// Whether any op changed the server's state, so connected clients should be woken.
+    pub changed: bool
+}
+
+/// `sync_apply_pull`'s result.
+@derive(Copy, std.Eq, std.Show, std.Json)
+pub struct PullResult {
+    pub applied: i64
+    pub acked: i64
+    pub last_server_seq: i64
+}
+
+/// Everything a Store call can fail with.
+@derive(std.Eq, std.Show)
+pub enum StoreError {
+    NotFound { what: str }
+    Invalid { message: str }
+    Db { error: bsqlite.Error }
+    Random
+}
+
+pub fn StoreError.message(e: StoreError) -> str {
+    match e {
+        .NotFound(what) => "$what not found"
+        .Invalid(message) => message.clone()
+        .Db(error) => "database: ${bsqlite.error_text(error)}"
+        .Random => "the system random source is unavailable"
+    }
+}
+
+pub fn is_note_kind(kind: str) -> bool { kind == "note" || kind == "list" }
+
+/// The block types whose `indent` nests them in a list.
+pub fn is_list_block(block_type: str) -> bool {
+    block_type == "bullet" || block_type == "numbered" || block_type == "todo"
+}
+
+pub fn clamp_indent(indent: i64) -> i64 {
+    if indent < 0 { 0 } else if indent > 3 { 3 } else { indent }
+}
+
+pub fn NoteSummary.to_note(s: NoteSummary) -> Note {
+    Note {
+        id: s.id.clone(), kind: s.kind.clone(), title: s.title.clone(), pinned: s.pinned
+        trashed: s.trashed, created_at: s.created_at, updated_at: s.updated_at
+        hlc: s.hlc.clone(), tags: s.tags.clone()
+    }
+}
+
+/// `{"lang":"rust"}`, or empty when there is no language.
+pub fn lang_props(lang: str) -> str {
+    if lang.is_empty() { return "" }
+    "{\"lang\":${std.json.encode(lang)}}"
+}
+
+/// The `lang` of a code block, or empty.
+pub fn block_lang(b: Block) -> str {
+    if b.props_json.is_empty() { return "" }
+    std.json.Cursor.new(b.props_json).str_or("lang", "") ?? ""
+}

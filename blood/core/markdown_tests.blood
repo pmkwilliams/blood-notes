@@ -1,0 +1,136 @@
+namespace bn_core
+
+priv fn block_of(d: Draft) -> Block {
+    Block {
+        id: "", note_id: "n", position: "", block_type: d.block_type.clone(), content: d.content.clone()
+        checked: d.checked, indent: d.indent, deleted: false, hlc: "", updated_at: 0, props_json: d.props_json.clone()
+    }
+}
+
+priv fn draft(kind: str, content: str, indent: i64, checked: bool) -> Draft {
+    Draft { block_type: kind.clone(), content: content.clone(), indent, checked }
+}
+
+priv fn check_round_trip(drafts: Vec<Draft>) needs { std.test.Asserts } {
+    let blocks: Vec<Block> = []
+    for d in drafts { blocks.push(block_of(d)) }
+    let text = body_to_markdown(blocks)
+    let back = parse_markdown(text)
+    if back != drafts { dbg(text); dbg(std.text.show(back)) }
+    assert back == drafts
+}
+
+priv fn tags_of(title: str, content: str) -> Vec<str> {
+    let blocks: Vec<Block> = [block_of(draft("paragraph", content, 0, false))]
+    extract_tags(title, blocks)
+}
+
+test "tags: lowercased, deduplicated, sorted, from the title and blocks" {
+    assert tags_of("Plan #Work", "see #home-lab, (#work) and **#to_do**!") == ["home-lab", "to_do", "work"]
+    assert tags_of("", "#café #Ünïcode") == ["café", "ünïcode"]
+}
+
+test "tags: code, URLs, anchors, headings and numbers are not tags" {
+    assert tags_of("", "`#no` ``a `#no` b`` #yes") == ["yes"]
+    assert tags_of("", "https://x.dev/a#frag and x.dev/b#frag2 [l](#sec) [m](https://y/z#q) #ok") == ["ok"]
+    assert tags_of("", "## no #1 #2024 a#b #") == []
+    assert tags_of("", "an unclosed ` tick #still") == ["still"]
+    let code = block_of(draft("code", "#include <x>", 0, false))
+    let gone = block_of(draft("paragraph", "#gone", 0, false))
+    gone.deleted = true
+    assert extract_tags("", [move code, move gone]) == []
+}
+
+test "markdown: every block type parses" {
+    let text = "# One\n## Two\n### Three\n#### Four\nplain\nsoft\n\n- a\n* b\n+ c\n1. d\n2) e\n- [ ] f\n- [x] g\n> q1\n> q2\n```rust\nfn x() {}\n\n  # y\n```\n---\n***"
+    assert parse_markdown(text) == [
+        draft("h1", "One", 0, false), draft("h2", "Two", 0, false), draft("h3", "Three", 0, false)
+        draft("h3", "Four", 0, false), draft("paragraph", "plain\nsoft", 0, false)
+        draft("bullet", "a", 0, false), draft("bullet", "b", 0, false), draft("bullet", "c", 0, false)
+        draft("numbered", "d", 0, false), draft("numbered", "e", 0, false)
+        draft("todo", "f", 0, false), draft("todo", "g", 0, true), draft("quote", "q1\nq2", 0, false)
+        Draft { block_type: "code", content: "fn x() {}\n\n  # y", props_json: "{\"lang\":\"rust\"}" }
+        draft("divider", "", 0, false), draft("divider", "", 0, false)
+    ]
+}
+
+test "markdown: nesting by two spaces, four spaces, tabs and under numbers" {
+    let want = [draft("bullet", "a", 0, false), draft("todo", "b", 1, true), draft("bullet", "c", 2, false), draft("bullet", "d", 0, false)]
+    assert parse_markdown("- a\n  - [x] b\n    - c\n- d") == want
+    assert parse_markdown("- a\n    - [x] b\n        - c\n- d") == want
+    assert parse_markdown("- a\n\t- [x] b\n\t\t- c\n- d") == want
+    assert parse_markdown("1. a\n   - b\n2. c") == [draft("numbered", "a", 0, false), draft("bullet", "b", 1, false), draft("numbered", "c", 0, false)]
+    // Nothing is nested deeper than three.
+    assert parse_markdown("- a\n  - b\n    - c\n      - d\n        - e")[4].indent == 3
+}
+
+test "markdown: export shape" {
+    let blocks: Vec<Block> = [
+        block_of(draft("paragraph", "Intro", 0, false)), block_of(draft("todo", "Milk", 0, true))
+        block_of(draft("todo", "2%", 1, false)), block_of(draft("numbered", "x", 0, false))
+        block_of(draft("numbered", "y", 0, false)), block_of(draft("bullet", "z", 1, false))
+    ]
+    let note = Note { id: "n", kind: "list", title: "Shop", pinned: false, trashed: false, created_at: 0, updated_at: 0, hlc: "", tags: [] }
+    assert blocks_to_markdown(note, blocks) == "# Shop\n\nIntro\n\n- [x] Milk\n  - [ ] 2%\n1. x\n2. y\n   - z\n"
+}
+
+test "markdown: awkward text round-trips" {
+    check_round_trip([
+        draft("paragraph", "# not a heading", 0, false), draft("paragraph", "- not a bullet\n1. nor this\n> nor this", 0, false)
+        draft("paragraph", "---", 0, false), draft("paragraph", "\\# literal backslash", 0, false)
+        draft("paragraph", "1\\. literal", 0, false), draft("paragraph", "```", 0, false)
+        draft("bullet", "[ ] not a todo", 0, false), draft("bullet", "- -", 0, false), draft("todo", "", 0, false)
+        draft("bullet", "", 0, false), draft("todo", "two\nlines", 1, true), draft("bullet", "x\n- y", 2, false)
+        draft("quote", "a\n\n- b", 0, false), draft("quote", "", 0, false), draft("h2", "", 0, false)
+        Draft { block_type: "code", content: "```\nnested\n```\n", props_json: "{\"lang\":\"md\"}" }
+        draft("code", "", 0, false), draft("divider", "", 0, false), draft("paragraph", "**b** `c` #t", 0, false)
+    ])
+}
+
+test "markdown: random blocks round-trip" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let kinds: Vec<str> = ["paragraph", "h1", "h2", "h3", "bullet", "numbered", "todo", "quote", "code", "divider"]
+    let words: Vec<str> = ["milk", "#", "-", "*", ">", "1.", "2)", "[ ]", "[x]", "```", "~~~", "\\", "\\-", "3\\.", "---", "é", "#tag", "_", "+"]
+    for _ in 0..200 {
+        let drafts: Vec<Draft> = []
+        let depth: i64 = -1
+        for _ in 0..1 + rng.below(8) {
+            let kind = kinds[rng.below(kinds.len())].clone()
+            let content: str = ""
+            if kind != "divider" {
+                for w in 0..1 + rng.below(5) {
+                    if w > 0 { content.push(if rng.below(5) == 0 && !kind.starts_with("h") { "\n" } else { " " }) }
+                    content.push(words[rng.below(words.len())])
+                }
+            }
+            let listed = is_list_block(kind)
+            depth = if listed { rng.below(std.num.min(depth + 2, 4).to_u64()).to_i64() } else { -1 }
+            drafts.push(Draft { block_type: kind.clone(), content, checked: kind == "todo" && rng.below(2) == 0, indent: if listed { depth } else { 0 } })
+        }
+        check_round_trip(drafts)
+    }
+}
+
+test "markdown: the export is real GFM" {
+    let html = md.to_html("- [x] Milk\n  - [ ] 2%\n1. x\n   - z\n")
+    let blocks: Vec<Block> = [block_of(draft("todo", "Milk", 0, true)), block_of(draft("todo", "2%", 1, false)), block_of(draft("numbered", "x", 0, false)), block_of(draft("bullet", "z", 1, false))]
+    assert md.to_html(body_to_markdown(blocks)) == html
+    assert html.contains("checked")
+}
+
+test "plain text and clipping" {
+    assert plain_text("**bold** and `code` ~~gone~~ [site](https://x.y) 2 * 3") == "bold and code gone site 2 * 3"
+    assert clip("héllo", 2) == "h…"
+}
+
+test "markdown: blocks get ids, rising positions and rising timestamps" {
+    provide { std.sys.Host } {
+        let clock = Hlc.new("aaaaaaaa")
+        let blocks = markdown_to_blocks("n", "a\n\n- b\n  - [x] c", mut clock, 1700000000000)?
+        assert blocks.len() == 3 && blocks[2].checked && blocks[2].indent == 1
+        for i in 1..3 {
+            assert blocks[i - 1].position < blocks[i].position && blocks[i - 1].hlc < blocks[i].hlc
+            assert blocks[i].id != blocks[i - 1].id && blocks[i].id.len() == 26 && blocks[i].note_id == "n"
+        }
+    }
+}

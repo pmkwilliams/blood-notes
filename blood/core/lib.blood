@@ -1,0 +1,5 @@
+namespace bn_core
+
+pub fn version() -> str {
+    "0.1.0"
+}

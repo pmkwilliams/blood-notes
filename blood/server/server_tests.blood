@@ -1,0 +1,194 @@
+namespace bn_server
+
+const TOKEN: str = "s3cret"
+
+/// The endpoints' answer to `req`, without a network.
+fn ask(store: std.sync.Mutex<bn_core.Store>, hub: Hub, req: http.TestReq) -> http.TestRes needs { bn_core.StoreHost, std.sys.Stdio, std.sys.Net } fails { http.RouteConflict } {
+    provide { Api(store, hub, TOKEN) } { http.TestServer.new()?.call(req) }
+}
+
+fn post(path: str, body: str) -> http.TestReq { http.TestReq.post(path).bearer(TOKEN).body_json(body) }
+
+fn tool(name: str, args: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}"
+}
+
+/// A `POST /api/sync` body carrying one new note.
+fn note_push(device: str, since: i64, op: str, title: str) -> str {
+    let hlc = "1700000000000-0000-${bn_core.hlc_device(device)}"
+    let note = "{\"id\":\"n-$op\",\"kind\":\"note\",\"title\":\"$title\",\"pinned\":false,\"trashed\":false,\"created_at\":1,\"updated_at\":1,\"hlc\":\"$hlc\"}"
+    std.json.encode(bn_core.SyncRequest { device_id: device.clone(), since_seq: since, ops: [bn_core.SyncOp {
+        seq: 0, op_id: op.clone(), device_id: device.clone(), hlc, entity_type: "note", entity_id: "n-$op", payload_json: note
+    }] })
+}
+
+test "server: only /health works without the token" {
+    provide { std.sys.Host } {
+        let hub = Hub.open(0)?
+        defer Hub.close(move hub)
+        let store = std.sync.Mutex.new(bn_core.Store.open_server(":memory:")?)
+        defer bn_core.Store.close(std.sync.Mutex.into_inner(move store))
+        let ok = ask(store, hub, http.TestReq.get("/health"))?
+        assert ok.status == 200 && ok.header("content-type") == .Some("application/json")
+        assert ok.body_text()? == r#"{"ok":true,"version":"0.1.0","seq":0}"#
+        let refused: Vec<http.TestReq> = [
+            http.TestReq.post("/api/sync").body_json("{}"), http.TestReq.post("/mcp").body_json("{}"), http.TestReq.get("/ws")
+            http.TestReq.post("/mcp").bearer("wrong").body_json("{}"), http.TestReq.post("/mcp").bearer("s3cre").body_json("{}")
+            http.TestReq.get("/ws?token=wrong"), http.TestReq.get("/ws?token=")
+            // Only the WebSocket takes the token in its URL, where proxies tend to log it.
+            http.TestReq.post("/mcp?token=s3cret").body_json("{}"), http.TestReq.post("/api/sync?token=s3cret").body_json("{}")
+        ]
+        for req in refused {
+            let r = ask(store, hub, req)?
+            assert r.status == 401 && r.body_text()? == r#"{"ok":false,"error":"unauthorized"}"#
+        }
+        // With the token these get as far as asking for an upgrade.
+        assert ask(store, hub, http.TestReq.get("/ws?token=s3cret"))?.status == 426
+        assert ask(store, hub, http.TestReq.get("/ws").bearer(TOKEN))?.status == 426
+        assert hub.seq.load(.Acquire) == 0
+    }
+}
+
+test "server: unknown routes, wrong methods and bad bodies" {
+    provide { std.sys.Host } {
+        let hub = Hub.open(0)?
+        defer Hub.close(move hub)
+        let store = std.sync.Mutex.new(bn_core.Store.open_server(":memory:")?)
+        defer bn_core.Store.close(std.sync.Mutex.into_inner(move store))
+        let lost = ask(store, hub, http.TestReq.get("/nope"))?
+        assert lost.status == 404 && lost.body_text()? == r#"{"ok":false,"error":"not found"}"#
+        let wrong = ask(store, hub, http.TestReq.get("/mcp").bearer(TOKEN))?
+        assert wrong.status == 405 && (wrong.header("allow") ?? "").contains("POST")
+        for bad in ["{nope", "[]", "{}", r#"{"device_id":""}"#, r#"{"device_id":7}"#] {
+            let r = ask(store, hub, post("/api/sync", bad))?
+            assert r.status == 400 && r.body_text()?.starts_with(r#"{"ok":false,"error":"#)
+        }
+        let rpc = ask(store, hub, post("/mcp", "{nope"))?
+        assert rpc.status == 400 && rpc.body_text()?.contains("-32700")
+        assert ask(store, hub, http.TestReq.post("/mcp").bearer(TOKEN).body_bytes(b"\xff\xfe"))?.status == 400
+    }
+}
+
+test "server: devices exchange edits, and only news is announced" {
+    provide { std.sys.Host } {
+        let hub = Hub.open(0)?
+        defer Hub.close(move hub)
+        let store = std.sync.Mutex.new(bn_core.Store.open_server(":memory:")?)
+        defer bn_core.Store.close(std.sync.Mutex.into_inner(move store))
+        let push = note_push("phone", 0, "op1", "From phone")
+        let sent = ask(store, hub, post("/api/sync", push))?
+        assert sent.status == 200 && sent.body_text()? == r#"{"server_seq":1,"acked_op_ids":["op1"],"ops":[]}"#
+        assert hub.seq.load(.Acquire) == 1
+        // Sending it again, or only pulling, changes nothing.
+        assert ask(store, hub, post("/api/sync", push))?.body_text()? == r#"{"server_seq":1,"acked_op_ids":["op1"],"ops":[]}"#
+        let got = ask(store, hub, post("/api/sync", r#"{"device_id":"mac"}"#))?.json<bn_core.PullPayload>()?
+        assert got.server_seq == 1 && got.ops.len() == 1 && got.ops[0].payload_json.contains("From phone")
+        assert hub.seq.load(.Acquire) == 1
+        assert ask(store, hub, http.TestReq.get("/health"))?.body_text()?.contains("\"seq\":1")
+    }
+}
+
+test "server: /mcp answers, stays silent for notifications, and announces its edits" {
+    provide { std.sys.Host } {
+        let hub = Hub.open(0)?
+        defer Hub.close(move hub)
+        let store = std.sync.Mutex.new(bn_core.Store.open_server(":memory:")?)
+        defer bn_core.Store.close(std.sync.Mutex.into_inner(move store))
+        let quiet = ask(store, hub, post("/mcp", r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#))?
+        assert quiet.status == 202 && quiet.body_text()? == ""
+        assert ask(store, hub, post("/mcp", tool("list_notes", "{}")))?.status == 200 && hub.seq.load(.Acquire) == 0
+        let made = ask(store, hub, post("/mcp", tool("create_list", r#"{"title":"Shop","items":["Milk","Eggs"]}"#)))?
+        assert made.status == 200 && made.header("content-type") == .Some("application/json") && made.body_text()?.contains("Milk")
+        assert hub.seq.load(.Acquire) == 3
+        let got = ask(store, hub, post("/api/sync", r#"{"device_id":"mac","since_seq":0}"#))?.json<bn_core.PullPayload>()?
+        assert got.ops.len() == 3
+        for op in got.ops { assert op.device_id == "mcp-server" }
+    }
+}
+
+test "server: won't start without a token, or on an address it can't read" {
+    provide { std.sys.SystemFs, std.sys.Clock.Live, std.sys.Random.Live, std.sys.Net.Live, std.sys.Poll.Live, std.sys.SystemProcess, std.sys.Signals.Live, std.sys.Stdio.Capture, std.tasks.PoolTasks } {
+        assert start(Args { host: "0.0.0.0", port: 0, db: ":memory:", token: .None }) == 1
+        assert start(Args { host: "0.0.0.0", port: 0, db: ":memory:", token: .Some(" \n") }) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("BLOOD_NOTES_TOKEN is not set")
+        assert start(Args { host: "0.0.0.0", port: 0, db: ":memory:", token: .Some("two words") }) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("can't contain")
+        assert start(Args { host: "::1", port: 0, db: ":memory:", token: .Some("x") }) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("HOST must be an IPv4 address")
+    }
+}
+
+@derive(std.Json)
+struct Notice { @std.Json(rename: "type") kind: str, seq: i64 }
+
+/// The next notice as `type:seq`, past any pings.
+fn next_text(mut c: http.WsConn, deadline: u64) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random } fails { http.WsConnError } {
+    loop {
+        match c.next_event(deadline)? {
+            .Some(.Message(.Text(t))) => {
+                let m = std.json.decode<Notice>(t) catch { std.json.Bad { .. } => return "bad: $t" }
+                return "${m.kind}:${m.seq}"
+            }
+            .Some(.Closed(_)) | .None => return "closed"
+            .Some(_) => continue
+        }
+    }
+}
+
+/// Two clients of a running server: both greeted, both told of an edit, one leaves, and the other
+/// is still told of the next and hears the server's goodbye.
+fn two_clients(port: u16, handle: http.ServerHandle) -> str needs { std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, http.HostLookup } fails { http.WsConnError, std.sys.IoError } {
+    let cfg = http.WsDialConfig { allow_insecure: true, allow_private_ips: true }
+    let deadline = std.sys.Clock.now() + 10_000_000_000
+    let heard: Vec<str> = []
+    let a = http.WsConn.connect("ws://127.0.0.1:$port/ws?token=$TOKEN", [], .None, cfg)?
+    defer http.WsConn.abort(move a)
+    heard.push(next_text(mut a, deadline)?)
+    {
+        let b = http.WsConn.connect("ws://127.0.0.1:$port/ws", [("Authorization", "Bearer $TOKEN")], .None, cfg)?
+        defer http.WsConn.close(move b, http.WsClose.normal(), 2000)
+        heard.push(next_text(mut b, deadline)?)
+        send_edit(port, "Shop")?
+        heard.push(next_text(mut a, deadline)?)
+        heard.push(next_text(mut b, deadline)?)
+    }
+    send_edit(port, "More")?
+    heard.push(next_text(mut a, deadline)?)
+    handle.shutdown()
+    heard.push(next_text(mut a, deadline)?)
+    std.text.join(heard, " ")
+}
+
+fn send_edit(port: u16, title: str) needs { std.sys.Net } fails { std.sys.IoError } {
+    let c = std.sys.Net.connect(std.sys.SocketAddr.localhost(port), .None)?
+    defer std.sys.Net.close_quiet(move c)
+    let body = tool("create_note", "{\"title\":\"$title\"}")
+    std.sys.Net.send(c, "POST /mcp HTTP/1.1\r\nHost: x\r\nAuthorization: Bearer $TOKEN\r\nConnection: close\r\nContent-Length: ${body.len()}\r\n\r\n$body")?
+    let reply = std.bytes.Bytes.new()
+    while std.sys.Net.recv_upto(c, mut reply, 4096)? > 0 {}
+}
+
+test "server: live WebSocket clients hear every change, and goodbye" {
+    provide { std.sys.Host, std.tasks.PoolTasks, http.LiteralLookup } {
+        let hub = Hub.open(0)?
+        defer Hub.close(move hub)
+        let store = std.sync.Mutex.new(bn_core.Store.open_server(":memory:")?)
+        defer bn_core.Store.close(std.sync.Mutex.into_inner(move store))
+        let signals = std.sys.Signals.open([.Usr2])?
+        defer std.sys.Signals.close(move signals)?
+        let (server, handle) = http.BoundServer.bind(http.ServerConfig {})?
+        defer http.ServerHandle.release(move handle)
+        let port = handle.port()
+        let (heard, failure) = scope {
+            let client = fork {
+                defer handle.shutdown()
+                try { two_clients(port, handle)? } catch { std.sys.IoError { kind, .. } => "$kind", e => "WebSocket error: $e" }
+            }
+            let failure = serve(move server, handle, store, TOKEN, signals, hub)
+            (std.tasks.Task.join_ok(move client), failure)
+        }
+        assert failure == ""
+        let expected = "hello:0 hello:0 sync_available:1 sync_available:1 sync_available:2 closed"
+        assert heard == expected
+    }
+}

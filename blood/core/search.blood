@@ -1,0 +1,105 @@
+namespace bn_core
+
+// A term that appears as written beats a fuzzy one, a title beats a tag, and a tag beats the
+// text. Fuzzy matches must be dense: any long paragraph contains the letters of a short word in
+// order somewhere.
+
+priv const FUZZY_PER_CHAR: i64 = 20
+
+/// Where the text of a note matched best.
+priv struct Found { priv score: i64, priv block: Option<u64>, priv term: str }
+
+priv fn starts_word(s: str, at: u64) -> bool {
+    if at == 0 { return true }
+    let c = s.byte(at - 1)
+    c <= ' ' || c == '-' || c == '_' || c == '#' || c == '(' || c == '/' || c == '*'
+}
+
+/// The score of `term` in `s`: `exact` plus a bonus where it opens the text or a word, or a
+/// fuzzy score under `loose`; `None` when it isn't there.
+priv fn term_score(mut m: fuzzy.Matcher, term: str, s: str, exact: i64, loose: i64) -> Option<i64> {
+    if s.is_empty() { return .None }
+    if (try std.text.find_fold_from(s, term, 0)).ok() is .Some(at) {
+        let bonus: i64 = if at == 0 { exact / 4 } else if starts_word(s, at) { exact / 8 } else { 0 }
+        let whole: i64 = if s.len() == term.len() { exact / 4 } else { 0 }
+        return .Some(exact + bonus + whole)
+    }
+    if term.len() < 3 { return .None }
+    let .Some(raw) = m.score_only(term, s) else { return .None }
+    let per_char = raw / term.len().to_i64()
+    if per_char < FUZZY_PER_CHAR { return .None }
+    .Some(loose + per_char)
+}
+
+/// Every term must match somewhere in the note; the score sums each term's best place.
+priv fn score_note(mut m: fuzzy.Matcher, terms: Vec<str>, note: NoteSummary, blocks: Vec<Block>, own: Vec<u64>) -> Option<Found> {
+    let total: i64 = 0
+    let where_: Option<u64> = .None
+    let seen: str = ""
+    for raw in terms {
+        let tag_only = raw.starts_with("#") && raw.len() > 1
+        let term = if tag_only { cut(raw, 1, raw.len()) } else { raw.clone() }
+        let best: i64 = 0
+        if !tag_only { best = term_score(mut m, term, note.title, 1000, 500) ?? 0 }
+        for t in note.tags { best = std.num.max(best, term_score(mut m, term, t, 600, 200) ?? 0) }
+        if !tag_only {
+            let in_text: i64 = 0
+            let block: u64 = 0
+            for i in own {
+                let score = term_score(mut m, term, blocks[i].content, 300, 100) ?? 0
+                if score > in_text { in_text = score; block = i }
+            }
+            if in_text > 0 && where_ is .None {
+                where_ = .Some(block)
+                seen = term.clone()
+            }
+            best = std.num.max(best, in_text)
+        }
+        if best == 0 { return .None }
+        total += best
+    }
+    .Some(Found { score: total, block: where_, term: seen })
+}
+
+/// About 120 bytes of `content` around `term`.
+priv fn snippet_of(content: str, term: str) -> str {
+    let plain = plain_text(content)
+    let at = std.text.find_fold_from(plain, term, 0) ?? 0
+    if at <= 48 { return clip(plain, 120) }
+    let from = plain.floor_char_boundary(at - 40)
+    while from < at && plain.byte(from) != ' ' { from += 1 }
+    "…${clip(std.text.trim(cut(plain, from, plain.len())), 120)}"
+}
+
+/// The notes of `notes` that match `query_text`, best first; equal scores keep their order.
+priv fn rank_notes(mut s: Store, notes: Vec<NoteSummary>, query_text: str) -> Vec<SearchHit> needs { std.sys.Fs } fails { StoreError } {
+    let terms: Vec<str> = []
+    for w in query_text.replace("\t", " ").replace("\n", " ").split(" ") { if !w.is_empty() { terms.push(std.text.lower(w)) } }
+    let out: Vec<SearchHit> = []
+    if terms.is_empty() { return out }
+    let blocks = blocks_from(query(mut s, "SELECT $BLOCK_COLS FROM blocks WHERE deleted = 0 ORDER BY note_id, position, id", [])?)
+    let by_note: Map<str, Vec<u64>> = Map.new()
+    for i in 0..blocks.len() { by_note.push_entry(blocks[i].note_id.clone(), i) }
+    let m = fuzzy.Matcher.new(.Insensitive)
+    let none: Vec<u64> = []
+    for n in notes {
+        let own: view Vec<u64> = if by_note.get_view(n.id) is .Some(v) { v } else { none }
+        let .Some(f) = score_note(mut m, terms, n, blocks, own) else { continue }
+        let snippet = n.preview.clone()
+        let block_id: str = ""
+        if f.block is .Some(i) {
+            snippet = snippet_of(blocks[i].content, f.term)
+            block_id = blocks[i].id.clone()
+        }
+        out.push(SearchHit { note: n.clone(), score: f.score, snippet, block_id })
+    }
+    out.sort_by { (a: SearchHit, b: SearchHit) -> Ordering => b.score.cmp(a.score) }
+    out
+}
+
+/// The best `limit` matches outside Trash.
+pub fn Store.search_notes(mut s: Store, query_text: str, limit: i64) -> Vec<SearchHit> needs { std.sys.Fs } fails { StoreError } {
+    let hits = rank_notes(mut s, s.list_notes(NoteFilter {})?, query_text)?
+    hits.truncate(std.num.max(limit, 0).to_u64())
+    hits
+}

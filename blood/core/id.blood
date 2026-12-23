@@ -1,0 +1,30 @@
+namespace bn_core
+
+priv const CROCKFORD: str = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
+
+/// A ULID: 48 bits of time, then 80 random bits, in 26 characters.
+pub fn new_id(now_ms: i64) -> str needs { std.sys.Random } fails { StoreError } {
+    let noise = try { std.sys.Random.bytes(10)? } catch { std.os.Errno { .. } => fail StoreError.Random }
+    let out: str = ""
+    let ms: u64 = if now_ms < 0 { 0 } else { now_ms.to_u64() & 0xffff_ffff_ffff }
+    for i in 0..10 { out.push_byte(CROCKFORD.byte((ms >> (45 - 5 * i)) & 31) & 127) }
+    let bits: u64 = 0
+    let held: u64 = 0
+    for b in noise {
+        bits = ((bits << 8) | b.to_u64()) & 0xffff
+        held += 8
+        while held >= 5 {
+            held -= 5
+            out.push_byte(CROCKFORD.byte((bits >> held) & 31) & 127)
+        }
+    }
+    out
+}
+
+/// A word of noise for `position_in_with`.
+priv fn random_word() -> u64 needs { std.sys.Random } fails { StoreError } {
+    let noise = try { std.sys.Random.bytes(6)? } catch { std.os.Errno { .. } => fail StoreError.Random }
+    let word: u64 = 0
+    for b in noise { word = (word << 8) | b.to_u64() }
+    word
+}

@@ -1,0 +1,11 @@
+Package {
+    name: "bn_core"
+    caps: [.Clock, .Fs, .Stdio, .Random]
+    test_caps: [.Env]
+    deps: [
+        Dep { name: "bsqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "fuzzy", source: .Blood }
+        Dep { name: "md", source: .Blood }
+        Dep { name: "jsonrpc", source: .Blood }
+    ]
+}

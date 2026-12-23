@@ -1,0 +1,101 @@
+namespace bn_ffi
+
+priv fn text_of(out: [u8], n: i64) -> str {
+    if n < 0 { return "" }
+    std.text.from_utf8_slice(out[0..n.to_u64()]) ?? ""
+}
+
+/// Call with a buffer that always fits.
+priv fn ask(h: i64, req: str) -> str needs { bn_core.StoreHost } {
+    let out: [u8; 65536] = [0; 65536]
+    let n = call_handle(h, req, mut out)
+    text_of(out, n)
+}
+
+test "ffi: open, call, close" {
+    provide { std.sys.Host } {
+        let h = open_handle(":memory:")
+        assert h >= 1
+        assert ask(h, r#"{"op":"create_note","params":{"title":"Shop","kind":"list","items":["Milk"]}}"#).starts_with(r#"{"ok":true"#)
+        assert ask(h, r#"{"op":"list_notes"}"#).contains("Milk")
+        assert ask(h, "nope").starts_with(r#"{"ok":false"#)
+        let bad: [u8; 2] = [0xff, 0xfe]
+        let out: [u8; 256] = [0; 256]
+        let n = call_handle(h, bad, mut out)
+        assert text_of(out, n).contains("UTF-8")
+        assert close_handle(h) == 0
+    }
+}
+
+test "ffi: a small buffer keeps the reply, and the request runs once" {
+    provide { std.sys.Host } {
+        let h = open_handle(":memory:")
+        let none: [u8; 0] = []
+        let small: [u8; 8] = [0; 8]
+        let need = call_handle(h, r#"{"op":"create_note","params":{"title":"Once"}}"#, mut small)
+        assert need < -8
+        assert drain_handle(h, mut none) == need && drain_handle(h, mut small) == need
+        let big: [u8; 4096] = [0; 4096]
+        let n = drain_handle(h, mut big)
+        assert n == -need
+        let reply = text_of(big, n)
+        assert reply.starts_with(r#"{"ok":true"#) && reply.contains("Once") && reply.ends_with("}")
+        assert drain_handle(h, mut big) == 0
+        assert std.text.count(ask(h, r#"{"op":"list_notes"}"#), "Once") == 1
+        // A later call discards a reply nobody read.
+        assert call_handle(h, r#"{"op":"list_notes"}"#, mut none) < 0
+        assert ask(h, r#"{"op":"list_tags"}"#) == r#"{"ok":true,"data":[]}"#
+        assert drain_handle(h, mut big) == 0
+        assert close_handle(h) == 0
+    }
+}
+
+test "ffi: dead and made-up handles are errors" {
+    provide { std.sys.Host } {
+        let h = open_handle(":memory:")
+        assert close_handle(h) == 0 && close_handle(h) == -1
+        let stale: Vec<i64> = [h, 0, -1, 1, 123456789, std.i64.MAX]
+        for bad in stale {
+            assert ask(bad, r#"{"op":"list_notes"}"#).contains("invalid or closed handle")
+            let tiny: [u8; 1] = [0]
+            let out: [u8; 256] = [0; 256]
+            let need = call_handle(bad, "{}", mut tiny)
+            assert need < 0 && drain_handle(bad, mut out) == -need
+            assert close_handle(bad) == -1
+        }
+        assert open_handle("") == -1 && open_handle("/proc/nope/x.db") == -1
+    }
+}
+
+test "ffi: threads sharing a handle take turns" {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        let h = open_handle(":memory:")
+        let jobs: Vec<u64> = [0, 1, 2, 3, 4, 5, 6, 7]
+        std.tasks.par_for(jobs, { j => add_notes(h, j) })
+        let out: [u8; 65536] = [0; 65536]
+        let n = call_handle(h, r#"{"op":"list_notes"}"#, mut out)
+        assert std.text.count(text_of(out, n), "\"title\":\"job") == 80
+        assert close_handle(h) == 0
+    }
+}
+
+priv fn add_notes(h: i64, job: u64) needs { bn_core.StoreHost } {
+    let out: [u8; 2048] = [0; 2048]
+    for i in 0..10 { let _ = call_handle(h, "{\"op\":\"create_note\",\"params\":{\"title\":\"job $job-$i\"}}", mut out) }
+}
+
+test "ffi: every handle is positive, and many can be open at once" {
+    provide { std.sys.Host } {
+        let open: Vec<i64> = []
+        for i in 0..64 {
+            let h = open_handle(":memory:")
+            assert h >= 1 && !open.contains(h)
+            let _ = ask(h, "{\"op\":\"create_note\",\"params\":{\"title\":\"n$i.\"}}")
+            open.push(h)
+        }
+        for i in 0..64 {
+            assert ask(open[i], r#"{"op":"list_notes"}"#).contains("\"n$i.\"")
+            assert close_handle(open[i]) == 0
+        }
+    }
+}

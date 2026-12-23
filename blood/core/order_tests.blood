@@ -1,0 +1,107 @@
+namespace bn_core
+
+test "positions: the documented first keys" {
+    assert pos_first() == "a0"
+    assert pos_after("a0")? == "a1"
+    assert pos_between("a0", "a1")? == "a0V"
+    assert pos_before("a0")? == "Zz"
+    assert pos_after("az")? == "b00"
+    assert pos_between("a0V", "a1")? == "a0k" || pos_between("a0V", "a1")? < "a1"
+}
+
+test "positions: malformed or inverted bounds fail" {
+    assert (try pos_between("a1", "a0")) is .Err(_)
+    assert (try pos_between("a1", "a1")) is .Err(_)
+    assert (try pos_after("")) is .Err(_)
+    assert (try pos_after("a")) is .Err(_)
+    assert (try pos_after("a10")) is .Err(_)
+    assert (try pos_after("a-")) is .Err(_)
+}
+
+priv fn check_ordered(keys: Vec<str>) needs { std.test.Asserts } {
+    for i in 1..keys.len() { assert keys[i - 1] < keys[i] }
+    for k in keys { assert is_position(k) }
+}
+
+test "positions: 2000 random insertions stay strictly ordered" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let keys: Vec<str> = []
+    for _ in 0..2000 {
+        let at = rng.below(keys.len() + 1)
+        let lo: Option<str> = if at == 0 { .None } else { .Some(keys[at - 1].clone()) }
+        let hi: Option<str> = if at == keys.len() { .None } else { .Some(keys[at].clone()) }
+        let key = position_in_with(lo, hi, rng.next())?
+        keys.insert(at, move key)?
+    }
+    check_ordered(keys)
+}
+
+test "positions: always inserting at one spot, at the top and at the end" {
+    let lo = pos_first()
+    let hi = pos_after(lo)?
+    for i in 0..400 {
+        let mid = pos_between(lo, hi)?
+        assert lo < mid && mid < hi && is_position(mid)
+        if i % 2 == 0 { lo = mid } else { hi = mid }
+    }
+    let top = pos_first()
+    let end = pos_first()
+    for _ in 0..5000 {
+        let t = pos_before(top)?
+        assert t < top
+        top = t
+        let e = pos_after(end)?
+        assert e > end
+        end = e
+    }
+    assert top.len() < 6 && end.len() < 6
+}
+
+test "hlc: format, ticks and rollover" {
+    let h = Hlc.new("devaaaaa")
+    assert h.tick(1700000000000) == "1700000000000-0000-devaaaaa"
+    assert h.tick(1700000000000) == "1700000000000-0001-devaaaaa"
+    // A clock that goes backwards still moves forward.
+    assert h.tick(1600000000000) == "1700000000000-0002-devaaaaa"
+    h.counter = 9999
+    assert h.tick(1600000000000) == "1700000000001-0000-devaaaaa"
+    assert Hlc.parse(h.to_text()) == .Some(h.clone())
+}
+
+test "hlc: observe orders after the remote, and ties break by device" {
+    let a = Hlc.new("aaaaaaaa")
+    let b = Hlc.new("bbbbbbbb")
+    let far = b.tick(1800000000000)
+    a.observe(far, 1700000000000)
+    let next = a.tick(1700000000000)
+    assert next > far
+    let x = Hlc.new("aaaaaaaa")
+    let y = Hlc.new("bbbbbbbb")
+    assert x.tick(5) < y.tick(5)
+    let before = x.clone()
+    x.observe("garbage", 1)
+    assert x == before
+}
+
+test "hlc: 5000 mixed ticks and observes are strictly increasing" (seed: u64) {
+    let rng = std.rand.seeded(seed)
+    let h = Hlc.new("aaaaaaaa")
+    let last: str = ""
+    for _ in 0..5000 {
+        let now = 1700000000000 + rng.below(50).to_i64()
+        if rng.below(3) == 0 {
+            let other = Hlc { ms: now + 20, counter: rng.below(9999).to_i64(), device: "zzzzzzzz" }
+            h.observe(other.to_text(), now)
+            if other.to_text() > last { last = other.to_text() }
+        }
+        let t = h.tick(now)
+        assert t > last
+        last = t
+    }
+}
+
+test "hlc: device ids shorten without colliding on a shared prefix" {
+    assert hlc_device("a1b2c3d4") == "a1b2c3d4"
+    assert hlc_device("mcp-server").len() == 8
+    assert hlc_device("0197-device-one") != hlc_device("0197-device-two")
+}

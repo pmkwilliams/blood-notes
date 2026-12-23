@@ -1,0 +1,11 @@
+# Only what deploy/Dockerfile copies.
+*
+!workspace.blood
+!package.lock
+!blood
+blood/mcp/blood-notes-mcp
+blood/server/blood-notes-server
+**/*.so
+**/*.dylib
+**/*.a
+**/*.db*

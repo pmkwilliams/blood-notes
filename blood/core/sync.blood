@@ -1,0 +1,189 @@
+namespace bn_core
+
+pub fn Store.sync_get_config(mut s: Store) -> SyncConfig needs { std.sys.Fs } fails { StoreError } {
+    let rows = query(mut s, "SELECT server_url, auth_token, device_id, last_server_seq FROM sync_state", [])?
+    SyncConfig {
+        server_url: text_at(rows, 0, 0), auth_token: text_at(rows, 0, 1), device_id: text_at(rows, 0, 2)
+        last_server_seq: int_at(rows, 0, 3)
+    }
+}
+
+/// Changes to the sync settings; `None` leaves a field alone.
+pub struct SyncPatch {
+    pub server_url: Option<str> = .None
+    pub auth_token: Option<str> = .None
+    pub device_id: Option<str> = .None
+    pub last_server_seq: Option<i64> = .None
+}
+
+/// Change the sync settings. Moving to another server starts over: everything is pulled from its
+/// beginning and everything here is queued again, since it has seen none of it.
+pub fn Store.sync_set_config(mut s: Store, patch: SyncPatch) -> SyncConfig needs { StoreHost } fails { StoreError } {
+    if patch.device_id is .Some(d) && d.is_empty() { fail invalid("device_id can't be empty") }
+    write(mut s, |mut s: Store| {
+        let old = s.sync_get_config()?
+        let url = patch.server_url.clone() ?? old.server_url.clone()
+        let token = patch.auth_token.clone() ?? old.auth_token.clone()
+        let device = patch.device_id.clone() ?? old.device_id.clone()
+        run(mut s, "UPDATE sync_state SET server_url = ?, auth_token = ?, device_id = ?", [text(url), text(token), text(device)])?
+        s.device_id = device
+        let moved = !old.server_url.is_empty() && !url.is_empty() && url != old.server_url
+        if moved {
+            s.last_seq = 0
+            queue_everything(mut s)?
+        }
+        if patch.last_server_seq is .Some(n) { s.last_seq = std.num.max(n, 0) }
+    })?
+    s.sync_get_config()?
+}
+
+/// Replace the op log with one unsent op per entity, at the timestamps they already have.
+priv fn queue_everything(mut s: Store) needs { StoreHost } fails { StoreError } {
+    run(mut s, "DELETE FROM sync_ops", [])?
+    let ids = query(mut s, "SELECT id FROM notes", [])?
+    for i in 0..ids.len() {
+        let .Some(n) = find_note(mut s, text_at(ids, i, 0))? else { continue }
+        log_edit(mut s, "note", n.id, n.hlc, std.json.encode(n))?
+    }
+    let blocks = blocks_from(query(mut s, "SELECT $BLOCK_COLS FROM blocks", [])?)
+    for b in blocks { log_edit(mut s, "block", b.id, b.hlc, std.json.encode(b))? }
+}
+
+priv fn op_at(rows: bsqlite.RowSet, i: u64) -> SyncOp {
+    SyncOp {
+        seq: int_at(rows, i, 0), op_id: text_at(rows, i, 1), device_id: text_at(rows, i, 2), hlc: text_at(rows, i, 3)
+        entity_type: text_at(rows, i, 4), entity_id: text_at(rows, i, 5), payload_json: text_at(rows, i, 6)
+    }
+}
+
+/// The edits no server has acknowledged yet, oldest first.
+pub fn Store.sync_prepare_push(mut s: Store) -> PushBatch needs { std.sys.Fs } fails { StoreError } {
+    let since_seq = s.sync_get_config()?.last_server_seq
+    let rows = query(mut s, "SELECT seq, op_id, device_id, hlc, entity_type, entity_id, payload_json FROM sync_ops WHERE seq = 0 ORDER BY hlc, op_id", [])?
+    PushBatch { since_seq, ops: [op_at(rows, i) for i in 0..rows.len()] }
+}
+
+/// Merge a server's reply: apply the ops that win, and stop resending what it acknowledged.
+pub fn Store.sync_apply_pull(mut s: Store, pull: PullPayload) -> PullResult needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> PullResult {
+        let acked: i64 = 0
+        for op_id in pull.acked_op_ids {
+            let rows = query(mut s, "SELECT entity_type, entity_id FROM sync_ops WHERE op_id = ? AND seq = 0", [text(op_id)])?
+            if rows.is_empty() { continue }
+            acked += 1
+            // The newest acknowledged op of an entity stays; older ones have nothing left to say.
+            run(mut s, "DELETE FROM sync_ops WHERE entity_type = ? AND entity_id = ? AND seq > 0", [text(text_at(rows, 0, 0)), text(text_at(rows, 0, 1))])?
+            run(mut s, "UPDATE sync_ops SET seq = ? WHERE op_id = ?", [int(std.num.max(pull.server_seq, 1)), text(op_id)])?
+        }
+        let applied = merge_ops(mut s, pull.ops, false)?
+        if pull.server_seq < s.last_seq {
+            // The server lost its log (a new or restored database). Start over, or this device
+            // would skip whatever it numbers from here up to our old place.
+            s.last_seq = 0
+            queue_everything(mut s)?
+        } else {
+            s.last_seq = pull.server_seq
+        }
+        PullResult { applied, acked, last_server_seq: s.last_seq }
+    })?
+}
+
+/// One `POST /api/sync`: take a device's ops into the server's log and tables, and return what it
+/// hasn't seen. Safe to repeat: an op that is already here, or that loses to a newer edit, is
+/// acknowledged and changes nothing.
+pub fn Store.server_apply_sync(mut s: Store, device_id: str, since_seq: i64, incoming_ops: Vec<SyncOp>) -> SyncResponse needs { StoreHost } fails { StoreError } {
+    if device_id.is_empty() { fail invalid("device_id is required") }
+    write(mut s, |mut s: Store| -> SyncResponse {
+        sequence_pending(mut s)?
+        let applied = merge_ops(mut s, incoming_ops, true)?
+        let acked: Vec<str> = [op.op_id.clone() for op in incoming_ops]
+        SyncResponse {
+            payload: PullPayload { server_seq: s.last_seq, ops: ops_since(mut s, device_id, since_seq, acked)?, acked_op_ids: acked }
+            changed: applied > 0
+        }
+    })?
+}
+
+/// The newest sequence number the server has given out.
+pub fn Store.server_seq(mut s: Store) -> i64 needs { std.sys.Fs } fails { StoreError } { s.sync_get_config()?.last_server_seq }
+
+/// Give a number to edits made while this database was open as a client.
+priv fn sequence_pending(mut s: Store) needs { std.sys.Fs } fails { StoreError } {
+    let rows = query(mut s, "SELECT op_id FROM sync_ops WHERE seq = 0 ORDER BY hlc, op_id", [])?
+    for i in 0..rows.len() {
+        s.last_seq += 1
+        run(mut s, "UPDATE sync_ops SET seq = ? WHERE op_id = ?", [int(s.last_seq), text(text_at(rows, i, 0))])?
+    }
+}
+
+/// Other devices' ops after `since_seq`, in order. Each op is a full snapshot, so a device that is
+/// far behind gets only the newest one per entity.
+priv fn ops_since(mut s: Store, device_id: str, since_seq: i64, skip: Vec<str>) -> Vec<SyncOp> needs { std.sys.Fs } fails { StoreError } {
+    let rows = query(mut s, "SELECT seq, op_id, device_id, hlc, entity_type, entity_id, payload_json FROM sync_ops WHERE seq > ? ORDER BY seq", [int(since_seq)])?
+    let newest: Map<str, u64> = Map.new()
+    for i in 0..rows.len() { newest.insert("${text_at(rows, i, 4)}/${text_at(rows, i, 5)}", i) }
+    let just_sent: Set<str> = Set.new()
+    for id in skip { let _ = just_sent.insert(id.clone()) }
+    let out: Vec<SyncOp> = []
+    for i in 0..rows.len() {
+        let op = op_at(rows, i)
+        if newest.get_cloned("${op.entity_type}/${op.entity_id}") != .Some(i) { continue }
+        if op.device_id != device_id && !just_sent.contains(op.op_id) { out.push(op) }
+    }
+    out
+}
+
+/// Apply every op that wins, logging it with a sequence number when `sequence` is set. Returns how
+/// many won.
+priv fn merge_ops(mut s: Store, ops: Vec<SyncOp>, sequence: bool) -> i64 needs { StoreHost } fails { StoreError } {
+    let touched: Set<str> = Set.new()
+    let applied: i64 = 0
+    for op in ops {
+        if sequence && !query(mut s, "SELECT seq FROM sync_ops WHERE op_id = ?", [text(op.op_id)])?.is_empty() { continue }
+        s.clock.observe(op.hlc, s.now)
+        let won = if op.entity_type == "note" { merge_note(mut s, op, mut touched)? }
+            else if op.entity_type == "block" { merge_block(mut s, op, mut touched)? }
+            // A newer version's entity: pass it on to devices that know it.
+            else { sequence }
+        if !won { continue }
+        applied += 1
+        if sequence {
+            s.last_seq += 1
+            let logged = op.clone()
+            logged.seq = s.last_seq
+            put_op(mut s, logged)?
+        }
+    }
+    for id in touched.items_view() { refresh_note(mut s, id)? }
+    applied
+}
+
+/// Last writer wins by `hlc`, except that a purge always wins. An op that isn't well formed loses:
+/// refusing it would stop its device from ever syncing again.
+priv fn merge_note(mut s: Store, op: SyncOp, mut touched: Set<str>) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let .Some(n) = (try std.json.decode<NotePayload>(op.payload_json)).ok() else { return false }
+    if n.id != op.entity_id || n.id.is_empty() || Hlc.parse(op.hlc) is .None { return false }
+    n.hlc = op.hlc.clone()
+    let old = find_note(mut s, n.id)?
+    if old is .Some(o) {
+        if o.purged { return false }
+        if !n.purged && n.hlc <= o.hlc { return false }
+        if o.hlc > n.hlc { n.hlc = o.hlc.clone() }
+    }
+    if n.purged { erase_note(mut s, n.id)? }
+    put_note(mut s, n)?
+    let _ = touched.insert(n.id.clone())
+    true
+}
+
+priv fn merge_block(mut s: Store, op: SyncOp, mut touched: Set<str>) -> bool needs { std.sys.Fs } fails { StoreError } {
+    let .Some(b) = (try std.json.decode<Block>(op.payload_json)).ok() else { return false }
+    if b.id != op.entity_id || b.id.is_empty() || Hlc.parse(op.hlc) is .None { return false }
+    b.hlc = op.hlc.clone()
+    if find_note(mut s, b.note_id)? is .Some(n) && n.purged { return false }
+    if find_block(mut s, b.id)? is .Some(o) && b.hlc <= o.hlc { return false }
+    put_block(mut s, b)?
+    // Its note may still be on the way; `merge_note` refreshes it then.
+    let _ = touched.insert(b.note_id.clone())
+    true
+}

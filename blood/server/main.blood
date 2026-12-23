@@ -1,0 +1,82 @@
+namespace bn_server
+
+/// Blood Notes sync server: keeps devices in step, and serves MCP at /mcp.
+@derive(cli.Command)
+struct Args {
+    /// IPv4 address to listen on
+    @cli.Command(value_name: "ADDR", env: "HOST", default: "0.0.0.0") host: str
+    /// Port to listen on; 0 picks a free one
+    @cli.Command(value_name: "PORT", env: "PORT", default: "8787") port: u16
+    /// Database file, created if missing
+    @cli.Command(value_name: "PATH", env: "BLOOD_NOTES_DB", default: "./blood-notes-server.db") db: str
+    /// Secret that devices and MCP clients must present (required)
+    @cli.Command(value_name: "TOKEN", env: "BLOOD_NOTES_TOKEN") token: Option<str>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.tasks.PoolTasks } {
+        cli.run_as<Args>("blood-notes-server", VERSION) { args => start(args) }
+    }
+}
+
+bundle ServerHost = { bn_core.StoreHost, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Signals, std.tasks.Tasks }
+
+fn log(line: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("blood-notes-server: $line") }
+
+fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    log(why)
+    1
+}
+
+fn start(args: Args) -> u8 needs { ServerHost } {
+    let token = std.text.trim(args.token ?? "")
+    if token.is_empty() { return refuse("BLOOD_NOTES_TOKEN is not set. Set it (or pass --token) to a long random secret, for example from: openssl rand -hex 32") }
+    // Nothing else fits in an Authorization header, so such a token would lock everyone out.
+    for b in std.bytes.of_str(token) { if b <= ' ' || b > '~' { return refuse("BLOOD_NOTES_TOKEN can't contain spaces or characters outside ASCII") } }
+    let host = if args.host == "localhost" { "127.0.0.1" } else { args.host.clone() }
+    let addr = std.sys.Ipv4Addr.parse(host) catch { std.Malformed { .. } => return refuse("HOST must be an IPv4 address, not \"$host\"") }
+    let made = try {
+        let dir = std.path.parent(args.db) ?? ""
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        ""
+    } catch { std.sys.IoError { kind, .. } => "$kind" }
+    if !made.is_empty() { return refuse("can't create the folder for ${args.db}: $made") }
+    let store = try { bn_core.Store.open_server(args.db)? } catch { e => return refuse("can't open ${args.db}: ${e.message()}") }
+    let seq = store.server_seq() ?? 0
+    let shared = std.sync.Mutex.new(move store)
+    defer bn_core.Store.close(std.sync.Mutex.into_inner(move shared))
+    let config = http.ServerConfig { addr: addr.bits(), port: args.port, config: http.Config { max_body: MAX_SYNC_BODY } }
+    try {
+        // Before any thread starts, so that none of them takes the signal instead.
+        let signals = std.sys.Signals.open([.Int, .Term])?
+        defer std.sys.Signals.close(move signals) ?? ()
+        let hub = Hub.open(seq)?
+        defer Hub.close(move hub)
+        let (server, handle) = http.BoundServer.bind(move config)?
+        defer http.ServerHandle.release(move handle)
+        log("$VERSION listening on http://$host:${handle.port()}, database ${args.db}")
+        let failure = serve(move server, handle, shared, token, signals, hub)
+        if failure.is_empty() { log("stopped"); 0 } else { refuse(failure) }
+    } catch { std.sys.IoError { kind, .. } => refuse("can't listen on $host:${args.port}: $kind") }
+}
+
+/// Run the HTTP reactor on this thread and the WebSocket hub on another, until a signal or
+/// `handle.shutdown()`. Returns why it failed, or nothing after a clean stop.
+fn serve(
+    move server: http.BoundServer, handle: http.ServerHandle, store: std.sync.Mutex<bn_core.Store>, token: str
+    signals: std.sys.SignalWatcher, hub: Hub
+) -> str needs { ServerHost } {
+    scope {
+        let live = fork {
+            // Without the hub devices would silently stop hearing of changes, so stop altogether.
+            defer handle.shutdown()
+            try { hub.run()?; "" } catch { std.sys.IoError { kind, .. } => "the WebSocket hub failed: $kind" }
+        }
+        let http_failure = provide { Api(store, hub, token), http.Ticker.None, http.SseHub.None, http.WorkerLane.None, http.PipeLane.None } {
+            try { server.run_on_signals(signals)?; "" } catch { std.sys.IoError { kind, .. } => "the HTTP server failed: $kind", e => "$e" }
+        }
+        hub.stop()
+        let hub_failure = std.tasks.Task.join_ok(move live)
+        if http_failure.is_empty() { hub_failure } else { http_failure }
+    }
+}

@@ -1,0 +1,642 @@
+//! Dedicated To-Do / Shopping List mode (`note.kind == "list"`).
+//!
+//! Rows show a checkbox and text, nothing else. Desktop reveals row controls on hover or focus
+//! in slots that are always reserved, so text never shifts. Mobile puts them in the bottom dock
+//! while an item is being edited, away from the edge a thumb scrolls along.
+
+use crate::bridge::{BlockItem, NoteDetail};
+use crate::editor::{
+    block_input, caret_leaves_field, checkbox_visual, divider_row, meta_tags_row,
+    note_title_input, page, page_column,
+};
+use crate::icons;
+use crate::state::{AppState, MAX_INDENT, resting_text_len};
+use crate::theme::{MOBILE_GUTTER, Palette, TOUCH_TARGET, radius, space, ty};
+use crate::ui::{ghost_button, icon_button, press_down, press_up, unbounded};
+use rune::{
+    Anim, Color, Curve, Cursor, Easing, El, Key, KeyEvent, Spring, Transition, col, el, icon, row,
+    text, text_input,
+};
+
+/// Row metrics for one form factor.
+#[derive(Clone, Copy)]
+struct Metrics {
+    row: f32,
+    checkbox: f32,
+    text_pad: f32,
+    control: f32,
+}
+
+fn metrics(mobile: bool) -> Metrics {
+    if mobile {
+        Metrics { row: 48.0, checkbox: 20.0, text_pad: 12.0, control: TOUCH_TARGET }
+    } else {
+        Metrics { row: 42.0, checkbox: 18.0, text_pad: 8.0, control: 24.0 }
+    }
+}
+
+pub fn todo_list_view(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool) -> El {
+    let open: Vec<&BlockItem> = note
+        .blocks
+        .iter()
+        .filter(|b| s.shows_in_open_items(b))
+        .collect();
+    let completed: Vec<&BlockItem> = note
+        .blocks
+        .iter()
+        .filter(|b| b.block_type == "todo" && b.checked)
+        .collect();
+    let total = note.blocks.iter().filter(|b| b.block_type == "todo").count();
+
+    let mut inner = page_column(mobile)
+        .child(note_title_input(s, note, t, mobile))
+        .child(meta_tags_row(note, s.clock_ms(), t, mobile));
+    if !mobile && !note.trashed {
+        inner = inner.child(el().w_full().pt(6.0).child(quick_add_bar(s, t, false)));
+    }
+    inner = inner.child(open_items(s, note, &open, total, t, mobile));
+    if !completed.is_empty() {
+        inner = inner.child(completed_section(s, note, &completed, t, mobile));
+    }
+
+    let pane = page(s, note, "todo-list-pane", "todo-list-scroll", inner, t, mobile);
+    if mobile && !note.trashed {
+        pane.child(mobile_dock(s, &open, t))
+    } else {
+        pane
+    }
+}
+
+fn quick_add_bar(s: &AppState, t: Palette, mobile: bool) -> El {
+    let h = if mobile { 46.0 } else { 40.0 };
+
+    let input = text_input(&s.quick_add_edit, ty::body(mobile))
+        .key("quick-add-input")
+        .label("Add item")
+        .align_y(rune::Align::Center)
+        .placeholder("Add item...", t.ink_subtle)
+        .color(t.ink)
+        .caret(t.accent_red, t.selection_bg)
+        .grow(1.0)
+        .min_w(0.0)
+        .h(h)
+        .px(14.0)
+        .on_edit(|s: &mut AppState| &mut s.quick_add_edit)
+        .on_input_change(|s: &mut AppState, tx| s.on_quick_add_changed(tx))
+        .on_input_key(move |s: &mut AppState, ev: &KeyEvent, tx| match ev.key {
+            Key::Enter => {
+                s.add_quick_todo(tx);
+                true
+            }
+            // The bar sits above the items on desktop and below them on mobile.
+            Key::Down if !mobile => s.focus_list_edge(true, tx),
+            Key::Up if mobile => s.focus_list_edge(false, tx),
+            Key::Up => {
+                tx.focus("note-title-input", false);
+                true
+            }
+            _ => false,
+        });
+
+    let has_text = !s.quick_add_edit.text.trim().is_empty();
+    let add = el()
+        .key("btn-quick-add")
+        .h(h)
+        .min_w(TOUCH_TARGET)
+        .pr(5.0)
+        .center()
+        .shrink_by(0.0)
+        .hover_group()
+        .press_group()
+        .cursor(Cursor::Pointer)
+        // Adding keeps the caret (and the mobile keyboard) where it is.
+        .preserve_focus_on_press(true)
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.add_quick_todo(tx))
+        .child(
+            el().h(if mobile { 36.0 } else { 30.0 })
+                .px(14.0)
+                .center()
+                .radius(radius::MD)
+                .continuous_corners()
+                .group_press_scale(0.97)
+                .press_motion(press_down(), press_up())
+                .fill(if has_text {
+                    t.primary_bg
+                } else {
+                    Color::TRANSPARENT
+                })
+                .group_fill(if has_text {
+                    t.primary_bg
+                } else {
+                    t.surface_hover
+                })
+                .child(
+                    text("Add")
+                        .font(if mobile {
+                            ty::UI_MEDIUM
+                        } else {
+                            ty::SMALL_MEDIUM
+                        })
+                        .color(if has_text {
+                            t.primary_fg
+                        } else {
+                            t.ink_subtle
+                        }),
+                ),
+        );
+
+    row()
+        .key("quick-add-bar")
+        .w_full()
+        .h(h)
+        .center_y()
+        .radius(radius::LG)
+        .continuous_corners()
+        .fill(t.surface)
+        .border(1.0, t.border)
+        .focus_within_ring(1.0, -1.0, t.ink_subtle)
+        .child(input)
+        .child(add)
+}
+
+/// Quick-add pinned under the list, above the safe area or keyboard (the root pads for both).
+/// While an item is being edited, its controls sit on top.
+fn mobile_dock(s: &AppState, open: &[&BlockItem], t: Palette) -> El {
+    let mut dock = col()
+        .key("quick-add-dock")
+        .w_full()
+        .shrink_by(0.0)
+        .px(MOBILE_GUTTER)
+        .pb(8.0)
+        .fill(t.canvas)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border);
+    let editing = s
+        .focused_block_id
+        .as_deref()
+        .and_then(|id| open.iter().position(|b| b.id == id));
+    dock = match editing {
+        Some(idx) => dock.child(
+            row_controls(open[idx], idx, open.len(), t, true)
+                .w_full()
+                .justify_between(),
+        ),
+        None => dock.pt(8.0),
+    };
+    dock.child(quick_add_bar(s, t, true))
+}
+
+fn open_items(
+    s: &AppState,
+    note: &NoteDetail,
+    items: &[&BlockItem],
+    total: usize,
+    t: Palette,
+    mobile: bool,
+) -> El {
+    let mut list = col().key("todo-active-list").w_full();
+    if items.is_empty() {
+        if total == 0 {
+            return list.child(
+                el().w_full()
+                    .py(20.0)
+                    .child(text("No items yet").font(ty::SMALL).color(t.ink_subtle)),
+            );
+        }
+        let m = metrics(mobile);
+        return list.child(
+            row()
+                .key("list-all-done")
+                .w_full()
+                .py(20.0)
+                .gap((m.row - m.checkbox) / 2.0)
+                .center_y()
+                .child(
+                    el().w(m.checkbox)
+                        .shrink_by(0.0)
+                        .center()
+                        .child(
+                            icon(&icons::CHECK, 16.0)
+                                .color(t.ink_muted)
+                                .transition(Transition::scale(0.85).combined(Transition::opacity()))
+                                .transition_motion(
+                                    Curve::tween(0.16, Easing::EASE_OUT),
+                                    Anim::INSTANT,
+                                ),
+                        ),
+                )
+                .child(text("All done").font(ty::UI_MEDIUM).color(t.ink)),
+        );
+    }
+    for (idx, blk) in items.iter().enumerate() {
+        let row = if blk.block_type == "todo" {
+            open_todo_row(s, note, blk, idx, items.len(), t, mobile)
+        } else {
+            plain_row(s, note, blk, idx, items.len(), t, mobile)
+        };
+        list = list.child(row);
+    }
+    list
+}
+
+/// Everything after the checkbox: text, the inset hairline under it (omitted on the last
+/// item), and reserved controls.
+fn row_body(content: El, controls: Option<El>, last: bool, t: Palette, mobile: bool) -> El {
+    let m = metrics(mobile);
+    let mut body = row()
+        .grow(1.0)
+        .min_w(0.0)
+        .min_h(m.row)
+        .items_start()
+        .child(
+            el().grow(1.0)
+                .min_w(0.0)
+                .py(m.text_pad)
+                .child(content),
+        );
+    if !last {
+        body = body.border_sides([0.0, 0.0, 1.0, 0.0], t.border);
+    }
+    if let Some(controls) = controls {
+        body = body.child(controls.h(m.row).pl(space::S2));
+    }
+    body
+}
+
+/// Shows desktop controls while the row is hovered or its text has focus.
+fn revealed(controls: El, focused: bool) -> El {
+    if focused {
+        controls
+    } else {
+        controls.group_opacity(0.0, 1.0)
+    }
+}
+
+fn checkbox(blk: &BlockItem, editable: bool, t: Palette, mobile: bool) -> El {
+    let m = metrics(mobile);
+    let id = blk.id.clone();
+    // The square sits flush with the title; its hit box overhangs the gutter evenly.
+    let mut hit = el()
+        .key(format!("todo-check-{}", blk.id))
+        .role("checkbox")
+        .label("Done")
+        .checked(blk.checked)
+        .size(m.row, m.row)
+        .ml(-(m.row - m.checkbox) / 2.0)
+        .center()
+        .shrink_by(0.0)
+        .child(checkbox_visual(blk.checked, m.checkbox, t));
+    if editable {
+        let press_id = id.clone();
+        let want_checked = !blk.checked;
+        hit = hit
+            .hover_group()
+            .press_group()
+            .cursor(Cursor::Pointer)
+            .on_pressing_change(move |s: &mut AppState, pressing, tx| {
+                s.on_checkbox_pressing(&press_id, pressing, want_checked, tx);
+            })
+            .on_press(move |s: &mut AppState| s.set_todo_checked(&id, want_checked));
+    }
+    hit
+}
+
+fn list_row(key: String, blk: &BlockItem, mobile: bool) -> El {
+    let m = metrics(mobile);
+    let indent_step = (m.row + m.checkbox) / 2.0;
+    row()
+        .key(key)
+        .w_full()
+        .pl((blk.indent.clamp(0, MAX_INDENT) as f32) * indent_step)
+        .items_start()
+        .hover_group()
+}
+
+fn open_todo_row(
+    s: &AppState,
+    note: &NoteDetail,
+    blk: &BlockItem,
+    idx: usize,
+    count: usize,
+    t: Palette,
+    mobile: bool,
+) -> El {
+    let focused = s.focused_block_id.as_deref() == Some(&blk.id);
+    let last = idx + 1 == count;
+    let input = block_input(
+        s,
+        note,
+        blk,
+        ty::body(mobile),
+        "To-do item",
+        "List item",
+        t,
+        move |s, id, ev, tx| handle_list_key(s, id, mobile, ev, tx),
+    );
+    let controls = (!mobile && !note.trashed)
+        .then(|| revealed(row_controls(blk, idx, count, t, false), focused));
+    list_row(format!("todo-row-{}", blk.id), blk, mobile)
+        .child(checkbox(blk, !note.trashed, t, mobile))
+        .child(row_body(
+            unbounded(input, ty::body(mobile)),
+            controls,
+            last,
+            t,
+            mobile,
+        ))
+}
+
+/// Headings, paragraphs, quotes, code and dividers a converted note brought along.
+fn plain_row(
+    s: &AppState,
+    note: &NoteDetail,
+    blk: &BlockItem,
+    idx: usize,
+    count: usize,
+    t: Palette,
+    mobile: bool,
+) -> El {
+    let row_el = list_row(format!("todo-row-{}", blk.id), blk, mobile);
+    if blk.block_type == "divider" {
+        return divider_row(s, row_el, blk, !note.trashed, t, mobile);
+    }
+    let (style, label) = match blk.block_type.as_str() {
+        "h1" | "h2" | "h3" => (ty::h3(mobile), "Heading"),
+        "quote" => (ty::quote(mobile), "Quote"),
+        "code" => (ty::code(mobile), "Code"),
+        _ => (ty::body(mobile), "Text"),
+    };
+    let is_code = blk.block_type == "code";
+    let input = block_input(s, note, blk, style, label, label, t, move |s, id, ev, tx| {
+        if is_code && ev.key == Key::Enter {
+            return false;
+        }
+        if is_code && ev.key == Key::Tab {
+            s.indent_code_text(id, ev.mods.shift, tx);
+            return true;
+        }
+        handle_list_key(s, id, mobile, ev, tx)
+    });
+    let focused = s.focused_block_id.as_deref() == Some(&blk.id);
+    let controls = (!mobile && !note.trashed)
+        .then(|| revealed(row_controls(blk, idx, count, t, false), focused));
+    // No hairline: these read as text between items, not as items.
+    row_el.child(row_body(unbounded(input, style), controls, true, t, mobile))
+}
+
+fn handle_list_key(
+    s: &mut AppState,
+    block_id: &str,
+    mobile: bool,
+    ev: &KeyEvent,
+    tx: &mut rune::Tx,
+) -> bool {
+    match &ev.key {
+        Key::Tab => {
+            s.indent_block(block_id, if ev.mods.shift { -1 } else { 1 });
+            true
+        }
+        Key::Enter if !ev.mods.shift => {
+            s.on_block_enter(block_id, tx);
+            true
+        }
+        Key::Backspace if !ev.mods.cmd && !ev.mods.ctrl && !ev.mods.alt => {
+            s.on_block_backspace(block_id, tx)
+        }
+        _ => match caret_leaves_field(ev, block_id, tx) {
+            Some(delta) if s.focus_adjacent_block(block_id, delta, tx) => true,
+            // Past the first or last item: whatever is drawn there.
+            Some(-1) if mobile => {
+                tx.focus("note-title-input", false);
+                true
+            }
+            Some(-1) => {
+                tx.focus("quick-add-input", false);
+                true
+            }
+            Some(_) if mobile => {
+                tx.focus("quick-add-input", false);
+                true
+            }
+            _ => false,
+        },
+    }
+}
+
+/// A control in its own fixed slot; one that can't act leaves the slot empty.
+fn control_slot(
+    blk: &BlockItem,
+    key: &str,
+    glyph: &'static rune::Icon,
+    label: &'static str,
+    enabled: bool,
+    size: f32,
+    t: Palette,
+    act: fn(&mut AppState, &str),
+) -> El {
+    let id = blk.id.clone();
+    if !enabled {
+        return el().size(size, size).shrink_by(0.0);
+    }
+    icon_button(
+        format!("todo-{key}-{id}"),
+        glyph,
+        label,
+        size,
+        key == "del",
+        t,
+        move |s: &mut AppState| act(s, &id),
+    )
+}
+
+/// `‹ ›` for the item `blk`, shared with the mobile note editor.
+pub fn indent_controls(blk: &BlockItem, size: f32, t: Palette) -> [El; 2] {
+    let is_item = matches!(blk.block_type.as_str(), "todo" | "bullet" | "numbered");
+    [
+        control_slot(
+            blk,
+            "outdent",
+            &icons::CHEVRON_LEFT,
+            "Outdent item",
+            is_item && blk.indent > 0,
+            size,
+            t,
+            |s, id| s.indent_block(id, -1),
+        ),
+        control_slot(
+            blk,
+            "indent",
+            &icons::CHEVRON_RIGHT,
+            "Indent item",
+            is_item && blk.indent < MAX_INDENT,
+            size,
+            t,
+            |s, id| s.indent_block(id, 1),
+        ),
+    ]
+}
+
+/// `‹ › ↑ ↓ ×`.
+fn row_controls(blk: &BlockItem, idx: usize, count: usize, t: Palette, mobile: bool) -> El {
+    let size = metrics(mobile).control;
+    let slot = |key, glyph, label, enabled, act| {
+        control_slot(blk, key, glyph, label, enabled, size, t, act)
+    };
+    row()
+        .center_y()
+        .shrink_by(0.0)
+        .children(indent_controls(blk, size, t))
+        .child(slot("up", &icons::ARROW_UP, "Move item up", idx > 0, |s, id| {
+            s.reorder_todo_delta(id, -1)
+        }))
+        .child(slot(
+            "down",
+            &icons::ARROW_DOWN,
+            "Move item down",
+            idx + 1 < count,
+            |s, id| s.reorder_todo_delta(id, 1),
+        ))
+        .child(slot("del", &icons::CLOSE, "Delete item", true, |s, id| {
+            s.delete_block_by_id(id)
+        }))
+}
+
+fn completed_section(
+    s: &AppState,
+    note: &NoteDetail,
+    items: &[&BlockItem],
+    t: Palette,
+    mobile: bool,
+) -> El {
+    let count = items.len();
+    let m = metrics(mobile);
+    let toggle = row()
+        .key("btn-toggle-completed")
+        .h(if mobile { TOUCH_TARGET } else { 28.0 })
+        .grow(1.0)
+        // Puts the label on the same column as the item text below it.
+        .gap((m.row - m.checkbox) / 2.0)
+        .center_y()
+        .hover_group()
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut AppState| s.completed_expanded = !s.completed_expanded)
+        .child(
+            // Centered on the checkboxes below it; smoothly pivots 90° when toggled.
+            el().key("completed-chevron")
+                .w(m.checkbox)
+                .shrink_by(0.0)
+                .center()
+                .child(
+                    icon(&icons::CHEVRON_RIGHT, 12.0)
+                        .icon_rotation(if s.completed_expanded {
+                            std::f32::consts::FRAC_PI_2
+                        } else {
+                            0.0
+                        })
+                        .rotate_motion(Spring::new(0.20, 0.08))
+                        .color(t.ink_subtle)
+                        .group_color(t.ink),
+                ),
+        )
+        .child(
+            text(format!("Completed ({count})"))
+                .font(ty::SMALL_MEDIUM)
+                .font_features([(*b"tnum", 1)])
+                .color(t.ink_muted)
+                .group_color(t.ink),
+        );
+
+    let mut header = row()
+        .w_full()
+        .gap(if mobile { 12.0 } else { 0.0 })
+        .center_y()
+        .child(toggle);
+    if !note.trashed {
+        header = header
+            .child(ghost_button(
+                "btn-uncheck-all",
+                "Uncheck all",
+                false,
+                t,
+                mobile,
+                |s: &mut AppState| s.uncheck_all(),
+            ))
+            .child(
+                ghost_button(
+                    "btn-clear-completed",
+                    "Clear",
+                    true,
+                    t,
+                    mobile,
+                    |s: &mut AppState| s.clear_completed(),
+                )
+                .label("Clear completed items")
+                // The label, not its hover padding, lines up with the right edge.
+                .mr(if mobile { -8.0 } else { -9.0 }),
+            );
+    }
+
+    let mut section = col()
+        .key("todo-completed-section")
+        .w_full()
+        .pt(space::S3)
+        .child(header);
+    if s.completed_expanded {
+        for (idx, blk) in items.iter().enumerate() {
+            let last = idx + 1 == items.len();
+            section = section.child(completed_row(s, note, blk, last, t, mobile));
+        }
+    }
+    section
+}
+
+fn completed_row(
+    s: &AppState,
+    note: &NoteDetail,
+    blk: &BlockItem,
+    last: bool,
+    t: Palette,
+    mobile: bool,
+) -> El {
+    let shown = blk.content[..resting_text_len(&blk.content, &note.tags)].to_string();
+    let len = shown.len();
+    let label = text(shown)
+        .font(ty::body(mobile))
+        .color(t.ink_subtle)
+        .strike(0, len, Some(t.strike_color()))
+        .wrap()
+        .w_full();
+
+    let size = metrics(mobile).control;
+    let id = blk.id.clone();
+    let delete = icon_button(
+        format!("todo-del-{}", blk.id),
+        &icons::CLOSE,
+        "Delete item",
+        size,
+        true,
+        t,
+        move |s: &mut AppState| s.delete_block_by_id(&id),
+    );
+    let slot = row().center_y().shrink_by(0.0);
+    let controls = match (note.trashed, mobile) {
+        (true, _) => None,
+        (_, false) => Some(revealed(slot.child(delete), false)),
+        // No hover on touch: tapping the row's text shows its delete control.
+        (_, true) if s.active_completed_id.as_deref() == Some(&blk.id) => Some(slot.child(delete)),
+        (_, true) => Some(slot.child(el().size(size, size))),
+    };
+
+    let mut body = row_body(label, controls, last, t, mobile);
+    if mobile && !note.trashed {
+        let id = blk.id.clone();
+        body = body
+            .key(format!("todo-completed-text-{}", blk.id))
+            .on_press(move |s: &mut AppState| {
+                s.active_completed_id =
+                    (s.active_completed_id.as_ref() != Some(&id)).then(|| id.clone());
+            });
+    }
+    list_row(format!("todo-completed-row-{}", blk.id), blk, mobile)
+        .child(checkbox(blk, !note.trashed, t, mobile))
+        .child(body)
+}

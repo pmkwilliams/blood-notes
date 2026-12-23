@@ -1,0 +1,80 @@
+namespace bn_mcp
+
+const VERSION: str = "0.1.0"
+
+/// Blood Notes over MCP: JSON-RPC 2.0 on stdin and stdout, one message per line.
+@derive(cli.Command)
+struct Args {
+    /// Notes database [default: the Blood Notes app's]
+    @cli.Command(value_name: "PATH", env: "BLOOD_NOTES_DB") db: Option<str>
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host } {
+        cli.run_as<Args>("blood-notes-mcp", VERSION) { args => run(args.db) }
+    }
+}
+
+fn run(db: Option<str>) -> u8 needs { bn_core.StoreHost, std.sys.Stdio, std.sys.Env } {
+    let .Some(path) = db_path(db, std.sys.Env.var("HOME") ?? "", std.sys.Env.var("XDG_DATA_HOME") ?? "", std.os.macos()) else {
+        return refuse("no database: pass --db PATH, or set BLOOD_NOTES_DB or HOME")
+    }
+    let made = try {
+        let dir = std.path.parent(path) ?? ""
+        if !dir.is_empty() { std.sys.Fs.make_dir_all(dir)? }
+        ""
+    } catch { std.sys.IoError { kind, .. } => "$kind" }
+    if !made.is_empty() { return refuse("can't create the folder for $path: $made") }
+    let store = try { bn_core.Store.open(path)? } catch { e => return refuse("can't open $path: ${e.message()}") }
+    defer bn_core.Store.close(move store)
+    try { serve(mut store)? } catch { std.sys.IoError { kind, .. } => return refuse("stdio: $kind") }
+    0
+}
+
+fn refuse(why: str) -> u8 needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln("blood-notes-mcp: $why")
+    1
+}
+
+/// The database to open: `given`, or the app's own. An empty variable counts as unset. Keep in step
+/// with `resolve_db_path` in app/src/bridge.rs, or the two would show different notes.
+fn db_path(given: Option<str>, home: str, xdg_data: str, macos: bool) -> Option<str> {
+    if given is .Some(p) && !p.is_empty() { return .Some(p.clone()) }
+    if !macos && !xdg_data.is_empty() { return .Some("$xdg_data/blood-notes/notes.db") }
+    if home.is_empty() { return .None }
+    .Some(if macos { "$home/Library/Application Support/Blood Notes/notes.db" } else { "$home/.local/share/blood-notes/notes.db" })
+}
+
+/// Answer requests until stdin ends or the client stops reading.
+fn serve(mut store: bn_core.Store) needs { bn_core.StoreHost, std.sys.Stdio } fails { std.sys.IoError } {
+    let input = std.bytes.Bytes.new()
+    // Bytes of `input` already searched for a newline, so a long line is scanned once.
+    let seen: u64 = 0
+    loop {
+        let ended = std.sys.Stdio.read_in(mut input)? == 0
+        let start: u64 = 0
+        while seen < input.len() {
+            let end = std.bytes.find_byte(input.view_of(), seen, input.len(), '\n')
+            seen = end
+            if end == input.len() { break }
+            if !answer(mut store, input.view_range(start, end))? { return }
+            start = end + 1
+            seen = start
+        }
+        input.consume(start)
+        seen -= start
+        if ended {
+            let _ = answer(mut store, input.view_of())?
+            return
+        }
+    }
+}
+
+/// Answer one line. `false` once nobody reads our output.
+fn answer(mut store: bn_core.Store, line: [u8]) -> bool needs { bn_core.StoreHost, std.sys.Stdio } fails { std.sys.IoError } {
+    // A line that isn't UTF-8 isn't JSON either; the replacement character makes it a parse error.
+    let msg = std.text.trim(std.text.from_utf8_slice(line) ?? "\u{fffd}")
+    if msg.is_empty() { return true }
+    let .Some(reply) = bn_core.handle_mcp_jsonrpc(mut store, msg, "") else { return true }
+    std.sys.Stdio.write_out_or_broken_pipe("$reply\n")?
+}

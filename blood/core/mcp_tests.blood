@@ -1,0 +1,91 @@
+namespace bn_core
+
+@derive(std.Json)
+priv struct RpcReply { priv result: ToolResult }
+
+/// Call a tool and return its text; an `isError` result comes back prefixed with `error: `.
+priv fn tool(mut s: Store, name: str, args: str) -> str needs { StoreHost } {
+    let reply = handle_mcp_jsonrpc(mut s, "{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{\"name\":\"$name\",\"arguments\":$args}}", "mcp-server") ?? "none"
+    let r = std.json.decode<RpcReply>(reply) catch { std.json.Bad { .. } => return "rpc: $reply" }
+    let body = r.result.content[0].text.clone()
+    if r.result.is_error { "error: $body" } else { body }
+}
+
+test "mcp: handshake, notifications, ping, batches and errors" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let hello = handle_mcp_jsonrpc(mut s, r#"{"jsonrpc":"2.0","id":"a","method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}"#, "") ?? ""
+        assert hello.contains(r#""protocolVersion":"2024-11-05""#) && hello.contains(r#""id":"a""#) && hello.contains(r#""tools":{"#)
+        let newer = handle_mcp_jsonrpc(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2099-01-01"}}"#, "") ?? ""
+        assert newer.contains(r#""protocolVersion":"2025-03-26""#)
+        assert handle_mcp_jsonrpc(mut s, r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#, "") is .None
+        let pong = handle_mcp_jsonrpc(mut s, r#"{"jsonrpc":"2.0","id":2,"method":"ping"}"#, "") ?? ""
+        assert pong.contains(r#""result":{}"#)
+        let batch = handle_mcp_jsonrpc(mut s, r#"[{"jsonrpc":"2.0","id":3,"method":"ping"},{"jsonrpc":"2.0","method":"x"},{"jsonrpc":"2.0","id":4,"method":"ping"}]"#, "") ?? ""
+        assert batch.starts_with("[") && batch.contains(r#""id":3"#) && batch.contains(r#""id":4"#)
+        assert (handle_mcp_jsonrpc(mut s, "{nope", "") ?? "").contains("-32700")
+        assert (handle_mcp_jsonrpc(mut s, r#"{"jsonrpc":"2.0","id":5,"method":"nope"}"#, "") ?? "").contains("-32601")
+        assert tool(mut s, "purge_trash", "{}").contains("-32602")
+        assert tool(mut s, "get_note", "[]").contains("-32602")
+        assert tool(mut s, "get_note", "{}") == "error: id is required"
+        assert tool(mut s, "get_note", r#"{"id":"x"}"#) == "error: note x not found"
+    }
+}
+
+test "mcp: the tool list is valid JSON with exactly the documented tools" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let reply = handle_mcp_jsonrpc(mut s, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#, "") ?? ""
+        let tools = std.json.Cursor.new(reply).field("result")?.field("tools")?
+        let names: Vec<str> = []
+        while tools.next_elem()? is .Some(t) {
+            names.push(t.field("name")?.as_str()?)
+            assert t.field("inputSchema")?.field("type")?.as_str()? == "object" && !t.field("description")?.as_str()?.is_empty()
+        }
+        assert names == ["list_notes", "search_notes", "get_note", "list_tags", "create_note", "create_list", "update_note", "append_blocks", "add_todo_items", "toggle_todo_item", "trash_note"]
+        for n in names { assert !tool(mut s, n, "{}").starts_with("rpc:") }
+    }
+}
+
+test "mcp: all eleven tools, and trash_note only ever trashes" {
+    provide { std.sys.Host } {
+        let s = Store.open_server(":memory:")?
+        defer Store.close(move s)
+        let made = std.json.decode<NoteReply>(tool(mut s, "create_note", r##"{"title":"Plan","markdown":"# Plan\n\nhello #work\n\n- [ ] ship"}"##))?
+        let id = made.note.note.id.clone()
+        assert made.markdown == "# Plan\n\nhello #work\n\n- [ ] ship\n" && made.note.note.tags == ["work"]
+        let list = std.json.decode<NoteReply>(tool(mut s, "create_list", r#"{"title":"Shop","items":["Milk","Oat milk"]}"#))?
+        let shop = list.note.note.id.clone()
+        assert list.note.note.kind == "list" && list.note.note.todo_total == 2
+        assert tool(mut s, "list_notes", r#"{"kind":"list"}"#).contains("Shop")
+        assert tool(mut s, "list_tags", "{}") == r#"[{"tag":"work","count":1}]"#
+        assert tool(mut s, "search_notes", r#"{"query":"oat"}"#).contains("Shop")
+        assert tool(mut s, "get_note", "{\"id\":\"$shop\"}").contains("- [ ] Milk")
+        assert tool(mut s, "append_blocks", "{\"id\":\"$id\",\"markdown\":\"## Later\"}").contains("## Later")
+        assert tool(mut s, "add_todo_items", "{\"id\":\"$shop\",\"items\":[\"Eggs\"]}").contains("- [ ] Eggs")
+
+        // The whole text beats a part; a part that fits two items is refused.
+        assert tool(mut s, "toggle_todo_item", "{\"note_id\":\"$shop\",\"match\":\"MILK\"}").contains("\"content\":\"Milk\"")
+        assert tool(mut s, "toggle_todo_item", "{\"note_id\":\"$shop\",\"match\":\"mil\"}").starts_with("error: \"mil\" matches several")
+        let egg = s.get_note(shop)?.blocks[2].id.clone()
+        assert tool(mut s, "toggle_todo_item", "{\"block_id\":\"$egg\",\"checked\":true}").contains("\"checked\":true")
+
+        let up = std.json.decode<NoteReply>(tool(mut s, "update_note", "{\"id\":\"$id\",\"title\":\"Plan B\",\"pinned\":true,\"markdown\":\"hello #work\"}"))?
+        assert up.markdown == "# Plan B\n\nhello #work\n" && up.note.note.pinned && up.note.blocks[0].id == made.note.blocks[0].id
+
+        assert tool(mut s, "trash_note", "{\"id\":\"$id\"}").contains("\"trashed\":true")
+        assert tool(mut s, "trash_note", "{\"id\":\"$id\"}").contains("\"trashed\":true")
+        let kept = s.get_note(id)?
+        assert kept.note.trashed && contents(kept.blocks) == ["hello #work"]
+        assert tool(mut s, "list_notes", r#"{"trashed":true}"#).contains("Plan B")
+        assert !tool(mut s, "update_note", "{\"id\":\"$id\",\"trashed\":false}").contains("\"trashed\":true")
+
+        // On a server the edits are sequenced at once, under the name they were made with.
+        assert s.server_seq()? > 0 && s.sync_prepare_push()?.ops.is_empty()
+        let pulled = s.server_apply_sync("phone", 0, [])?
+        assert !pulled.changed && pulled.payload.ops.len() == 8
+        for op in pulled.payload.ops { assert op.device_id == "mcp-server" && op.seq > 0 }
+    }
+}

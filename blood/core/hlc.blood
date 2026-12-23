@@ -1,0 +1,93 @@
+namespace bn_core
+
+// `<ms, 13 digits>-<counter, 4 digits>-<device, 8 characters>`, compared as text.
+
+priv const MAX_MS: i64 = 9_999_999_999_999
+priv const MAX_COUNTER: i64 = 9999
+
+/// A hybrid logical clock: the last timestamp this device issued or saw.
+@derive(std.Eq, std.Show)
+pub struct Hlc {
+    pub ms: i64
+    pub counter: i64
+    pub device: str
+}
+
+/// A clock for `device_id` that hasn't ticked yet.
+pub fn Hlc.new(device_id: str) -> Hlc { Hlc { ms: 0, counter: 0, device: hlc_device(device_id) } }
+
+/// The 8-character form of a device id: itself when it is 8 of `[0-9A-Za-z]`, else a hash, so ids
+/// that share a prefix stay apart.
+pub fn hlc_device(device_id: str) -> str {
+    let plain = device_id.len() == 8
+    let h: u64 = 14695981039346656037
+    for c in bytes_of(device_id) {
+        if digit_value(c) is .None { plain = false }
+        h = (h ^ c.to_u64()).wrapping_mul(1099511628211)
+    }
+    if plain { return device_id.clone() }
+    let folded = (h ^ (h >> 32)) & 0xffffffff
+    std.text.fmt_hex_u64(folded, 8)
+}
+
+priv fn push_padded(mut out: str, n: i64, width: u64) {
+    let digits = "$n"
+    out.push(std.text.repeat("0", width - digits.len()))
+    out.push(digits)
+}
+
+pub fn Hlc.to_text(h: Hlc) -> str {
+    let out: str = ""
+    push_padded(mut out, h.ms, 13)
+    out.push("-")
+    push_padded(mut out, h.counter, 4)
+    out.push("-")
+    out.push(h.device)
+    out
+}
+
+priv fn all_digits(s: view str) -> bool {
+    for c in bytes_of(s) { if c < '0' || c > '9' { return false } }
+    true
+}
+
+pub fn Hlc.parse(text: str) -> Option<Hlc> {
+    if text.len() != 27 || text.byte(13) != '-' || text.byte(18) != '-' { return .None }
+    for c in bytes_of(text) { if c <= ' ' || c > '~' { return .None } }
+    let ms: view str = text[0..13]
+    let counter: view str = text[14..18]
+    if !all_digits(ms) || !all_digits(counter) { return .None }
+    .Some(Hlc {
+        ms: std.num.parse_i64(ms) ?? 0
+        counter: std.num.parse_i64(counter) ?? 0
+        device: cut(text, 19, text.len())
+    })
+}
+
+/// Move past everything issued or seen so far and return the new timestamp.
+pub fn Hlc.tick(mut h: Hlc, now_ms: i64) -> str {
+    if now_ms > h.ms && now_ms <= MAX_MS {
+        h.ms = now_ms
+        h.counter = 0
+    } else if h.counter < MAX_COUNTER {
+        h.counter += 1
+    } else if h.ms < MAX_MS {
+        h.ms += 1
+        h.counter = 0
+    }
+    h.to_text()
+}
+
+/// Take a remote timestamp into account, so the next `tick` is later than it. A malformed one is
+/// ignored.
+pub fn Hlc.observe(mut h: Hlc, remote_hlc: str, now_ms: i64) {
+    if now_ms > h.ms && now_ms <= MAX_MS {
+        h.ms = now_ms
+        h.counter = 0
+    }
+    let .Some(r) = Hlc.parse(remote_hlc) else { return }
+    if r.ms > h.ms || (r.ms == h.ms && r.counter > h.counter) {
+        h.ms = r.ms
+        h.counter = r.counter
+    }
+}

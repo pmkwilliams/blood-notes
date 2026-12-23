@@ -1,0 +1,17 @@
+.blood/
+target/
+app/target/
+dist/
+*.so
+*.dylib
+*.a
+*.apk
+*.dmg
+*.icns
+*.db
+*.db-wal
+*.db-shm
+blood-notes-mcp
+blood-notes-server
+/tmp/
+.DS_Store

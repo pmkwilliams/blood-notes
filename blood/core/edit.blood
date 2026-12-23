@@ -1,0 +1,488 @@
+namespace bn_core
+
+/// The blocks a new note starts with, before they have ids or positions.
+pub struct NewNote {
+    pub title: str
+    pub kind: str = "note"
+    pub pinned: bool = false
+    pub blocks: Vec<NewBlock> = []
+}
+
+/// A block to create. An empty `id` or `position` is chosen for it.
+pub struct NewBlock {
+    pub id: str = ""
+    pub position: str = ""
+    pub block_type: str
+    pub content: str
+    pub checked: bool = false
+    pub indent: i64 = 0
+    pub props_json: str = ""
+}
+
+/// Changes to a note's metadata; `None` leaves a field alone.
+pub struct NotePatch {
+    pub title: Option<str> = .None
+    pub pinned: Option<bool> = .None
+    pub trashed: Option<bool> = .None
+    pub kind: Option<str> = .None
+}
+
+/// `upsert_block`'s input; `None` keeps an existing block's value.
+pub struct BlockPatch {
+    pub note_id: str
+    pub id: str = ""
+    pub position: str = ""
+    pub block_type: str
+    pub content: str
+    pub checked: Option<bool> = .None
+    pub indent: Option<i64> = .None
+    pub props_json: Option<str> = .None
+}
+
+priv fn need_kind(kind: str) fails { StoreError } {
+    if !is_note_kind(kind) { fail invalid("kind must be \"note\" or \"list\", not \"$kind\"") }
+}
+
+priv fn need_block_type(block_type: str) fails { StoreError } {
+    if block_type.is_empty() { fail invalid("block_type is required") }
+}
+
+priv fn need_props(props: str) fails { StoreError } {
+    if props.is_empty() { return }
+    let kind = std.json.Doc.parse(props) catch { std.json.Bad { .. } => fail invalid("props_json is not JSON") }
+    if !kind.root().is_object() { fail invalid("props_json must be a JSON object") }
+}
+
+/// A position for a block between `lo` and `hi`; `None` when they leave no room between them.
+priv fn place_between(lo: Option<str>, hi: Option<str>) -> Option<str> needs { std.sys.Random } fails { StoreError } {
+    let noise = random_word()?
+    (try position_in_with(lo, hi, noise)).ok()
+}
+
+/// A position before index `at` of `blocks`. Equal or foreign neighbours leave no room between
+/// them, so then the whole note is numbered afresh first.
+priv fn place_at(mut s: Store, mut blocks: Vec<Block>, at: u64) -> str needs { StoreHost } fails { StoreError } {
+    for attempt in 0..2 {
+        let lo: Option<str> = if at == 0 { .None } else { .Some(blocks[at - 1].position.clone()) }
+        let hi: Option<str> = if at >= blocks.len() { .None } else { .Some(blocks[at].position.clone()) }
+        if place_between(lo, hi)? is .Some(p) { return p.clone() }
+        if attempt == 0 {
+            let next = pos_first()
+            for i in 0..blocks.len() {
+                let b = blocks[i].clone()
+                b.position = next.clone()
+                blocks[i] = save_block(mut s, move b)?
+                next = pos_after(next) ?? next.clone()
+            }
+        }
+    }
+    fail invalid("no position is free")
+}
+
+priv fn append_blocks_in(mut s: Store, note_id: str, items: Vec<NewBlock>) -> Vec<Block> needs { StoreHost } fails { StoreError } {
+    let out: Vec<Block> = []
+    let existing = live_blocks(mut s, note_id)?
+    for item in items {
+        need_block_type(item.block_type)?
+        need_props(item.props_json)?
+        let position = item.position.clone()
+        if position.is_empty() {
+            let end = existing.len()
+            position = place_at(mut s, mut existing, end)?
+        } else if !is_position(position) {
+            fail invalid("position \"$position\" is not a fractional index")
+        }
+        let id = item.id.clone()
+        if id.is_empty() {
+            id = new_id(s.now)?
+        } else if find_block(mut s, id)? is .Some(_) {
+            fail invalid("block $id already exists")
+        }
+        let b = save_block(mut s, Block {
+            id, note_id: note_id.clone(), position, block_type: item.block_type.clone(), content: item.content.clone()
+            checked: item.checked, indent: clamp_indent(item.indent), deleted: false, hlc: "", updated_at: 0
+            props_json: item.props_json.clone()
+        })?
+        existing.push(b.clone())
+        existing.sort_by { (x: Block, y: Block) -> Ordering => x.position.cmp(y.position) }
+        out.push(b)
+    }
+    out
+}
+
+pub fn Store.create_note(mut s: Store, new: NewNote) -> NoteDetail needs { StoreHost } fails { StoreError } {
+    need_kind(new.kind)?
+    write(mut s, |mut s: Store| -> NoteDetail {
+        let id = new_id(s.now)?
+        save_note(mut s, NotePayload {
+            id: id.clone(), kind: new.kind.clone(), title: new.title.clone(), pinned: new.pinned, trashed: false
+            created_at: s.now, updated_at: s.now, hlc: "", purged: false
+        })?
+        let _ = append_blocks_in(mut s, id, new.blocks)?
+        refresh_note(mut s, id)?
+        read_detail(mut s, id)?
+    })?
+}
+
+/// Create a note from Markdown. A leading level-1 heading equal to the title is the title.
+pub fn Store.create_from_markdown(mut s: Store, title: str, kind: str, pinned: bool, md_text: str) -> NoteDetail needs { StoreHost } fails { StoreError } {
+    s.create_note(NewNote { title: title.clone(), kind: kind.clone(), pinned, blocks: drafts_to_new(body_drafts(title, md_text)) })?
+}
+
+/// Append the blocks of `md_text` to a note, and return just those.
+pub fn Store.append_markdown(mut s: Store, note_id: str, md_text: str) -> Vec<Block> needs { StoreHost } fails { StoreError } {
+    s.append_blocks(note_id, drafts_to_new(parse_markdown(md_text)))?
+}
+
+pub fn Store.append_blocks(mut s: Store, note_id: str, blocks: Vec<NewBlock>) -> Vec<Block> needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> Vec<Block> {
+        let _ = need_note(mut s, note_id)?
+        let made = append_blocks_in(mut s, note_id, blocks)?
+        refresh_note(mut s, note_id)?
+        made
+    })?
+}
+
+/// Append one unchecked to-do per item; blank items are skipped.
+pub fn Store.add_todo_items(mut s: Store, note_id: str, items: Vec<str>) -> Vec<Block> needs { StoreHost } fails { StoreError } {
+    s.append_blocks(note_id, todo_blocks(items))?
+}
+
+pub fn todo_blocks(items: Vec<str>) -> Vec<NewBlock> {
+    let out: Vec<NewBlock> = []
+    for item in items {
+        let content = std.text.trim(item)
+        if !content.is_empty() { out.push(NewBlock { block_type: "todo", content }) }
+    }
+    out
+}
+
+priv fn drafts_to_new(drafts: Vec<Draft>) -> Vec<NewBlock> {
+    [NewBlock {
+        block_type: d.block_type.clone(), content: d.content.clone(), checked: d.checked, indent: d.indent
+        props_json: d.props_json.clone()
+    } for d in drafts]
+}
+
+/// `export_markdown` puts the title first; reading that back must not make it a block.
+priv fn body_drafts(title: str, md_text: str) -> Vec<Draft> {
+    let drafts = parse_markdown(md_text)
+    if !title.is_empty() && drafts.len() > 0 && drafts[0].block_type == "h1" && drafts[0].content == title.replace("\n", " ") {
+        return drafts.slice(1, drafts.len())
+    }
+    drafts
+}
+
+/// Change a note's metadata. Pinning and trashing don't count as edits for `updated_at`.
+pub fn Store.update_note_meta(mut s: Store, id: str, patch: NotePatch) -> NoteSummary needs { StoreHost } fails { StoreError } {
+    if patch.kind is .Some(k) { need_kind(k)? }
+    write(mut s, |mut s: Store| -> NoteSummary {
+        let old = need_note(mut s, id)?
+        let n = old.clone()
+        if patch.title is .Some(t) { n.title = t.clone() }
+        if patch.kind is .Some(k) { n.kind = k.clone() }
+        if patch.pinned is .Some(p) { n.pinned = p }
+        if patch.trashed is .Some(t) { n.trashed = t }
+        if n.title != old.title || n.kind != old.kind { n.updated_at = s.now }
+        if n != old {
+            save_note(mut s, move n)?
+            refresh_note(mut s, id)?
+        }
+        read_summary(mut s, id)?
+    })?
+}
+
+/// Create a block, or replace the text and type of an existing one (reviving it if deleted).
+/// A write that changes nothing logs nothing.
+pub fn Store.upsert_block(mut s: Store, patch: BlockPatch) -> Block needs { StoreHost } fails { StoreError } {
+    need_block_type(patch.block_type)?
+    if patch.props_json is .Some(p) { need_props(p)? }
+    if !patch.position.is_empty() && !is_position(patch.position) {
+        fail invalid("position \"${patch.position}\" is not a fractional index")
+    }
+    write(mut s, |mut s: Store| -> Block {
+        let _ = need_note(mut s, patch.note_id)?
+        let found: Option<Block> = if patch.id.is_empty() { .None } else { find_block(mut s, patch.id)? }
+        let done = if found is .Some(old) {
+            if old.note_id != patch.note_id { fail invalid("block ${patch.id} belongs to another note") }
+            let b = old.clone()
+            b.block_type = patch.block_type.clone()
+            b.content = patch.content.clone()
+            b.deleted = false
+            if !patch.position.is_empty() { b.position = patch.position.clone() }
+            if patch.checked is .Some(c) { b.checked = c }
+            if patch.indent is .Some(i) { b.indent = clamp_indent(i) }
+            if patch.props_json is .Some(p) { b.props_json = p.clone() }
+            if b == old { return b }
+            save_block(mut s, move b)?
+        } else {
+            let made = append_blocks_in(mut s, patch.note_id, [NewBlock {
+                id: patch.id.clone(), position: patch.position.clone(), block_type: patch.block_type.clone()
+                content: patch.content.clone(), checked: patch.checked ?? false, indent: patch.indent ?? 0
+                props_json: patch.props_json.clone() ?? ""
+            }])?
+            made[0].clone()
+        }
+        refresh_note(mut s, patch.note_id)?
+        done
+    })?
+}
+
+/// Tombstone a block, so the deletion syncs.
+pub fn Store.delete_block(mut s: Store, id: str) -> Block needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> Block {
+        let b = need_block(mut s, id)?
+        b.deleted = true
+        let gone = save_block(mut s, move b)?
+        refresh_note(mut s, gone.note_id)?
+        gone
+    })?
+}
+
+/// Move a block to just after `after_id`, or just before `before_id`; to the end with neither.
+pub fn Store.reorder_block(mut s: Store, id: str, after_id: Option<str>, before_id: Option<str>) -> Block needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> Block { move_block(mut s, id, after_id, before_id)? })?
+}
+
+priv fn block_index(blocks: Vec<Block>, id: str) -> u64 fails { StoreError } {
+    for i in 0..blocks.len() { if blocks[i].id == id { return i } }
+    fail missing("block $id in this note")
+}
+
+priv fn move_block(mut s: Store, id: str, after_id: Option<str>, before_id: Option<str>) -> Block needs { StoreHost } fails { StoreError } {
+    let b = need_block(mut s, id)?
+    let others = live_blocks(mut s, b.note_id)?
+    others.retain { x => x.id != id }
+    let at = others.len()
+    if after_id is .Some(a) {
+        at = block_index(others, a)? + 1
+    } else if before_id is .Some(z) {
+        at = block_index(others, z)?
+    }
+    b.position = place_at(mut s, mut others, at)?
+    let moved = save_block(mut s, move b)?
+    refresh_note(mut s, moved.note_id)?
+    moved
+}
+
+/// Flip a to-do, or set it when `checked` is given.
+pub fn Store.toggle_todo(mut s: Store, id: str, checked: Option<bool>) -> Block needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> Block {
+        let b = need_block(mut s, id)?
+        if b.block_type != "todo" { fail invalid("block $id is not a to-do") }
+        let want = checked ?? !b.checked
+        if want == b.checked { return b }
+        b.checked = want
+        let done = save_block(mut s, move b)?
+        refresh_note(mut s, done.note_id)?
+        done
+    })?
+}
+
+/// Tombstone the checked to-dos of a note; returns how many.
+pub fn Store.clear_completed(mut s: Store, note_id: str) -> i64 needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> i64 {
+        let _ = need_note(mut s, note_id)?
+        let count: i64 = 0
+        for b in live_blocks(mut s, note_id)? {
+            if b.block_type != "todo" || !b.checked { continue }
+            let gone = b.clone()
+            gone.deleted = true
+            let _ = save_block(mut s, move gone)?
+            count += 1
+        }
+        refresh_note(mut s, note_id)?
+        count
+    })?
+}
+
+/// Uncheck every to-do of a note, to reuse the list; returns how many changed.
+pub fn Store.uncheck_all(mut s: Store, note_id: str) -> i64 needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> i64 {
+        let _ = need_note(mut s, note_id)?
+        let count: i64 = 0
+        for b in live_blocks(mut s, note_id)? {
+            if b.block_type != "todo" || !b.checked { continue }
+            let open = b.clone()
+            open.checked = false
+            let _ = save_block(mut s, move open)?
+            count += 1
+        }
+        refresh_note(mut s, note_id)?
+        count
+    })?
+}
+
+/// Make a note's blocks match `md_text`. Blocks that didn't change keep their ids and log
+/// nothing, so a full rewrite by an assistant merges with an edit made elsewhere meanwhile.
+pub fn Store.replace_note_blocks(mut s: Store, note_id: str, md_text: str) -> NoteDetail needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> NoteDetail {
+        let note = need_note(mut s, note_id)?
+        let old = live_blocks(mut s, note_id)?
+        let drafts = body_drafts(note.title, md_text)
+        let kept = match_blocks(old, drafts)
+        let positions = plan_positions(old, kept)?
+        let used: Set<u64> = Set.new()
+        for i in 0..drafts.len() {
+            let d: view Draft = drafts[i]
+            let b = Block {
+                id: "", note_id: note_id.clone(), position: positions[i].clone(), block_type: d.block_type.clone()
+                content: d.content.clone(), checked: d.checked, indent: d.indent, deleted: false, hlc: ""
+                updated_at: 0, props_json: d.props_json.clone()
+            }
+            if kept[i] is .Some(at) {
+                let _ = used.insert(at)
+                let was: view Block = old[at]
+                b.id = was.id.clone()
+                b.hlc = was.hlc.clone()
+                b.updated_at = was.updated_at
+                if b == was { continue }
+            } else {
+                b.id = new_id(s.now)?
+            }
+            let _ = save_block(mut s, move b)?
+        }
+        for i in 0..old.len() {
+            if used.contains(i) { continue }
+            let gone = old[i].clone()
+            gone.deleted = true
+            let _ = save_block(mut s, move gone)?
+        }
+        refresh_note(mut s, note_id)?
+        read_detail(mut s, note_id)?
+    })?
+}
+
+priv fn same_text(b: Block, d: Draft) -> bool { b.block_type == d.block_type && b.content == d.content }
+
+/// For each draft, the old block it continues: the longest common run of equal text, then, in the
+/// gaps, blocks of the same type in order (an edited line). Indexes only ever increase.
+priv fn match_blocks(old: Vec<Block>, drafts: Vec<Draft>) -> Vec<Option<u64>> {
+    let n = drafts.len()
+    let out: Vec<Option<u64>> = []
+    for _ in 0..n { out.push(.None) }
+    let head: u64 = 0
+    while head < n && head < old.len() && same_text(old[head], drafts[head]) {
+        out[head] = .Some(head)
+        head += 1
+    }
+    let tail: u64 = 0
+    while head + tail < n && head + tail < old.len() && same_text(old[old.len() - 1 - tail], drafts[n - 1 - tail]) {
+        out[n - 1 - tail] = .Some(old.len() - 1 - tail)
+        tail += 1
+    }
+    let rows = old.len() - head - tail
+    let cols = n - head - tail
+    // Past this size, only the shared head and tail and the pairing below apply.
+    if rows > 0 && cols > 0 && rows * cols <= 4_000_000 {
+        let width = cols + 1
+        let best: Vec<u32> = []
+        for _ in 0..(rows + 1) * width { best.push(0) }
+        for r in 1..=rows {
+            let i = rows - r
+            for c in 1..=cols {
+                let j = cols - c
+                best[i * width + j] = if same_text(old[head + i], drafts[head + j]) {
+                    best[(i + 1) * width + j + 1] + 1
+                } else {
+                    std.num.max(best[(i + 1) * width + j], best[i * width + j + 1])
+                }
+            }
+        }
+        let i: u64 = 0
+        let j: u64 = 0
+        while i < rows && j < cols {
+            if same_text(old[head + i], drafts[head + j]) {
+                out[head + j] = .Some(head + i)
+                i += 1
+                j += 1
+            } else if best[(i + 1) * width + j] >= best[i * width + j + 1] {
+                i += 1
+            } else {
+                j += 1
+            }
+        }
+    }
+    let from: u64 = 0
+    for j in 0..n {
+        if out[j] is .Some(at) { from = at + 1; continue }
+        let until = old.len()
+        for k in j + 1..n { if out[k] is .Some(at) { until = at; break } }
+        for i in from..until {
+            if old[i].block_type == drafts[j].block_type {
+                out[j] = .Some(i)
+                from = i + 1
+                break
+            }
+        }
+    }
+    out
+}
+
+/// A position for each draft: kept blocks stay where they are and new ones go between them. When
+/// the kept ones aren't strictly increasing, everything is numbered afresh.
+priv fn plan_positions(old: Vec<Block>, kept: Vec<Option<u64>>) -> Vec<str> needs { std.sys.Random } fails { StoreError } {
+    let out: Vec<str> = []
+    let last: Option<str> = .None
+    let fits = true
+    for j in 0..kept.len() {
+        if kept[j] is .Some(at) {
+            let here: view str = old[at].position
+            if !is_position(here) || (last is .Some(l) && here <= l) { fits = false; break }
+            last = .Some(old[at].position.clone())
+            out.push(old[at].position.clone())
+            continue
+        }
+        let next: Option<str> = .None
+        for k in j + 1..kept.len() { if kept[k] is .Some(at) { next = .Some(old[at].position.clone()); break } }
+        let .Some(p) = place_between(last, next)? else { fits = false; break }
+        last = .Some(p.clone())
+        out.push(p.clone())
+    }
+    if fits { return out }
+    let fresh: Vec<str> = []
+    let next = pos_first()
+    for _ in 0..kept.len() {
+        fresh.push(next.clone())
+        next = pos_after(next) ?? next.clone()
+    }
+    fresh
+}
+
+/// Permanently empty trashed notes: one, or all of them with an empty `id`. The text is erased
+/// here and, once synced, everywhere; an empty marker stays so no late edit revives the note.
+pub fn Store.purge_trash(mut s: Store, id: str) -> i64 needs { StoreHost } fails { StoreError } {
+    write(mut s, |mut s: Store| -> i64 {
+        let ids: Vec<str> = []
+        if id.is_empty() {
+            let rows = query(mut s, "SELECT id FROM notes WHERE trashed = 1 AND purged = 0", [])?
+            for i in 0..rows.len() { ids.push(text_at(rows, i, 0)) }
+        } else {
+            if !need_note(mut s, id)?.trashed { fail invalid("note $id is not in Trash") }
+            ids.push(id.clone())
+        }
+        for gone in ids {
+            erase_note(mut s, gone)?
+            let mark = purged_mark(gone, s.now)
+            save_note(mut s, move mark)?
+        }
+        ids.len().to_i64()
+    })?
+}
+
+/// What is left of a purged note.
+priv fn purged_mark(id: str, now: i64) -> NotePayload {
+    NotePayload {
+        id: id.clone(), kind: "note", title: "", pinned: false, trashed: true, created_at: now, updated_at: now
+        hlc: "", purged: true
+    }
+}
+
+/// Delete a note's text: its blocks, tags, derived fields, and every logged snapshot of them.
+priv fn erase_note(mut s: Store, id: str) needs { std.sys.Fs } fails { StoreError } {
+    run(mut s, "DELETE FROM sync_ops WHERE entity_type = 'block' AND entity_id IN (SELECT id FROM blocks WHERE note_id = ?)", [text(id)])?
+    run(mut s, "DELETE FROM sync_ops WHERE entity_type = 'note' AND entity_id = ?", [text(id)])?
+    run(mut s, "DELETE FROM blocks WHERE note_id = ?", [text(id)])?
+    run(mut s, "DELETE FROM note_tags WHERE note_id = ?", [text(id)])?
+    run(mut s, "UPDATE notes SET tags_json = '[]', preview = '', todo_total = 0, todo_done = 0 WHERE id = ?", [text(id)])?
+}

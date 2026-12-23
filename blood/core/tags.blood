@@ -1,0 +1,104 @@
+namespace bn_core
+
+priv const HASH: std.text.Char = '#'
+priv const SPACE: std.text.Char = ' '
+priv const WORD: std.text.Char = 'x'
+priv const TICK: u8 = '`'
+
+priv fn is_tag_char(c: std.text.Char) -> bool {
+    c == '-' || c == '_' || std.text.is_alphanumeric(c)
+}
+
+/// Whether a `#` after `before` can open a tag. A word character, `/`, `&`, `=` or another `#`
+/// means it is part of a URL, an entity or a heading marker.
+priv fn opens_tag(before: std.text.Char) -> bool {
+    !(is_tag_char(before) || before == '/' || before == '&' || before == '=' || before == '#' ||
+        before == '?' || before == '.' || before == '%' || before == '\\')
+}
+
+/// The end of the code span whose opening run of backticks starts at `at`, or just past the run
+/// when nothing closes it.
+priv fn skip_code_span(text: str, at: u64) -> u64 {
+    let n = text.len()
+    let open = at
+    while open < n && text.byte(open) == TICK { open += 1 }
+    let want = open - at
+    let i = open
+    while i < n {
+        if text.byte(i) != TICK { i += 1; continue }
+        let close = i
+        while close < n && text.byte(close) == TICK { close += 1 }
+        if close - i == want { return close }
+        i = close
+    }
+    open
+}
+
+/// The end of the run of non-space bytes at `at`.
+priv fn word_end(text: str, at: u64) -> u64 {
+    let i = at
+    while i < text.len() && text.byte(i) > ' ' { i += 1 }
+    i
+}
+
+/// Add the tags of one line of inline Markdown to `out`, lowercased.
+priv fn scan_tags(text: str, mut out: Vec<str>) {
+    let n = text.len()
+    let at: u64 = 0
+    let before = SPACE
+    while at < n {
+        let b = text.byte(at)
+        if b == TICK {
+            at = skip_code_span(text, at)
+            before = SPACE
+            continue
+        }
+        // A bare URL runs to the next space; nothing in it is a tag.
+        if b == ':' && std.text.matches_at(text, at, "://") {
+            at = word_end(text, at)
+            before = SPACE
+            continue
+        }
+        // `[label](#anchor)`
+        if b == ']' && std.text.matches_at(text, at, "](") {
+            while at < n && text.byte(at) != ')' && text.byte(at) > ' ' { at += 1 }
+            before = SPACE
+            continue
+        }
+        let d = std.text.decode_char(text, at)
+        if d.c != HASH || !opens_tag(before) {
+            before = d.c
+            at += d.len
+            continue
+        }
+        let start = at + d.len
+        let end = start
+        let has_letter = false
+        while end < n {
+            let t = std.text.decode_char(text, end)
+            if !is_tag_char(t.c) { break }
+            if !(t.c >= '0' && t.c <= '9') && t.c != '-' && t.c != '_' { has_letter = true }
+            end += t.len
+        }
+        // `#1` and `#2024` are numbers, not tags.
+        if has_letter { out.push(std.text.lower(cut(text, start, end))) }
+        before = if end > start { WORD } else { HASH }
+        at = end
+    }
+}
+
+/// The `#tag`s of a note: lowercased, sorted, each once. Code blocks, inline code, URLs and
+/// deleted blocks don't count.
+pub fn extract_tags(title: str, blocks: Vec<Block>) -> Vec<str> {
+    let found: Vec<str> = []
+    scan_tags(title, mut found)
+    for b in blocks {
+        if !b.deleted && b.block_type != "code" { scan_tags(b.content, mut found) }
+    }
+    found.sort()
+    let out: Vec<str> = []
+    for t in found {
+        if out.is_empty() || out[out.len() - 1] != t { out.push(t.clone()) }
+    }
+    out
+}

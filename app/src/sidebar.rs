@@ -1,0 +1,881 @@
+//! Left rail (desktop 272px) & full-screen note list (mobile < 720px).
+//!
+//! Two quiet rows of chrome, then notes. Text starts on one gutter and icon glyphs, timestamps
+//! and counts end on another, so the rail holds together without boxes.
+
+use crate::bridge::{NoteSummary, SearchHit, format_relative_time};
+use crate::icons;
+use crate::state::{AppState, FilterMode, resting_text_len};
+use crate::sync_worker::SyncStatus;
+use crate::theme::{
+    HEADER_HEIGHT, HEADER_HEIGHT_MOBILE, MOBILE_GUTTER, Palette, SIDEBAR_WIDTH, TOUCH_TARGET,
+    radius, space, ty,
+};
+use crate::ui::{
+    brand_mark, chrome_button, danger_button, ghost_button, list_progress, popover_surface,
+    press_down, press_up, selection_tick, sync_dot,
+};
+use rune::{
+    Align, Color, Current, Cursor, El, Key, KeyEvent, ScrollSpec, Side, Spring, col, el, icon,
+    row, text, text_input,
+};
+
+/// Left and right edge of anything with a fill: rows, chips, the search field.
+fn gutter(mobile: bool) -> f32 {
+    if mobile { MOBILE_GUTTER } else { 12.0 }
+}
+
+/// Space between a fill's edge and its text. Mobile rows are flat, so text sits on the gutter.
+fn inset(mobile: bool) -> f32 {
+    if mobile { 0.0 } else { 10.0 }
+}
+
+/// Right padding that ends an icon button's glyph, not its target, on the text's right edge.
+fn icon_gutter(mobile: bool) -> f32 {
+    if mobile { 4.0 } else { 16.0 }
+}
+
+pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool) -> El {
+    let mut rail = col()
+        .key("sidebar-rail")
+        .h_full()
+        .fill(if mobile { t.canvas } else { t.sidebar })
+        .min_h(0.0);
+
+    if mobile {
+        rail = rail.w_full();
+    } else {
+        rail = rail
+            .w(SIDEBAR_WIDTH)
+            .shrink_by(0.0)
+            .border_sides([0.0, 1.0, 0.0, 0.0], t.border);
+    }
+
+    rail = rail.child(header_row(t, mobile));
+    if mobile && s.mobile_search_visible() {
+        rail = rail.child(mobile_search_bar(s, t));
+    }
+    rail.child(filter_strip(s, t, mobile))
+        .children(active_filters(s, t, mobile))
+        .child(note_list_scroll(s, t, mobile))
+        .child(if mobile {
+            mobile_bottom_bar(s, t)
+        } else {
+            desktop_footer(s, t)
+        })
+}
+
+fn header_row(t: Palette, mobile: bool) -> El {
+    let brand = row()
+        .gap(6.0)
+        .center_y()
+        .child(brand_mark(if mobile { 10.0 } else { 9.0 }, t))
+        .child(text("Blood Notes").font(ty::brand(mobile)).color(t.ink));
+
+    let header = row()
+        .key("sidebar-header")
+        .w_full()
+        .h(if mobile {
+            HEADER_HEIGHT_MOBILE
+        } else {
+            HEADER_HEIGHT
+        })
+        .shrink_by(0.0)
+        .pl(gutter(mobile) + inset(mobile))
+        .pr(icon_gutter(mobile))
+        .justify_between()
+        .center_y()
+        .child(brand);
+
+    if mobile {
+        return header.child(chrome_button(
+            "btn-mobile-search-toggle",
+            &icons::SEARCH,
+            "Search notes",
+            true,
+            t,
+            |s: &mut AppState, tx: &mut rune::Tx| s.toggle_mobile_search(tx),
+        ));
+    }
+    header.border_sides([0.0, 0.0, 1.0, 0.0], t.border).child(
+        row()
+            .gap(2.0)
+            .center_y()
+            .child(chrome_button(
+                "sidebar-search-trigger",
+                &icons::SEARCH,
+                "Search notes (⌘K)",
+                false,
+                t,
+                |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
+            ))
+            .child(chrome_button(
+                "btn-new-note",
+                &icons::NOTE_PLUS,
+                "New note (⌘N)",
+                false,
+                t,
+                |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
+            ))
+            .child(chrome_button(
+                "btn-new-list",
+                &icons::LIST_PLUS,
+                "New list (⌘⇧L)",
+                false,
+                t,
+                |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("list", Some(tx)),
+            ))
+            .child(chrome_button(
+                "sidebar-collapse-btn",
+                &icons::SIDEBAR,
+                "Hide sidebar (⌘\\)",
+                false,
+                t,
+                |s: &mut AppState| s.toggle_sidebar(),
+            )),
+    )
+}
+
+/// The inline search field, up while it is in use. Desktop searches in the `⌘K` palette.
+fn mobile_search_bar(s: &AppState, t: Palette) -> El {
+    el().w_full().px(gutter(true)).shrink_by(0.0).child(
+        row()
+            .key("mobile-search-bar")
+            .w_full()
+            .h(TOUCH_TARGET)
+            .center_y()
+            .radius(radius::LG)
+            .continuous_corners()
+            .fill(t.surface)
+            .focus_within_ring(1.0, -1.0, t.ink_subtle)
+            .child(
+                text_input(&s.mobile_search_edit, ty::body(true))
+                    .key("mobile-search-input")
+                    .label("Search notes and tags")
+                    .align_y(Align::Center)
+                    .placeholder("Search notes & #tags...", t.ink_subtle)
+                    .color(t.ink)
+                    .caret(t.accent_red, t.selection_bg)
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .h(TOUCH_TARGET)
+                    .pl(12.0)
+                    .on_edit(|s: &mut AppState| &mut s.mobile_search_edit)
+                    .on_input_change(|s: &mut AppState, _| s.refresh_lists())
+                    .on_input_key(|s: &mut AppState, ev: &KeyEvent, tx| {
+                        let open = ev.key == Key::Enter;
+                        if open {
+                            s.open_top_match(tx);
+                        }
+                        open
+                    }),
+            )
+            .child(
+                el().key("mobile-search-clear")
+                    .label("Close search")
+                    .size(TOUCH_TARGET, TOUCH_TARGET)
+                    .shrink_by(0.0)
+                    .center()
+                    .cursor(Cursor::Pointer)
+                    .on_press(|s: &mut AppState| s.clear_search())
+                    .child(icon(&icons::CLOSE, 16.0).color(t.ink_muted)),
+            ),
+    )
+}
+
+/// `All  Lists  Trash` as plain type, the active one underlined, with the `#` filter opposite.
+fn filter_strip(s: &AppState, t: Palette, mobile: bool) -> El {
+    let tabs = [
+        ("filter-all", "All", FilterMode::All),
+        ("filter-lists", "Lists", FilterMode::Lists),
+        ("filter-trash", "Trash", FilterMode::Trash),
+    ];
+    // Half the space between two labels; each target takes its half.
+    let half_gap = if mobile { 13.0 } else { 7.0 };
+    let mut labels = row().h_full();
+    for (key, label, mode) in tabs {
+        let active = s.filter_mode == mode;
+        let mut tab = el()
+            .key(key)
+            .h_full()
+            .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
+            .px(half_gap)
+            .center()
+            .hover_group()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState| s.set_filter_mode(mode))
+            .child(
+                text(label)
+                    .font(ty::filter(mobile))
+                    .color(if active { t.ink } else { t.ink_muted })
+                    .group_color(t.ink),
+            );
+        if active {
+            tab = tab.current(Current::True).child(
+                el().key("filter-tab-underline")
+                    .matched("filter-tab-underline")
+                    .matched_in_place()
+                    .matched_motion(Spring::new(0.20, 0.06))
+                    .pin(Some(half_gap), None, Some(half_gap), Some(4.0))
+                    .h(1.5)
+                    .radius(radius::PILL)
+                    .fill(t.ink),
+            );
+        }
+        labels = labels.child(tab);
+    }
+
+    let mut strip = row()
+        .key("filter-strip")
+        .w_full()
+        .h(if mobile { TOUCH_TARGET } else { 36.0 })
+        .shrink_by(0.0)
+        .pl(gutter(mobile) + inset(mobile) - half_gap)
+        .pr(icon_gutter(mobile))
+        .justify_between()
+        .center_y()
+        .child(labels);
+    if s.can_filter_by_tag() {
+        let active = s.tag_popover_open || s.selected_tag.is_some();
+        let size = if mobile { TOUCH_TARGET } else { 28.0 };
+        let mut trigger = el()
+            .key("btn-tag-filter")
+            .label("Filter by tag")
+            .size(size, size)
+            .center()
+            .shrink_by(0.0)
+            .radius(radius::MD)
+            .continuous_corners()
+            .hover_group()
+            .press_color(t.ink)
+            .press_scale(0.96)
+            .press_motion(press_down(), press_up())
+            .cursor(Cursor::Pointer)
+            .expanded(s.tag_popover_open)
+            .on_press(|s: &mut AppState| s.toggle_tag_popover())
+            .child(
+                icon(&icons::HASH, if mobile { 18.0 } else { 16.0 })
+                    .color(if active { t.ink } else { t.ink_muted })
+                    .group_color(t.ink),
+            );
+        if !mobile {
+            trigger = trigger.hover_fill(t.surface_hover).help("Filter by tag");
+        }
+        if s.tag_popover_open {
+            trigger = trigger.fill(t.surface_hover);
+        }
+        strip = strip.child(trigger);
+    }
+    strip
+}
+
+/// What the list is filtered by, each a chip that clears itself. `None` at rest.
+fn active_filters(s: &AppState, t: Palette, mobile: bool) -> Option<El> {
+    let query = s.search_query();
+    let mut chips = Vec::new();
+    if let Some(tag) = &s.selected_tag {
+        chips.push(filter_chip(
+            "active-tag-chip",
+            format!("Clear #{tag} filter"),
+            format!("#{tag}"),
+            true,
+            t,
+            mobile,
+            |s: &mut AppState| s.clear_tag_filter(),
+        ));
+    }
+    // A search typed on mobile still filters the list after the window widens, where its field
+    // is gone.
+    if !mobile && !query.is_empty() {
+        chips.push(filter_chip(
+            "sidebar-search-pill",
+            "Clear search".to_string(),
+            format!("\"{query}\""),
+            false,
+            t,
+            mobile,
+            |s: &mut AppState| s.clear_search(),
+        ));
+    }
+    (!chips.is_empty()).then(|| {
+        row()
+            .key("active-filters")
+            .w_full()
+            .px(gutter(mobile))
+            .pt(if mobile { 0.0 } else { 4.0 })
+            .gap(6.0)
+            .shrink_by(0.0)
+            .children(chips)
+    })
+}
+
+fn filter_chip(
+    key: &'static str,
+    label: String,
+    name: String,
+    tag: bool,
+    t: Palette,
+    mobile: bool,
+    clear: fn(&mut AppState),
+) -> El {
+    let chip = row()
+        .h(if mobile { 30.0 } else { 24.0 })
+        .max_w_full()
+        .min_w(0.0)
+        .px(10.0)
+        .gap(6.0)
+        .center_y()
+        .radius(radius::PILL)
+        .fill(t.surface)
+        .group_fill(t.surface_hover);
+    // The target is a full 44pt on mobile; the chip drawn in it stays small.
+    row()
+        .key(key)
+        .label(label)
+        .h(if mobile { TOUCH_TARGET } else { 24.0 })
+        .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
+        .center_y()
+        .hover_group()
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState| clear(s))
+        .child(
+            chip.child(
+                text(name)
+                    .font(if tag { ty::meta(mobile) } else { ty::SMALL })
+                    .color(t.ink)
+                    .truncate()
+                    .min_w(0.0),
+            )
+            .child(
+                icon(&icons::CLOSE, if mobile { 12.0 } else { 10.0 })
+                    .color(t.ink_muted)
+                    .group_color(t.ink)
+                    .shrink_by(0.0),
+            ),
+        )
+}
+
+/// Every `#tag` in the current tab with its note count, under the `#` button. Mounted at the root.
+pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
+    let row_h = if mobile { TOUCH_TARGET } else { 30.0 };
+    let mut header = row()
+        .w_full()
+        .h(row_h)
+        .shrink_by(0.0)
+        .pl(10.0)
+        .justify_between()
+        .center_y()
+        .child(text("Filter by tag").font(ty::SMALL).color(t.ink_subtle));
+    if s.selected_tag.is_some() {
+        header = header.child(ghost_button(
+            "tag-popover-clear",
+            "Clear",
+            false,
+            t,
+            mobile,
+            |s: &mut AppState| s.clear_tag_filter(),
+        ));
+    }
+
+    let mut list = col().w_full();
+    for (idx, tc) in s.filter_tags.iter().enumerate() {
+        let tag = tc.tag.clone();
+        let active = s.selected_tag.as_deref() == Some(tag.as_str());
+        let name = text(format!("#{tag}"))
+            .font(ty::mono_field(mobile))
+            .color(if active { t.ink } else { t.ink_muted })
+            .group_color(t.ink)
+            .truncate()
+            .grow(1.0)
+            .min_w(0.0);
+        let kb_selected = !mobile && idx == s.tag_popover_selected;
+        let mut right = row().gap(6.0).center_y().shrink_by(0.0);
+        if active {
+            right = right.child(
+                el().size(5.0, 5.0)
+                    .shrink_by(0.0)
+                    .radius(radius::PILL)
+                    .fill(t.accent_red),
+            );
+        }
+        right = right.child(
+            text(tc.count.to_string())
+                .font(ty::meta(mobile))
+                .font_features([(*b"tnum", 1)])
+                .color(if kb_selected { t.ink_muted } else { t.ink_subtle })
+                .group_color(t.ink_muted)
+                .shrink_by(0.0),
+        );
+        let mut item = row()
+            .key(format!("tag-pill-{tag}"))
+            .label(if active {
+                format!("Clear #{tag} filter")
+            } else {
+                format!("Filter by #{tag}")
+            })
+            .w_full()
+            .h(row_h)
+            .shrink_by(0.0)
+            .px(10.0)
+            .gap(8.0)
+            .center_y()
+            .radius(radius::MD)
+            .continuous_corners()
+            // Where the arrow keys are. Touch has none, so nothing is lit there.
+            .fill(if kb_selected {
+                t.surface_hover
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover_group()
+            .hover_fill(t.surface_hover)
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState| s.toggle_tag_filter(&tag))
+            .children(kb_selected.then(|| selection_tick("tag-active-tick", 12.0, t)))
+            .child(name)
+            .child(right);
+        if active {
+            item = item.current(Current::True);
+        }
+        list = list.child(item);
+    }
+
+    // Anchored with Align::End so it sits cleanly inside the sidebar rail on desktop and
+    // within the screen edge on mobile, never straddling the pane divider. On desktop it takes
+    // the note rows' own column, a little right of `#`, so none of a row shows beside it.
+    let to_rows = if mobile { 0.0 } else { icon_gutter(false) - gutter(false) };
+    popover_surface(t)
+        .key("tag-popover")
+        .role("menu")
+        .w(SIDEBAR_WIDTH - 2.0 * gutter(false))
+        .offset(to_rows, 0.0)
+        .max_h(300.0)
+        .modal(true, |s: &mut AppState| s.tag_popover_open = false)
+        .anchored_fit("btn-tag-filter", Side::Bottom, Align::End, space::S1)
+        .child(header)
+        .child(
+            list.scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .key("tag-popover-scroll")
+            .scroll_margin(4.0)
+            .scroll_edge_fade(20.0)
+            .shrink()
+            .min_h(0.0),
+        )
+}
+
+fn note_list_scroll(s: &AppState, t: Palette, mobile: bool) -> El {
+    let active_id = s.active_note.as_ref().map(|n| n.id.as_str());
+    let in_trash = s.filter_mode == FilterMode::Trash;
+    // Trash is one flat list; elsewhere pinned notes lead.
+    let (pinned, regular): (Vec<&NoteSummary>, Vec<&NoteSummary>) =
+        s.notes.iter().partition(|n| n.pinned && !in_trash);
+
+    let mut list = col()
+        .key("note-list-scroll")
+        .w_full()
+        .px(if mobile { 0.0 } else { gutter(false) })
+        .pt(if mobile { 4.0 } else { 6.0 })
+        .pb(20.0)
+        .gap(if mobile { 0.0 } else { 2.0 });
+
+    if in_trash && s.trash_count > 0 {
+        list = list.child(trash_header(s, t, mobile));
+    }
+    if s.notes.is_empty() {
+        list = list.child(empty_state(s, t, mobile));
+    }
+
+    let now = s.clock_ms();
+    let rows = |mut list: El, notes: &[&NoteSummary]| {
+        for (i, note) in notes.iter().enumerate() {
+            let selected = active_id == Some(note.id.as_str());
+            let last = i + 1 == notes.len();
+            list = list.child(note_row(note, s.search_hits.get(&note.id), selected, last, now, t, mobile));
+        }
+        list
+    };
+    if !pinned.is_empty() {
+        list = rows(list.child(section_label("Pinned", t, mobile)), &pinned);
+    }
+    if !regular.is_empty() {
+        if !in_trash {
+            let mut label = section_label(
+                match s.filter_mode {
+                    FilterMode::Lists => "Lists",
+                    _ => "Recent",
+                },
+                t,
+                mobile,
+            );
+            if !pinned.is_empty() {
+                label = label.pt(16.0);
+            }
+            list = list.child(label);
+        }
+        list = rows(list, &regular);
+    }
+
+    list.scroll(ScrollSpec {
+        stick_bottom: false,
+    })
+    // Rows dissolve into the chrome above and below, where no line divides them.
+    .scroll_edge_fade(20.0)
+    .grow(1.0)
+    .min_h(0.0)
+}
+
+/// Contextual copy for an empty list: what is missing, and where such notes come from.
+fn empty_state(s: &AppState, t: Palette, mobile: bool) -> El {
+    let query = s.search_query();
+    let (title, hint) = if !query.is_empty() {
+        (format!("No matches for '{query}'"), "Try another word or #tag")
+    } else if let Some(tag) = &s.selected_tag {
+        (
+            format!("No {} tagged #{tag}", match s.filter_mode {
+                FilterMode::Lists => "lists",
+                _ => "notes",
+            }),
+            "Type #tag anywhere in a note to tag it",
+        )
+    } else {
+        match s.filter_mode {
+            FilterMode::Trash => ("Trash is empty".to_string(), "Deleted notes land here first"),
+            FilterMode::Lists if mobile => ("No lists yet".to_string(), "Tap the checklist below to start one"),
+            FilterMode::Lists => ("No lists yet".to_string(), "Press ⌘⇧L to start one"),
+            FilterMode::All if mobile => ("No notes yet".to_string(), "Tap the pen below to start writing"),
+            FilterMode::All => ("No notes yet".to_string(), "Press ⌘N to start writing"),
+        }
+    };
+    col()
+        .key("empty-state")
+        .w_full()
+        .px(gutter(mobile))
+        .py(36.0)
+        .items_center()
+        .gap(4.0)
+        .child(text(title).font(ty::SMALL_MEDIUM).color(t.ink_muted))
+        .child(text(hint).font(ty::SMALL).color(t.ink_subtle))
+}
+
+/// How much is in Trash, with `Empty Trash`, which turns into an inline confirmation in place.
+fn trash_header(s: &AppState, t: Palette, mobile: bool) -> El {
+    let count = s.trash_count;
+    let items = format!("{count} {}", if count == 1 { "item" } else { "items" });
+    let mut header = row()
+        .key("trash-header")
+        .w_full()
+        .h(if mobile { TOUCH_TARGET } else { 32.0 })
+        .pl(if mobile { gutter(true) } else { inset(false) })
+        .pr(if mobile { gutter(true) - 8.0 } else { 0.0 })
+        .justify_between()
+        .center_y();
+    if s.confirm_empty_trash {
+        header = header
+            .child(
+                text(format!("Empty {items}?"))
+                    .font(ty::SMALL_MEDIUM)
+                    .color(t.ink),
+            )
+            .child(
+                row()
+                    .gap(if mobile { 12.0 } else { 4.0 })
+                    .center_y()
+                    .child(danger_button(
+                        "btn-purge-confirm",
+                        "Confirm",
+                        t,
+                        mobile,
+                        |s: &mut AppState| s.confirm_purge_all_trash(),
+                    ))
+                    .child(ghost_button(
+                        "btn-purge-cancel",
+                        "Cancel",
+                        false,
+                        t,
+                        mobile,
+                        |s: &mut AppState| s.confirm_empty_trash = false,
+                    )),
+            );
+    } else {
+        header = header
+            .child(
+                text(items)
+                    .font(ty::group(mobile))
+                    .font_features([(*b"tnum", 1)])
+                    .color(t.ink_subtle),
+            )
+            .child(ghost_button(
+                "btn-purge-trash",
+                "Empty Trash",
+                true,
+                t,
+                mobile,
+                |s: &mut AppState| s.request_empty_trash(),
+            ));
+    }
+    header
+}
+
+fn section_label(label: &str, t: Palette, mobile: bool) -> El {
+    el().px(if mobile { gutter(true) } else { inset(false) })
+        .pt(8.0)
+        .pb(if mobile { 2.0 } else { 4.0 })
+        .child(text(label).font(ty::group(mobile)).color(t.ink_subtle))
+}
+
+/// A note's title for a row: without the trailing `#tags` its pills show.
+pub fn resting_title(note: &NoteSummary) -> String {
+    match note.title[..resting_text_len(&note.title, &note.tags)].trim() {
+        "" => "Untitled".to_string(),
+        title => title.to_string(),
+    }
+}
+
+/// Two lines: title and age, then a preview, a list's progress, or the text a search matched.
+/// Selection is a tone, not a
+/// box; mobile rows are flat and divided by hairlines instead.
+fn note_row(
+    note: &NoteSummary,
+    hit: Option<&SearchHit>,
+    selected: bool,
+    last: bool,
+    now_ms: i64,
+    t: Palette,
+    mobile: bool,
+) -> El {
+    let id = note.id.clone();
+    let title = resting_title(note);
+
+    let top = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(title)
+                .font(ty::row_title(mobile))
+                .color(t.ink)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            text(format_relative_time(note.updated_at, now_ms))
+                .font(ty::meta(mobile))
+                .font_features([(*b"tnum", 1)])
+                .color(if selected && !mobile {
+                    t.ink_muted
+                } else {
+                    t.ink_subtle
+                })
+                .shrink_by(0.0),
+        );
+
+    // Checklist completion text with miniature progress bar, or the first line of text.
+    let snippet = hit.map(|h| h.snippet.as_str()).filter(|s| !s.is_empty());
+    let show_list_progress = snippet.is_none() && note.kind == "list" && note.todo_total > 0;
+    let preview_text = if let Some(snippet) = snippet {
+        snippet.to_string()
+    } else if show_list_progress {
+        format!("{} of {} done", note.todo_done, note.todo_total)
+    } else {
+        let preview = &note.preview[..resting_text_len(&note.preview, &note.tags)];
+        match (preview.is_empty(), note.kind == "list") {
+            (false, _) => preview.to_string(),
+            (true, true) => "Empty list".to_string(),
+            (true, false) => "Empty note".to_string(),
+        }
+    };
+    let second = if show_list_progress {
+        row()
+            .w_full()
+            .h(if mobile { 20.0 } else { 16.0 })
+            .gap(8.0)
+            .center_y()
+            .child(
+                text(preview_text)
+                    .font(ty::preview(mobile))
+                    .font_features([(*b"tnum", 1)])
+                    .color(t.ink_muted)
+                    .shrink_by(0.0),
+            )
+            .child(list_progress(note.todo_done, note.todo_total, t))
+    } else {
+        row()
+            .w_full()
+            .h(if mobile { 20.0 } else { 16.0 })
+            .center_y()
+            .child(
+                text(preview_text)
+                    .font(ty::preview(mobile))
+                    .color(t.ink_muted)
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+    };
+
+    let mut lines = col()
+        .w_full()
+        .py(if mobile { 13.0 } else { 9.0 })
+        .gap(if mobile { space::S1 } else { 3.0 })
+        .child(top)
+        .child(second);
+    let card = el()
+        .key(format!("note-item-{}", note.id))
+        .w_full()
+        .cursor(Cursor::Pointer)
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_listed_note(&id, tx));
+    if mobile {
+        if !last {
+            lines = lines.border_sides([0.0, 0.0, 1.0, 0.0], t.border);
+        }
+        return card.px(gutter(true)).press_fill(t.surface).child(lines);
+    }
+    card.px(inset(false))
+        .radius(radius::MD)
+        .continuous_corners()
+        .fill(if selected {
+            t.surface_hover
+        } else {
+            Color::TRANSPARENT
+        })
+        .hover_fill(if selected { t.surface_hover } else { t.surface })
+        .press_fill(t.surface_hover)
+        .child(lines)
+}
+
+/// Where sync stands; opens its settings.
+fn sync_button(s: &AppState, t: Palette, mobile: bool) -> El {
+    let mut set_up = false;
+    let label = match &s.sync_status {
+        _ if s.is_temporary_session => "Not saved",
+        SyncStatus::Unconfigured => {
+            set_up = true;
+            "Set up sync"
+        }
+        SyncStatus::Syncing => "Syncing...",
+        SyncStatus::Synced { .. } => "Synced",
+        SyncStatus::Offline { .. } => "Offline",
+        // Unlike being offline, this won't pass by itself.
+        SyncStatus::AuthError => "Sync error",
+    };
+    let h = if mobile { TOUCH_TARGET } else { 28.0 };
+    let button = row()
+        .key("footer-sync-btn")
+        .h(h)
+        .min_w(h)
+        .px(inset(mobile))
+        .gap(space::S2)
+        .center_y()
+        .radius(radius::MD)
+        .continuous_corners()
+        .hover_group()
+        .cursor(Cursor::Pointer)
+        .on_press(|s: &mut AppState| s.open_sync_modal())
+        .child(sync_dot(s, t))
+        .child(
+            text(label)
+                .font(if mobile { ty::UI } else { ty::SMALL })
+                .color(t.ink_subtle)
+                .group_color(t.ink),
+        )
+        .children(set_up.then(|| {
+            icon(&icons::CHEVRON_RIGHT, 10.0)
+                .color(t.ink_subtle)
+                .group_color(t.ink)
+                .shrink_by(0.0)
+        }));
+    if mobile {
+        button
+    } else {
+        button.hover_fill(t.surface_hover)
+    }
+}
+
+/// Shows the theme it switches to.
+fn theme_button(t: Palette, mobile: bool) -> El {
+    let (glyph, label) = if t.dark {
+        (&icons::SUN, "Switch to light theme")
+    } else {
+        (&icons::MOON, "Switch to dark theme")
+    };
+    chrome_button(
+        "footer-theme-btn",
+        glyph,
+        label,
+        mobile,
+        t,
+        |s: &mut AppState| s.toggle_theme(),
+    )
+}
+
+fn desktop_footer(s: &AppState, t: Palette) -> El {
+    row()
+        .key("sidebar-footer")
+        .w_full()
+        .pl(gutter(false))
+        .pr(icon_gutter(false))
+        .py(8.0)
+        .shrink_by(0.0)
+        .justify_between()
+        .center_y()
+        .child(sync_button(s, t, false))
+        .child(theme_button(t, false))
+}
+
+/// Status on the left, and both ways to start something under the right thumb.
+fn mobile_bottom_bar(s: &AppState, t: Palette) -> El {
+    row()
+        .key("mobile-bottom-bar")
+        .w_full()
+        .px(gutter(true))
+        .py(8.0)
+        .shrink_by(0.0)
+        .justify_between()
+        .center_y()
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(sync_button(s, t, true))
+                .child(theme_button(t, true)),
+        )
+        .child(
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(chrome_button(
+                    "btn-new-list",
+                    &icons::LIST_PLUS,
+                    "New list",
+                    true,
+                    t,
+                    |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("list", Some(tx)),
+                ))
+                .child(
+                    el().key("btn-new-note")
+                        .label("New note")
+                        .size(TOUCH_TARGET, TOUCH_TARGET)
+                        .center()
+                        .radius(radius::PILL)
+                        .fill(t.primary_bg)
+                        .box_shadow(t.fab_contact_shadow())
+                        .box_shadow(t.fab_shadow())
+                        .press_scale(0.97)
+                        .press_motion(press_down(), press_up())
+                        .cursor(Cursor::Pointer)
+                        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                            s.create_new_note("note", Some(tx))
+                        })
+                        .child(
+                            icon(&icons::NOTE_PLUS, 18.0)
+                                .color(t.primary_fg)
+                                .ml(1.0)
+                                .mb(1.0),
+                        ),
+                ),
+        )
+}
