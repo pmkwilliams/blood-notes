@@ -236,11 +236,12 @@ impl Palette {
 
     /// Translucent document-colored fill paired with a small backdrop blur for floating top
     /// controls (`sidebar-toggle` in Focus Mode, `btn-toggle-pin`, `btn-overflow-menu`, mobile Back).
+    /// Low opacity (~48–52%) lets blurred document prose visibly bleed through the frosted glass.
     pub fn floating_control_bg(&self) -> Color {
         if self.dark {
-            Color::srgba(0x11100ec2)
+            Color::srgba(0x11100e7a)
         } else {
-            Color::srgba(0xfaf8f3c2)
+            Color::srgba(0xfaf8f385)
         }
     }
 

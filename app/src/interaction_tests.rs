@@ -4527,6 +4527,10 @@ fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump(
 
     let start_doc = element(&rt, "note-doc-input").rect;
     let start_toggle = element(&rt, "sidebar-toggle").rect;
+    let start_pin = element(&rt, "btn-toggle-pin").rect;
+    let start_more = element(&rt, "btn-overflow-menu").rect;
+    assert_eq!(start_pin[2..], [34.0, 34.0]);
+    assert_eq!(start_more[2..], [34.0, 34.0]);
 
     let raw_click = |rt: &mut Rt, key: &str| {
         let (x, y) = rt.find(key).unwrap();
@@ -4535,7 +4539,7 @@ fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump(
     };
 
     // Close sidebar into Focus Mode: sample every 16ms frame (NO settle!) and verify ZERO bounce,
-    // ZERO vertical shift, ZERO width jitter, and stationary sidebar-toggle.
+    // ZERO vertical shift, ZERO width jitter, and stationary toggle / Pin / More buttons.
     raw_click(&mut rt, "sidebar-toggle");
     let mut prev_x = start_doc[0];
     let mut xs_close = vec![prev_x];
@@ -4543,6 +4547,8 @@ fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump(
         rt.frame(1.0 / 60.0);
         let doc = element(&rt, "note-doc-input").rect;
         let toggle = element(&rt, "sidebar-toggle").rect;
+        let pin = element(&rt, "btn-toggle-pin").rect;
+        let more = element(&rt, "btn-overflow-menu").rect;
         assert!(
             (doc[1] - start_doc[1]).abs() < 0.05,
             "document y shifted on close frame {frame_i}: start={} cur={}",
@@ -4561,6 +4567,8 @@ fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump(
             doc[0]
         );
         assert_eq!(toggle, start_toggle, "sidebar-toggle moved on close frame {frame_i}");
+        assert_eq!(pin, start_pin, "btn-toggle-pin moved on close frame {frame_i}");
+        assert_eq!(more, start_more, "btn-overflow-menu moved on close frame {frame_i}");
         prev_x = doc[0];
         xs_close.push(prev_x);
     }
@@ -4574,7 +4582,8 @@ fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump(
         "document x overshot bounds during close: {xs_close:?}"
     );
 
-    // Reopen sidebar: strictly monotonic rightward glide, zero bounce, zero y shift.
+    // Reopen sidebar: strictly monotonic rightward glide, zero bounce, zero y shift,
+    // and stationary toggle / Pin / More buttons.
     raw_click(&mut rt, "sidebar-toggle");
     let mut prev_x = closed_doc[0];
     let mut xs_open = vec![prev_x];
@@ -4582,6 +4591,8 @@ fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump(
         rt.frame(1.0 / 60.0);
         let doc = element(&rt, "note-doc-input").rect;
         let toggle = element(&rt, "sidebar-toggle").rect;
+        let pin = element(&rt, "btn-toggle-pin").rect;
+        let more = element(&rt, "btn-overflow-menu").rect;
         assert!(
             (doc[1] - start_doc[1]).abs() < 0.05,
             "document y shifted on open frame {frame_i}: start={} cur={}",
@@ -4594,6 +4605,8 @@ fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump(
             doc[0]
         );
         assert_eq!(toggle, start_toggle, "sidebar-toggle moved on open frame {frame_i}");
+        assert_eq!(pin, start_pin, "btn-toggle-pin moved on open frame {frame_i}");
+        assert_eq!(more, start_more, "btn-overflow-menu moved on open frame {frame_i}");
         prev_x = doc[0];
         xs_open.push(prev_x);
     }

@@ -122,7 +122,7 @@ pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
     // In Focus Mode the toggle floats over scrollable document prose, so give it a matching
     // translucent document fill + subtle backdrop blur.
     if !open {
-        btn = btn.fill(t.floating_control_bg()).backdrop_blur(6.0);
+        btn = btn.fill(t.floating_control_bg()).backdrop_blur(8.0);
     }
     btn
 }

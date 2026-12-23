@@ -346,20 +346,7 @@ pub fn page(
             .min_h(0.0),
     );
 
-    let top_inset = if mobile {
-        if titlebar_inset > 0.0 { 8.0 } else { 6.0 }
-    } else if focus_mode {
-        10.0
-    } else {
-        6.0
-    };
-    let right_inset = if mobile {
-        8.0
-    } else if focus_mode {
-        12.0
-    } else {
-        8.0
-    };
+    let top_inset = if titlebar_inset > 0.0 { 8.0 } else { 6.0 };
 
     let mut canvas_area = el()
         .w_full()
@@ -377,25 +364,22 @@ pub fn page(
         );
     }
 
-    // Floating mobile Back button with translucent document fill + subtle backdrop blur.
+    // Mobile mounts floating Back + top-right Pin/More inside the editor pane; on desktop,
+    // `floating_doc_actions` is pinned directly at the shell root so toggling Focus Mode never
+    // shifts the Pin or More buttons by a single pixel.
     if mobile {
         let back_left = if titlebar_inset > 0.0 {
             titlebar_inset + 14.0
         } else {
             MOBILE_GUTTER - 6.0
         };
-        canvas_area = canvas_area.child(
-            back_button(t, titlebar_inset > 0.0).pin(Some(back_left), Some(top_inset), None, None),
-        );
+        canvas_area = canvas_area
+            .child(
+                back_button(t, titlebar_inset > 0.0)
+                    .pin(Some(back_left), Some(top_inset), None, None),
+            )
+            .child(floating_doc_actions(s, note, t, true).pin(None, Some(top_inset), Some(8.0), None));
     }
-
-    // Floating top-right Pin & More icons with document-colored fill + small backdrop blur.
-    let mut actions = row().gap(space::S1).center_y();
-    if !note.trashed {
-        actions = actions.child(pin_button(note, t, mobile));
-    }
-    actions = actions.child(more_button(s, t, mobile));
-    canvas_area = canvas_area.child(actions.pin(None, Some(top_inset), Some(right_inset), None));
 
     // Outer container stays a `col()` so callers (`editor_view`, `todo_list_view`) can append
     // mobile bottom docks directly beneath the document area.
@@ -565,8 +549,17 @@ fn trash_banner(s: &AppState, t: Palette, mobile: bool) -> El {
         )
 }
 
+/// Floating top-right Pin & More controls with translucent document fill + small backdrop blur.
+pub fn floating_doc_actions(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool) -> El {
+    let mut actions = row().gap(space::S1).center_y();
+    if !note.trashed {
+        actions = actions.child(pin_button(note, t, mobile));
+    }
+    actions.child(more_button(s, t, mobile))
+}
+
 fn pin_button(note: &NoteDetail, t: Palette, mobile: bool) -> El {
-    let size = if mobile { TOUCH_TARGET } else { 30.0 };
+    let size = if mobile { TOUCH_TARGET } else { 34.0 };
     let glyph = if note.pinned { &icons::PIN_FILLED } else { &icons::PIN };
     let rest_color = if note.pinned { t.accent_red } else { t.ink_muted };
     let hover_color = if note.pinned { t.accent_red } else { t.ink };
@@ -580,14 +573,14 @@ fn pin_button(note: &NoteDetail, t: Palette, mobile: bool) -> El {
         .radius(radius::MD)
         .continuous_corners()
         .fill(t.floating_control_bg())
-        .backdrop_blur(6.0)
+        .backdrop_blur(8.0)
         .hover_group()
         .press_scale(0.96)
         .press_motion(press_down(), press_up())
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut AppState| s.toggle_pin_active())
         .child(
-            icon(glyph, if mobile { 18.0 } else { 15.0 })
+            icon(glyph, if mobile { 21.0 } else { 19.0 })
                 .color(rest_color)
                 .group_color(hover_color),
         );
@@ -599,7 +592,7 @@ fn pin_button(note: &NoteDetail, t: Palette, mobile: bool) -> El {
 }
 
 fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
-    let size = if mobile { TOUCH_TARGET } else { 30.0 };
+    let size = if mobile { TOUCH_TARGET } else { 34.0 };
     let mut more = el()
         .key("btn-overflow-menu")
         .label("More actions")
@@ -613,7 +606,7 @@ fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
         } else {
             t.floating_control_bg()
         })
-        .backdrop_blur(6.0)
+        .backdrop_blur(8.0)
         .hover_group()
         .press_scale(0.96)
         .press_motion(press_down(), press_up())
@@ -621,7 +614,7 @@ fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
         .expanded(s.overflow_open)
         .on_press(|s: &mut AppState| s.overflow_open = !s.overflow_open)
         .child(
-            icon(&icons::MORE_HORIZONTAL, if mobile { 20.0 } else { 16.0 })
+            icon(&icons::MORE_HORIZONTAL, if mobile { 22.0 } else { 20.0 })
                 .color(t.ink_muted)
                 .group_color(t.ink),
         );
@@ -644,7 +637,7 @@ pub fn back_button(t: Palette, has_titlebar_inset: bool) -> El {
         .radius(radius::MD)
         .continuous_corners()
         .fill(t.floating_control_bg())
-        .backdrop_blur(6.0)
+        .backdrop_blur(8.0)
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut AppState| s.return_to_list())
         .child(rune::icon(&icons::CHEVRON_LEFT, 20.0).color(t.ink))

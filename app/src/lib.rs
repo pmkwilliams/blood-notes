@@ -15,7 +15,9 @@ pub mod ui;
 pub mod updater;
 
 use crate::command_palette::command_palette_view;
-use crate::editor::{back_button, editor_view, overflow_menu, slash_menu_popover};
+use crate::editor::{
+    back_button, editor_view, floating_doc_actions, overflow_menu, slash_menu_popover,
+};
 use crate::sidebar::{sidebar_view, tag_popover};
 use crate::state::{
     AppState, FilterMode, MobilePane, SlashMenuState, WindowFacts, block_input_key,
@@ -182,13 +184,29 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let toggle_y = FRAME_INSET + 1.0 + (HEADER_HEIGHT - 28.0) / 2.0;
         let pinned_toggle = ui::sidebar_toggle_button(s, t).absolute(toggle_x, toggle_y);
 
-        let shell_wrap = el()
+        let mut shell_wrap = el()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .child(split)
             .child(sidebar_resize_handle(s, t, window_h, shown_w, snap_anim))
             .child(pinned_toggle);
+        // Pin & More float at a fixed top-right window coordinate (`top = 15pt, right = 17pt`,
+        // concentric with the 12pt inset card corner when open) so toggling Focus Mode never
+        // shifts them by a single pixel. If a top status banner (`temporary-session-bar` or
+        // `save-error-bar`) is showing, step cleanly below it so Retry / Copy Markdown stay clear.
+        if let Some(note) = &s.active_note {
+            let banner_offset =
+                (s.is_temporary_session as u8 + s.save_error.is_some() as u8) as f32 * 36.0;
+            shell_wrap = shell_wrap.child(
+                floating_doc_actions(s, note, t, false).pin(
+                    None,
+                    Some(15.0 + banner_offset),
+                    Some(17.0),
+                    None,
+                ),
+            );
+        }
 
         col()
             .w_full()
