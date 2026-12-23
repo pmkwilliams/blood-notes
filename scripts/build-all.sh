@@ -10,8 +10,8 @@ case "$(uname -s)" in
   *)      echo "Unsupported OS: $(uname -s)" >&2; exit 1 ;;
 esac
 
-echo "==> Checking Blood workspace..."
-(cd "$ROOT" && blood check)
+echo "==> Fetching Blood packages & checking workspace..."
+(cd "$ROOT" && blood pkg fetch && blood check)
 
 echo "==> Building Blood Core C ABI library (libblood_notes_core.$LIB_EXT)..."
 (cd "$ROOT" && blood build bn_ffi --release --emit cdylib --emit-header blood/ffi/blood_notes.h -o "blood/ffi/libblood_notes_core.$LIB_EXT")

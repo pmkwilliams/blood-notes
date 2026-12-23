@@ -40,8 +40,8 @@ fi
 mkdir -p "$ROOT/app/android/jniLibs/arm64-v8a"
 CORE_SO="$ROOT/app/android/jniLibs/arm64-v8a/libblood_notes_core.so"
 
-echo "==> Building Blood Core for aarch64-linux-android..."
-(cd "$ROOT" && blood build bn_ffi --release --emit cdylib --target aarch64-linux-android -o "$CORE_SO")
+echo "==> Fetching Blood packages & building Blood Core for aarch64-linux-android..."
+(cd "$ROOT" && blood pkg fetch && blood build bn_ffi --release --emit cdylib --target aarch64-linux-android -o "$CORE_SO")
 
 if [[ -n "$LLVM_STRIP" ]]; then
   echo "==> Stripping debug symbols from libblood_notes_core.so..."

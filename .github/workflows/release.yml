@@ -58,9 +58,10 @@ jobs:
           workspaces: app
           shared-key: macos-arm64-release
 
-      - name: Run Blood checks & tests
+      - name: Fetch Blood packages & run checks/tests
         shell: bash
         run: |
+          blood pkg fetch
           blood check
           blood test
 
@@ -159,7 +160,9 @@ jobs:
 
       - name: Build & verify Android APK (arm64-v8a)
         shell: bash
-        run: ./scripts/build-android.sh
+        run: |
+          blood pkg fetch
+          ./scripts/build-android.sh
 
       - name: Build Linux x86_64 Sync Server & MCP CLI
         shell: bash
