@@ -28,8 +28,8 @@ use crate::theme::{
 use crate::todo_list::todo_list_view;
 use crate::ui::{ghost_button, toast_view};
 use rune::{
-    Anim, App, AppSpec, BackGestureEvent, Color, Curve, Cursor, Cx, Drag, Easing, El, Key,
-    KeyEvent, Phase, TextEdit, Titlebar, Tx, col, el, row, text,
+    Anim, App, AppSpec, BackGestureEvent, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase,
+    TextEdit, Titlebar, Tx, col, el, row, text,
 };
 
 /// The panes, inside the safe areas and above the soft keyboard.
@@ -103,7 +103,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         let snap_anim: Anim = if dragging || cx.is_reduced_motion() {
             Anim::INSTANT
         } else {
-            Curve::tween(0.16, Easing::cubic(0.16, 1.0, 0.3, 1.0)).into()
+            ui::sidebar_motion().into()
         };
 
         let sidebar_slot = el()
@@ -354,7 +354,10 @@ fn sidebar_resize_handle(
                         tx.live_only();
                     }
                 }
-                Phase::Up => s.end_sidebar_resize(d.cancelled()),
+                Phase::Up => {
+                    tx.motion_curve(ui::sidebar_motion());
+                    s.end_sidebar_resize(d.cancelled());
+                }
             }
         })
         .child(line)
@@ -597,9 +600,18 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ('1', false) if !mods.alt => s.go_to_filter(FilterMode::All),
         ('2', false) if !mods.alt => s.go_to_filter(FilterMode::Lists),
         ('3', false) if !mods.alt => s.go_to_filter(FilterMode::Trash),
-        ('\\', _) => s.toggle_sidebar(),
-        ('b', true) => s.toggle_sidebar(),
-        ('b', false) if !tx.text_focused() => s.toggle_sidebar(),
+        ('\\', _) => {
+            tx.motion_curve(ui::sidebar_motion());
+            s.toggle_sidebar();
+        }
+        ('b', true) => {
+            tx.motion_curve(ui::sidebar_motion());
+            s.toggle_sidebar();
+        }
+        ('b', false) if !tx.text_focused() => {
+            tx.motion_curve(ui::sidebar_motion());
+            s.toggle_sidebar();
+        }
         (',', _) if s.sync_modal_open => s.close_sync_modal(),
         (',', _) => s.open_sync_modal(),
         _ => return false,

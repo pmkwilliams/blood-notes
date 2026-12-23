@@ -114,7 +114,10 @@ pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
                 s.trigger_sidebar_icon_hint();
             }
         })
-        .on_press(|s: &mut AppState| s.toggle_sidebar())
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+            tx.motion_curve(sidebar_motion());
+            s.toggle_sidebar();
+        })
         .child(glyph);
     // In Focus Mode the toggle floats over scrollable document prose, so give it a matching
     // translucent document fill + subtle backdrop blur.
@@ -122,6 +125,11 @@ pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
         btn = btn.fill(t.floating_control_bg()).backdrop_blur(6.0);
     }
     btn
+}
+
+/// Shared zero-bounce ease-out curve for sidebar open/close transitions (`160ms`, no spring overshoot).
+pub fn sidebar_motion() -> Curve {
+    Curve::tween(0.16, Easing::cubic(0.16, 1.0, 0.3, 1.0))
 }
 
 /// Standard mechanical press curve: 70ms ease-out down, 130ms ease-out up.

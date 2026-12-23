@@ -54,7 +54,8 @@ pub fn todo_list_view(
         .collect();
     let total = note.blocks.iter().filter(|b| b.block_type == "todo").count();
 
-    let mut inner = page_column(mobile)
+    let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
+    let mut inner = page_column(mobile, focus_mode)
         .child(note_title_input(s, note, t, mobile))
         .child(meta_tags_row(note, s.clock_ms(), t, mobile));
     if !mobile && !note.trashed {

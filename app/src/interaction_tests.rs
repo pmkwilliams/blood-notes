@@ -4518,3 +4518,87 @@ fn auto_updater_banner_and_palette_commands_work() {
     let rect = element(&mrt, "sidebar-update-btn").rect;
     assert!(rect[3] >= 44.0, "mobile update banner should meet 44pt touch target: {rect:?}");
 }
+
+#[test]
+fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump() {
+    let mut rt = real_app("note-arch", DESKTOP);
+    rt.set_titlebar_inset(76.0);
+    finish_animations(&mut rt);
+
+    let start_doc = element(&rt, "note-doc-input").rect;
+    let start_toggle = element(&rt, "sidebar-toggle").rect;
+
+    let raw_click = |rt: &mut Rt, key: &str| {
+        let (x, y) = rt.find(key).unwrap();
+        rt.pointer_down(x, y);
+        rt.pointer_up(x, y);
+    };
+
+    // Close sidebar into Focus Mode: sample every 16ms frame (NO settle!) and verify ZERO bounce,
+    // ZERO vertical shift, ZERO width jitter, and stationary sidebar-toggle.
+    raw_click(&mut rt, "sidebar-toggle");
+    let mut prev_x = start_doc[0];
+    let mut xs_close = vec![prev_x];
+    for frame_i in 0..20 {
+        rt.frame(1.0 / 60.0);
+        let doc = element(&rt, "note-doc-input").rect;
+        let toggle = element(&rt, "sidebar-toggle").rect;
+        assert!(
+            (doc[1] - start_doc[1]).abs() < 0.05,
+            "document y shifted on close frame {frame_i}: start={} cur={}",
+            start_doc[1],
+            doc[1]
+        );
+        assert!(
+            (doc[2] - start_doc[2]).abs() < 0.05,
+            "document width changed on close frame {frame_i}: start={} cur={}",
+            start_doc[2],
+            doc[2]
+        );
+        assert!(
+            doc[0] <= prev_x + 0.05,
+            "document x bounced right on close frame {frame_i} (prev={prev_x}, cur={}, trace={xs_close:?})",
+            doc[0]
+        );
+        assert_eq!(toggle, start_toggle, "sidebar-toggle moved on close frame {frame_i}");
+        prev_x = doc[0];
+        xs_close.push(prev_x);
+    }
+    let closed_doc = element(&rt, "note-doc-input").rect;
+    assert!(
+        closed_doc[0] < start_doc[0],
+        "document should settle left-centered in Focus Mode: start={start_doc:?} closed={closed_doc:?}"
+    );
+    assert!(
+        xs_close.iter().all(|&x| x >= closed_doc[0] - 0.05 && x <= start_doc[0] + 0.05),
+        "document x overshot bounds during close: {xs_close:?}"
+    );
+
+    // Reopen sidebar: strictly monotonic rightward glide, zero bounce, zero y shift.
+    raw_click(&mut rt, "sidebar-toggle");
+    let mut prev_x = closed_doc[0];
+    let mut xs_open = vec![prev_x];
+    for frame_i in 0..20 {
+        rt.frame(1.0 / 60.0);
+        let doc = element(&rt, "note-doc-input").rect;
+        let toggle = element(&rt, "sidebar-toggle").rect;
+        assert!(
+            (doc[1] - start_doc[1]).abs() < 0.05,
+            "document y shifted on open frame {frame_i}: start={} cur={}",
+            start_doc[1],
+            doc[1]
+        );
+        assert!(
+            doc[0] >= prev_x - 0.05,
+            "document x bounced left on open frame {frame_i} (prev={prev_x}, cur={}, trace={xs_open:?})",
+            doc[0]
+        );
+        assert_eq!(toggle, start_toggle, "sidebar-toggle moved on open frame {frame_i}");
+        prev_x = doc[0];
+        xs_open.push(prev_x);
+    }
+    assert!(
+        xs_open.iter().all(|&x| x >= closed_doc[0] - 0.05 && x <= start_doc[0] + 0.05),
+        "document x overshot bounds during open: {xs_open:?}"
+    );
+}

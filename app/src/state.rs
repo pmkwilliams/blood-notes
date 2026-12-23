@@ -6087,6 +6087,7 @@ impl AppState {
             PaletteEntry::Tag(tc) => {
                 self.filter_mode = FilterMode::All;
                 self.selected_tag = Some(tc.tag);
+                tx.motion_curve(crate::ui::sidebar_motion());
                 self.set_sidebar_open(true);
                 self.refresh_lists();
                 self.reconcile_active();
@@ -6105,7 +6106,10 @@ impl AppState {
                 "go_all" => self.go_to_filter(FilterMode::All),
                 "go_lists" => self.go_to_filter(FilterMode::Lists),
                 "go_trash" => self.go_to_filter(FilterMode::Trash),
-                "toggle_sidebar" => self.toggle_sidebar(),
+                "toggle_sidebar" => {
+                    tx.motion_curve(crate::ui::sidebar_motion());
+                    self.toggle_sidebar();
+                }
                 "toggle_theme" => self.toggle_theme(),
                 "system_theme" => self.use_system_theme(),
                 "sync_settings" => self.open_sync_modal(),

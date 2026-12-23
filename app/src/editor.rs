@@ -55,7 +55,8 @@ pub fn editor_view(
             .on_focus_change(|s: &mut AppState, focused, _| s.on_doc_focus(focused));
     }
 
-    let mut inner = page_column(mobile).child(doc_field);
+    let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
+    let mut inner = page_column(mobile, focus_mode).child(doc_field);
 
     // Quiet borderless `#tag` pills live unobtrusively below the prose when the note has tags.
     if !note.tags.is_empty() {
@@ -267,12 +268,21 @@ pub fn next_number(counters: &mut [usize; 4], blk: &BlockItem) -> usize {
 }
 
 /// The content column Note and List views share, so switching between them never jumps.
-pub fn page_column(mobile: bool) -> El {
+/// In desktop Focus Mode the outer 8pt card padding + 1pt border disappear, so top padding
+/// absorbs those exact 9pt (`56 + 9 = 65pt`) to keep the document's `y` rock-solid.
+pub fn page_column(mobile: bool, focus_mode: bool) -> El {
     col()
+        .key("page-column")
         .w_full()
         .max_w(EDITOR_MAX_WIDTH)
         .px(if mobile { MOBILE_GUTTER } else { 44.0 })
-        .pt(if mobile { 58.0 } else { 56.0 })
+        .pt(if mobile {
+            58.0
+        } else if focus_mode {
+            65.0
+        } else {
+            56.0
+        })
         .pb(48.0)
         .gap(10.0)
 }
