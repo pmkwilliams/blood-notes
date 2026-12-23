@@ -207,7 +207,11 @@ fn text_button<M>(
         .on_press(on_press)
         .child(
             text(label)
-                .font(ty::SMALL_MEDIUM)
+                .font(if mobile {
+                    ty::filter(true)
+                } else {
+                    ty::SMALL_MEDIUM
+                })
                 .color(rest)
                 .group_color(hot),
         );
@@ -239,7 +243,7 @@ pub fn icon_button<M>(
     on_press: impl IntoPressHandler<M>,
 ) -> El {
     let hot = if destructive { t.accent_red } else { t.ink };
-    let icon_size = if size >= TOUCH_TARGET { 16.0 } else { 13.0 };
+    let icon_size = if size >= TOUCH_TARGET { 19.0 } else { 13.0 };
     el().key(key)
         .label(label)
         .size(size, size)
@@ -293,7 +297,7 @@ pub fn chrome_button<M>(
         .cursor(Cursor::Pointer)
         .on_press(on_press)
         .child(
-            icon(glyph, if mobile { 18.0 } else { 16.0 })
+            icon(glyph, if mobile { 21.0 } else { 16.0 })
                 .color(t.ink_muted)
                 .group_color(t.ink),
         );

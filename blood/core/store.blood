@@ -312,14 +312,21 @@ priv fn refresh_note(mut s: Store, id: str) needs { std.sys.Fs } fails { StoreEr
     let preview: str = ""
     let total: i64 = 0
     let done: i64 = 0
+    let title_plain = std.text.trim(plain_text(n.title))
+    let skipped_title = false
     for b in blocks {
         if b.block_type == "todo" {
             total += 1
             if b.checked { done += 1 }
         }
         if preview.len() < 160 && b.block_type != "divider" && !b.content.is_empty() {
-            if !preview.is_empty() { preview.push(if n.kind == "list" { ", " } else { " " }) }
-            preview.push(std.text.trim(plain_text(b.content)))
+            let chunk = std.text.trim(plain_text(b.content))
+            if !skipped_title && n.kind == "note" && !title_plain.is_empty() && chunk == title_plain {
+                skipped_title = true
+            } else {
+                if !preview.is_empty() { preview.push(if n.kind == "list" { ", " } else { " " }) }
+                preview.push(chunk)
+            }
         }
     }
     let newest = int_at(query(mut s, "SELECT MAX(updated_at) FROM blocks WHERE note_id = ?", [text(id)])?, 0, 0)

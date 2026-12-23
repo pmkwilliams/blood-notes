@@ -44,13 +44,13 @@ pub const SIDEBAR_WIDTH: f32 = 272.0;
 pub const HEADER_HEIGHT: f32 = 46.0;
 
 /// Mobile header height for both panes.
-pub const HEADER_HEIGHT_MOBILE: f32 = 52.0;
+pub const HEADER_HEIGHT_MOBILE: f32 = 54.0;
 
 /// Smallest touch target on mobile.
 pub const TOUCH_TARGET: f32 = 44.0;
 
 /// Horizontal gutter shared by everything in the mobile layout.
-pub const MOBILE_GUTTER: f32 = 16.0;
+pub const MOBILE_GUTTER: f32 = 20.0;
 
 /// Distraction-free centered editor canvas maximum width (~75–78 chars/line).
 pub const EDITOR_MAX_WIDTH: f32 = 640.0;
@@ -301,10 +301,10 @@ pub mod ty {
         .lh(34.0)
         .tracking(-0.55);
 
-    pub const TITLE_MOBILE: TextStyle = TextStyle::new(24.0, 600.0)
+    pub const TITLE_MOBILE: TextStyle = TextStyle::new(28.0, 600.0)
         .family(Family::Sans)
-        .lh(30.0)
-        .tracking(-0.45);
+        .lh(36.0)
+        .tracking(-0.5);
 
     pub const H1: TextStyle = TextStyle::new(22.0, 600.0)
         .family(Family::Sans)
@@ -371,68 +371,82 @@ pub mod ty {
         .family(Family::Mono)
         .lh(14.0);
 
-    // Mobile is read at arm's length: 16pt body, nothing under 12pt.
+    // Mobile is read at arm's length: generous UpNote-grade type scale.
 
-    const BODY_MOBILE: TextStyle = TextStyle::new(16.0, 400.0)
+    const H1_MOBILE: TextStyle = TextStyle::new(28.0, 600.0)
         .family(Family::Sans)
-        .lh(24.0);
+        .lh(36.0)
+        .tracking(-0.5);
 
-    const BODY_MEDIUM_MOBILE: TextStyle = TextStyle::new(16.0, 500.0)
+    const BODY_MOBILE: TextStyle = TextStyle::new(18.0, 400.0)
         .family(Family::Sans)
-        .lh(24.0);
+        .lh(28.0);
 
-    const QUOTE_MOBILE: TextStyle = TextStyle::new(16.0, 400.0)
+    const BODY_MEDIUM_MOBILE: TextStyle = TextStyle::new(18.0, 500.0)
+        .family(Family::Sans)
+        .lh(28.0);
+
+    const QUOTE_MOBILE: TextStyle = TextStyle::new(18.0, 400.0)
         .family(Family::Sans)
         .italic()
-        .lh(24.0);
+        .lh(28.0);
 
-    const H2_MOBILE: TextStyle = TextStyle::new(19.0, 600.0)
+    const H2_MOBILE: TextStyle = TextStyle::new(22.0, 600.0)
+        .family(Family::Sans)
+        .lh(30.0)
+        .tracking(-0.3);
+
+    const H3_MOBILE: TextStyle = TextStyle::new(19.0, 600.0)
+        .family(Family::Sans)
+        .lh(26.0)
+        .tracking(-0.15);
+
+    const BRAND_MOBILE: TextStyle = TextStyle::new(20.0, 600.0)
         .family(Family::Sans)
         .lh(26.0)
         .tracking(-0.2);
 
-    const H3_MOBILE: TextStyle = TextStyle::new(17.0, 600.0)
+    const FILTER_MOBILE: TextStyle = TextStyle::new(16.0, 500.0)
         .family(Family::Sans)
-        .lh(24.0)
-        .tracking(-0.1);
+        .lh(22.0);
 
-    const BRAND_MOBILE: TextStyle = TextStyle::new(16.0, 600.0)
+    const ROW_TITLE_MOBILE: TextStyle = TextStyle::new(17.5, 600.0)
         .family(Family::Sans)
-        .lh(22.0)
-        .tracking(-0.1);
-
-    const FILTER_MOBILE: TextStyle = TextStyle::new(14.0, 500.0)
-        .family(Family::Sans)
-        .lh(20.0);
+        .lh(23.0)
+        .tracking(-0.15);
 
     const GROUP: TextStyle = TextStyle::new(11.0, 500.0)
         .family(Family::Sans)
         .lh(14.0);
 
-    const GROUP_MOBILE: TextStyle = TextStyle::new(12.0, 500.0)
+    const GROUP_MOBILE: TextStyle = TextStyle::new(13.0, 500.0)
         .family(Family::Sans)
-        .lh(16.0);
+        .lh(18.0);
 
-    const PREVIEW_MOBILE: TextStyle = TextStyle::new(14.0, 400.0)
+    const PREVIEW_MOBILE: TextStyle = TextStyle::new(15.0, 400.0)
         .family(Family::Sans)
-        .lh(20.0);
+        .lh(21.0);
 
-    const CODE_MOBILE: TextStyle = TextStyle::new(14.0, 400.0)
+    const CODE_MOBILE: TextStyle = TextStyle::new(15.0, 400.0)
+        .family(Family::Mono)
+        .lh(23.0);
+
+    const SECTION_MOBILE: TextStyle = TextStyle::new(13.0, 600.0)
+        .family(Family::Sans)
+        .lh(18.0)
+        .tracking(0.5);
+
+    const META_MOBILE: TextStyle = TextStyle::new(13.5, 400.0)
+        .family(Family::Sans)
+        .lh(18.0);
+
+    const MONO_FIELD_MOBILE: TextStyle = TextStyle::new(15.0, 400.0)
         .family(Family::Mono)
         .lh(21.0);
 
-    const SECTION_MOBILE: TextStyle = TextStyle::new(12.0, 600.0)
+    const TOOLBAR_MOBILE: TextStyle = TextStyle::new(17.0, 500.0)
         .family(Family::Sans)
-        .lh(16.0)
-        .tracking(0.6);
-
-    const META_MOBILE: TextStyle = TextStyle::new(12.0, 500.0)
-        .family(Family::Mono)
-        .lh(16.0);
-
-    const MONO_FIELD_MOBILE: TextStyle = TextStyle::new(14.0, 400.0)
-        .family(Family::Mono)
-        .lh(20.0);
+        .lh(22.0);
 
     const fn pick(mobile: bool, on_mobile: TextStyle, on_desktop: TextStyle) -> TextStyle {
         if mobile { on_mobile } else { on_desktop }
@@ -445,7 +459,7 @@ pub mod ty {
 
     /// Line height of [`body`], for centering controls on a first line.
     pub const fn body_line(mobile: bool) -> f32 {
-        if mobile { 24.0 } else { 26.0 }
+        if mobile { 28.0 } else { 26.0 }
     }
 
     pub const fn body_medium(mobile: bool) -> TextStyle {
@@ -454,6 +468,15 @@ pub mod ty {
 
     pub const fn quote(mobile: bool) -> TextStyle {
         pick(mobile, QUOTE_MOBILE, QUOTE)
+    }
+
+    /// First-line headline (or leading H1) in a note.
+    pub const fn headline(mobile: bool) -> TextStyle {
+        pick(mobile, H1_MOBILE, TITLE)
+    }
+
+    pub const fn h1(mobile: bool) -> TextStyle {
+        pick(mobile, H1_MOBILE, H1)
     }
 
     pub const fn h2(mobile: bool) -> TextStyle {
@@ -471,7 +494,12 @@ pub mod ty {
 
     /// Note and palette row titles.
     pub const fn row_title(mobile: bool) -> TextStyle {
-        pick(mobile, BODY_MEDIUM_MOBILE, UI_MEDIUM)
+        pick(mobile, ROW_TITLE_MOBILE, UI_MEDIUM)
+    }
+
+    /// Toolbar navigation text (`Notes`, `Done`, `Pinned`).
+    pub const fn toolbar(mobile: bool) -> TextStyle {
+        pick(mobile, TOOLBAR_MOBILE, SMALL_MEDIUM)
     }
 
     /// The line of text under a note row's title.

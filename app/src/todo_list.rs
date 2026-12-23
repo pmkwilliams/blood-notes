@@ -29,7 +29,7 @@ struct Metrics {
 
 fn metrics(mobile: bool) -> Metrics {
     if mobile {
-        Metrics { row: 48.0, checkbox: 20.0, text_pad: 12.0, control: TOUCH_TARGET }
+        Metrics { row: 54.0, checkbox: 22.0, text_pad: 13.0, control: TOUCH_TARGET }
     } else {
         Metrics { row: 42.0, checkbox: 18.0, text_pad: 8.0, control: 24.0 }
     }

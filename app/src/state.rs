@@ -71,6 +71,8 @@ pub struct SlashMenuState {
     pub block_id: String,
     pub query: String,
     pub selected: usize,
+    /// Opened from the mobile formatting bar rather than by typing `/`: preserves existing text.
+    pub from_button: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -990,7 +992,7 @@ impl AppState {
     }
 
     /// Live text of a block, including keystrokes that haven't been persisted yet.
-    fn block_text(&self, block: &BlockItem) -> String {
+    pub fn block_text(&self, block: &BlockItem) -> String {
         self.block_edits
             .get(&block.id)
             .map_or_else(|| block.content.clone(), |e| e.text.clone())
@@ -1014,10 +1016,40 @@ impl AppState {
         self.flush_pending_edits();
     }
 
+    /// Keeps a Note's stored `title` derived from its first non-empty block (UpNote-style
+    /// unified headline) so sidebar rows, search, sync, and MCP always match Block 0.
+    fn sync_derived_note_title(&mut self) {
+        if self.detached_deleted_note {
+            return;
+        }
+        let Some((note_id, current_title, derived)) = self.active_note.as_ref().and_then(|n| {
+            if n.kind != "note" || n.trashed {
+                return None;
+            }
+            let derived = derived_note_title(n, &self.block_edits);
+            (derived != n.title).then(|| (n.id.clone(), n.title.clone(), derived))
+        }) else {
+            return;
+        };
+        let _ = current_title;
+        if let Ok(summary) = self
+            .core
+            .update_note_meta(&note_id, Some(&derived), None, None, None)
+        {
+            if let Some(active) = self.active_note.as_mut().filter(|n| n.id == note_id) {
+                active.apply_summary(summary);
+                self.title_edit = TextEdit::new(active.title.clone());
+            }
+            self.last_external_stamp = self.core.external_change_stamp();
+            self.refresh_lists();
+        }
+    }
+
     /// After every write that landed: tells sync, and ends a save error once nothing waits.
     /// Does not overwrite `last_external_stamp` (which `reload_active_note_preserve_edits`
     /// captures *before* `get_note`) so concurrent out-of-process MCP writes are never swallowed.
     fn notify_local_change(&mut self) {
+        self.sync_derived_note_title();
         if !self.has_unsaved_edits() {
             self.save_error = None;
         }
@@ -1732,10 +1764,11 @@ impl AppState {
                         .find(|b| b.id == menu.block_id)
                         .is_some_and(|b| {
                             b.block_type != "code"
-                                && b.content.starts_with('/')
-                                && !b.content.contains(char::is_whitespace)
+                                && (menu.from_button
+                                    || (b.content.starts_with('/')
+                                        && !b.content.contains(char::is_whitespace)))
                         });
-                if slash_target_changed || !still_slash {
+                if (!menu.from_button && slash_target_changed) || !still_slash {
                     self.slash_menu = None;
                 }
             }
@@ -1815,24 +1848,43 @@ impl AppState {
             self.refresh_lists();
             self.mobile_pane = MobilePane::Editor;
             if let Some(tx) = tx {
-                tx.focus_when_shown("note-title-input", false);
+                if kind == "note" {
+                    if let Some(first_id) = self
+                        .active_note
+                        .as_ref()
+                        .and_then(|n| n.blocks.first())
+                        .map(|b| b.id.clone())
+                    {
+                        self.focus_block_at(&first_id, 0, tx);
+                    }
+                } else {
+                    tx.focus_when_shown("note-title-input", false);
+                }
             }
             return;
         }
         let initial_blocks = if kind == "note" {
-            Some(vec![NewBlockInput::paragraph("")])
+            // UpNote-style unified headline: Block 0 starts as an ordinary `h1` block.
+            Some(vec![NewBlockInput::typed("h1", "")])
         } else {
             None
         };
         let created = self.core.create_note("", kind, initial_blocks, false);
         if let Some(detail) = self.landed(created) {
             let id = detail.id.clone();
+            let first_block = detail.blocks.first().map(|b| b.id.clone());
             self.refresh_lists();
             self.select_note(&id);
             self.fresh_note_ids.push(id);
             self.notify_local_change();
             if let Some(tx) = tx {
-                tx.focus_when_shown("note-title-input", false);
+                if kind == "note" {
+                    if let Some(bid) = first_block {
+                        self.focus_block_at(&bid, 0, tx);
+                    }
+                } else {
+                    tx.focus_when_shown("note-title-input", false);
+                }
             }
         }
     }
@@ -3147,7 +3199,13 @@ impl AppState {
 
         // 2. Live Markdown prefix shortcuts (immediate commit — structural change).
         // Skip if the block already held a literal prefix (e.g. a preserved unmatched opening fence).
-        if existing.block_type == "paragraph"
+        let base_empty = self
+            .pending_blocks
+            .get(block_id)
+            .map_or(existing.content.is_empty(), |p| p.block.content.is_empty());
+        let can_trigger_md =
+            existing.block_type == "paragraph" || (existing.block_type == "h1" && base_empty);
+        if can_trigger_md
             && detect_markdown_shortcut(&existing.content).is_none()
             && let Some((new_type, rest, checked)) = detect_markdown_shortcut(&raw_text)
         {
@@ -3194,6 +3252,7 @@ impl AppState {
                 block_id: block.id.clone(),
                 query,
                 selected: 0,
+                from_button: false,
             });
         } else if self
             .slash_menu
@@ -3219,6 +3278,13 @@ impl AppState {
             && let Some(blk) = active.blocks.iter_mut().find(|b| b.id == block.id)
         {
             blk.content = content.clone();
+            if active.kind == "note" {
+                let derived = derived_note_title(active, &self.block_edits);
+                active.title = derived.clone();
+                if let Some(row) = self.notes.iter_mut().find(|n| n.id == active.id) {
+                    row.title = derived;
+                }
+            }
         }
         self.pending_blocks.insert(
             block.id.clone(),
@@ -3632,10 +3698,14 @@ impl AppState {
             .get(&existing.id)
             .map(|e| e.text.clone())
             .unwrap_or_else(|| existing.content.clone());
-        if !existing_text.starts_with('/') {
+        if !menu.from_button && !existing_text.starts_with('/') {
             return;
         }
-        let cleaned = String::new();
+        let cleaned = if menu.from_button && !existing_text.starts_with('/') {
+            existing_text.clone()
+        } else {
+            String::new()
+        };
 
         let outcome = if block_type == "divider" {
             self.turn_into_divider(&existing, &cleaned, tx)
@@ -3646,7 +3716,7 @@ impl AppState {
             }
             res
         };
-        if matches!(outcome, WriteOutcome::Saved { .. }) {
+        if matches!(outcome, WriteOutcome::Saved { .. }) && !menu.from_button {
             // Undo gives back the line without the command typed into it: rewrite the typing
             // step directly beneath the just-pushed EditBlocks step.
             let edit_step = self.undo_stack.pop();
@@ -3655,6 +3725,119 @@ impl AppState {
                 self.undo_stack.push(step);
             }
         }
+    }
+
+    /// Mobile formatting bar: toggles the focused block between Heading 1 and Body paragraph.
+    pub fn toggle_heading_active_block(&mut self, tx: &mut Tx) {
+        if !self.active_is_editable() {
+            return;
+        }
+        let Some(block_id) = self.focused_block_id.clone() else {
+            return;
+        };
+        if self.flush_pending_edits_checked() {
+            return;
+        }
+        let Some(existing) = self.active_block(&block_id).cloned() else {
+            return;
+        };
+        if existing.block_type == "divider" || existing.block_type == "code" {
+            return;
+        }
+        let caret = self
+            .block_edits
+            .get(&block_id)
+            .map(|e| e.range().1)
+            .unwrap_or(existing.content.len());
+        let text = self.block_text(&existing);
+        let next_type = if matches!(existing.block_type.as_str(), "h1" | "h2" | "h3") {
+            "paragraph"
+        } else {
+            "h1"
+        };
+        self.slash_menu = None;
+        if matches!(
+            self.change_type(&existing, next_type, &text, false, &text),
+            WriteOutcome::Saved { .. }
+        ) {
+            self.focus_block_at(&block_id, caret.min(text.len()), tx);
+        }
+    }
+
+    /// Mobile formatting bar: toggles the focused block between a To-Do item and Body paragraph.
+    pub fn toggle_todo_active_block(&mut self, tx: &mut Tx) {
+        if !self.active_is_editable() {
+            return;
+        }
+        let Some(block_id) = self.focused_block_id.clone() else {
+            return;
+        };
+        if self.flush_pending_edits_checked() {
+            return;
+        }
+        let Some(existing) = self.active_block(&block_id).cloned() else {
+            return;
+        };
+        if existing.block_type == "divider" || existing.block_type == "code" {
+            return;
+        }
+        let caret = self
+            .block_edits
+            .get(&block_id)
+            .map(|e| e.range().1)
+            .unwrap_or(existing.content.len());
+        let text = self.block_text(&existing);
+        let next_type = if existing.block_type == "todo" {
+            "paragraph"
+        } else {
+            "todo"
+        };
+        self.slash_menu = None;
+        if matches!(
+            self.change_type(&existing, next_type, &text, false, &text),
+            WriteOutcome::Saved { .. }
+        ) {
+            self.focus_block_at(&block_id, caret.min(text.len()), tx);
+        }
+    }
+
+    /// Mobile formatting bar: opens or closes the `/` block menu for the focused block without
+    /// erasing its text.
+    pub fn toggle_slash_for_active_block(&mut self) {
+        if !self.active_is_editable() || self.active_is_list() {
+            return;
+        }
+        let Some(block_id) = self.focused_block_id.clone() else {
+            return;
+        };
+        if self
+            .slash_menu
+            .as_ref()
+            .is_some_and(|m| m.block_id == block_id)
+        {
+            self.slash_menu = None;
+            return;
+        }
+        let Some(existing) = self.active_block(&block_id) else {
+            return;
+        };
+        if existing.block_type == "code" || existing.block_type == "divider" {
+            return;
+        }
+        self.slash_dismissed = None;
+        self.slash_menu = Some(SlashMenuState {
+            block_id,
+            query: String::new(),
+            selected: 0,
+            from_button: true,
+        });
+    }
+
+    /// Mobile formatting bar: dismisses the soft keyboard cleanly while saving edits.
+    pub fn dismiss_mobile_keyboard(&mut self) {
+        self.flush_pending_edits();
+        self.slash_menu = None;
+        self.focused_block_id = None;
     }
 
     /// Takes the slash command typed into `block` out of the undo steps, as if the line had gone
@@ -5229,6 +5412,27 @@ impl AppState {
             }
         }
     }
+}
+
+/// Derives a Note's stored title from the first non-empty line of its first non-empty block
+/// (UpNote-style unified headline: Block 0 is not a separate field).
+pub fn derived_note_title(note: &NoteDetail, edits: &HashMap<String, TextEdit>) -> String {
+    for blk in &note.blocks {
+        if blk.block_type == "divider" {
+            continue;
+        }
+        let raw = edits
+            .get(&blk.id)
+            .map(|e| e.text.as_str())
+            .unwrap_or(blk.content.as_str());
+        for line in raw.lines() {
+            let trimmed = line.trim();
+            if !trimmed.is_empty() {
+                return trimmed.chars().take(160).collect();
+            }
+        }
+    }
+    String::new()
 }
 
 /// Whether nothing is written in a note: no title, no text, no divider.

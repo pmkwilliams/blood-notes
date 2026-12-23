@@ -219,8 +219,12 @@ pub struct NewBlockInput {
 
 impl NewBlockInput {
     pub fn paragraph(content: impl Into<String>) -> Self {
+        Self::typed("paragraph", content)
+    }
+
+    pub fn typed(block_type: impl Into<String>, content: impl Into<String>) -> Self {
         Self {
-            block_type: "paragraph".to_string(),
+            block_type: block_type.into(),
             content: content.into(),
             checked: false,
             indent: 0,
@@ -2179,6 +2183,7 @@ impl InMemoryCore {
             now - 3 * 3600_000,
             now - 2 * 60_000,
             vec![
+                ("h1", "Blood Notes — Local-First Architecture", false, 0),
                 ("paragraph", "Every note and checklist item lives in local bsqlite with deterministic HLC last-write-wins sync across macOS, Android, and MCP agents. #blood #rune #sync", false, 0),
                 ("h2", "Zero-Conflict Block Sync", false, 0),
                 ("paragraph", "Because every checklist item is its own discrete block with a fractional position key, toggling an item offline on Android while appending a new item on macOS merges cleanly without conflict files.", false, 0),
@@ -2192,8 +2197,10 @@ impl InMemoryCore {
             ],
         );
 
-        if let Some(code) = inner.blocks.get_mut("note-arch-b10") {
-            code.props_json = r#"{"lang":"rust"}"#.to_string();
+        for blk in inner.blocks.values_mut() {
+            if blk.note_id == "note-arch" && blk.block_type == "code" {
+                blk.props_json = r#"{"lang":"rust"}"#.to_string();
+            }
         }
 
         // 2. Pinned Shopping List
@@ -2246,6 +2253,7 @@ impl InMemoryCore {
             now - 36 * 3600_000,
             now - 4 * 3600_000,
             vec![
+                ("h1", "HLC Clock & Fractional Indexing", false, 0),
                 ("paragraph", "Hybrid Logical Clocks combine wall-clock milliseconds with a monotonic 4-digit counter and stable device ID suffix. #sync #blood", false, 0),
                 ("bullet", "Format: <ms_13>-<counter_4>-<device_8>", false, 0),
                 ("bullet", "Ordering: plain lexicographic UTF-8 comparison", false, 0),
@@ -2263,6 +2271,7 @@ impl InMemoryCore {
             now - 72 * 3600_000,
             now - 22 * 3600_000,
             vec![
+                ("h1", "Espresso Dial-in Log", false, 0),
                 ("paragraph", "Sey Colombia Pink Bourbon — 18.5g in, 44g out in 29s at 93°C. Bright blood orange acidity and syrupy finish. #coffee", false, 0),
                 ("numbered", "Grind setting 2.4 on flat burrs", false, 0),
                 ("numbered", "6 second low-pressure pre-infusion at 2 bar", false, 0),
@@ -2279,7 +2288,10 @@ impl InMemoryCore {
             true,
             now - 120 * 3600_000,
             now - 96 * 3600_000,
-            vec![("paragraph", "Superseded by bsqlite schema v1. #archive", false, 0)],
+            vec![
+                ("h1", "Old Migration Scratchpad", false, 0),
+                ("paragraph", "Superseded by bsqlite schema v1. #archive", false, 0),
+            ],
         );
 
         drop(inner);
@@ -2403,9 +2415,23 @@ impl InMemoryInner {
             .iter()
             .filter(|b| b.block_type == "todo" && b.checked)
             .count() as i64;
+        let title_trimmed = note.title.trim();
+        let mut skipped_title = false;
         let preview = blocks
             .iter()
-            .find(|b| !b.content.trim().is_empty() && b.block_type != "divider")
+            .filter(|b| !b.content.trim().is_empty() && b.block_type != "divider")
+            .find(|b| {
+                let line = b.content.lines().next().unwrap_or("").trim();
+                if !skipped_title
+                    && note.kind == "note"
+                    && !title_trimmed.is_empty()
+                    && line == title_trimmed
+                {
+                    skipped_title = true;
+                    return false;
+                }
+                true
+            })
             .map(|b| b.content.lines().next().unwrap_or("").trim().to_string())
             .unwrap_or_default();
         NoteSummary {

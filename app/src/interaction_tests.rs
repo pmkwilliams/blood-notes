@@ -278,7 +278,12 @@ fn shortcuts_close_open_modals_and_accept_either_case() {
         command(&mut rt, ch, shift);
         assert!(!rt.state.palette_open);
         assert_eq!(rt.state.active_note.as_ref().unwrap().kind, kind);
-        assert_eq!(focused(&rt), "note-title-input");
+        let expected_focus = if kind == "note" {
+            block_input_key(&blocks(&rt)[0].id)
+        } else {
+            "note-title-input".to_string()
+        };
+        assert_eq!(focused(&rt), expected_focus);
 
         rt.update(|s, _| s.open_sync_modal());
         settle(&mut rt);
@@ -365,10 +370,10 @@ fn arrows_walk_every_line_before_leaving_a_block() {
     press(&mut rt, Key::Down);
     assert_eq!(focused(&rt), first);
 
-    // Up from the first line reaches the title; Down and Enter come back.
+    // Up from the first line in a unified note stays on Block 0 (no separate title box).
     press(&mut rt, Key::Up);
     press(&mut rt, Key::Up);
-    assert_eq!(focused(&rt), "note-title-input");
+    assert_eq!(focused(&rt), first);
     press(&mut rt, Key::Down);
     assert_eq!(focused(&rt), first);
 }
@@ -423,9 +428,11 @@ fn new_notes_and_lists_start_in_an_empty_title() {
     let mut rt = runtime(AppState::new_empty_for_test(), DESKTOP);
     click(&mut rt, "btn-new-note");
     assert_eq!(rt.state.active_note.as_ref().unwrap().title, "");
-    assert_eq!(focused(&rt), "note-title-input");
-    press(&mut rt, Key::Enter);
+    assert_eq!(blocks(&rt)[0].block_type, "h1");
     assert_eq!(focused(&rt), block_input_key(&blocks(&rt)[0].id));
+    press(&mut rt, Key::Enter);
+    assert_eq!(blocks(&rt)[1].block_type, "paragraph");
+    assert_eq!(focused(&rt), block_input_key(&blocks(&rt)[1].id));
 
     click(&mut rt, "btn-new-list");
     assert_eq!(rt.state.active_note.as_ref().unwrap().title, "");
@@ -551,7 +558,7 @@ fn slash_menu_floats_scrolls_and_dismisses() {
     press(&mut rt, Key::Backspace);
     type_text(&mut rt, "/");
     assert!(rt.state.slash_menu.is_some());
-    click(&mut rt, "note-title-input");
+    click(&mut rt, "btn-toggle-pin");
     assert!(rt.state.slash_menu.is_none());
 }
 
@@ -762,14 +769,19 @@ fn trashed_notes_are_read_only_until_restored() {
     type_text(&mut rt, "x/");
     press(&mut rt, Key::Enter);
     press(&mut rt, Key::Backspace);
-    let todo = blocks(&rt)[5].id.clone();
+    let todo = blocks(&rt)
+        .iter()
+        .find(|b| b.block_type == "todo" && !b.checked)
+        .unwrap()
+        .id
+        .clone();
     click(&mut rt, &format!("inline-todo-check-{todo}"));
     rt.update(|s, _| {
         s.toggle_pin_active();
         s.flush_pending_edits();
     });
     assert_eq!(contents(&rt), before);
-    assert!(!blocks(&rt)[5].checked);
+    assert!(!blocks(&rt).iter().find(|b| b.id == todo).unwrap().checked);
     // Its pin can't be changed here, and comes back with it.
     assert!(rt.state.active_note.as_ref().unwrap().pinned);
     assert!(rt.state.slash_menu.is_none());
@@ -1215,7 +1227,7 @@ fn mobile_text_is_readable_at_arms_length() {
             let done = note == "list-market" && block.checked;
             if !done {
                 let field = element(&rt, &block_input_key(&block.id));
-                assert_eq!(field.text_style.unwrap().size, 16.0);
+                assert_eq!(field.text_style.unwrap().size, 18.0);
             }
         }
         rt.update(|s, _| s.mobile_pane = MobilePane::List);
@@ -1247,11 +1259,16 @@ fn headers_and_titles_line_up() {
     assert_eq!((side[1], side[3]), (bar[1], bar[3]));
     assert_eq!(bar[3], 46.0);
     for size in [DESKTOP, MOBILE] {
-        let title = |id: &str| {
+        let first_top = |id: &str| {
             let rt = demo(id, size);
-            element(&rt, "note-title-input").rect[..2].to_vec()
+            let key = if rt.state.active_is_list() {
+                "note-title-input".to_string()
+            } else {
+                block_input_key(&blocks(&rt)[0].id)
+            };
+            element(&rt, &key).rect[..2].to_vec()
         };
-        assert_eq!(title("list-release"), title("note-coffee"));
+        assert_eq!(first_top("list-release"), first_top("note-coffee"));
     }
     assert!(rt.duplicate_keys().is_empty());
     rt.update(|s, _| s.select_note("list-market"));
@@ -1560,8 +1577,10 @@ fn long_text_grows_without_a_cap_and_only_the_page_scrolls() {
         let id = blocks(&rt)[0].id.clone();
         let text = element(&rt, &block_input_key(&id)).rect[3];
         assert!(text > 20.0 * 22.5, "{kind} text is {text}pt tall");
-        let title = element(&rt, "note-title-input").rect[3];
-        assert!(title > 4.0 * 30.0, "{kind} title is {title}pt tall");
+        if kind == "list" {
+            let title = element(&rt, "note-title-input").rect[3];
+            assert!(title > 4.0 * 30.0, "{kind} title is {title}pt tall");
+        }
 
         // The auto-growing field used to sit in a viewport of its own, keyed `scroll`.
         assert!(rt.find("scroll").is_none(), "{kind} has a nested scroller");
@@ -1840,15 +1859,13 @@ fn unsaved_text_is_kept_shown_and_saved_once_the_core_recovers() {
     *core.failing.lock().unwrap() = vec!["upsert_block", "update_note_meta"];
     focus_block(&mut rt, 0, 5);
     type_text(&mut rt, " world");
-    click(&mut rt, "note-title-input");
-    press(&mut rt, Key::End);
-    type_text(&mut rt, "!");
+    rt.update(|s, _| s.flush_pending_edits());
     finish_animations(&mut rt);
     assert_eq!(rt.state.save_error.as_deref(), Some("disk full"));
     assert!(rt.find("save-error-bar").is_some());
     assert_eq!(stored(&core, &rt), ["Hello"]);
 
-    // Another note and back: both edits are still there. So is a copy of them.
+    // Another note and back: the unsaved edit is still there. So is a copy of it.
     let id = rt.state.active_note.as_ref().unwrap().id.clone();
     let other = core.inner.create_note("Other", "note", None, false).unwrap().id;
     rt.update(|s, tx| {
@@ -1858,16 +1875,15 @@ fn unsaved_text_is_kept_shown_and_saved_once_the_core_recovers() {
     });
     settle(&mut rt);
     assert_eq!(contents(&rt), ["Hello world"]);
-    assert_eq!(rt.state.title_edit.text, "Test!");
     let copied = rt.take_copy_request().unwrap();
-    assert!(copied.contains("Hello world") && copied.contains("Test!"), "{copied:?}");
+    assert!(copied.contains("Hello world"), "{copied:?}");
 
     core.failing.lock().unwrap().clear();
     click(&mut rt, "btn-save-retry");
     assert_eq!(rt.state.save_error, None);
     assert!(rt.find("save-error-bar").is_none());
     assert_eq!(stored(&core, &rt), ["Hello world"]);
-    assert_eq!(core.inner.get_note(&id).unwrap().title, "Test!");
+    assert_eq!(core.inner.get_note(&id).unwrap().title, "Hello world");
 }
 
 #[test]
@@ -2212,7 +2228,10 @@ fn blank_notes_are_reused_and_cleaned_up() {
     let blank = rt.state.active_note.as_ref().unwrap().id.clone();
     command(&mut rt, 'n', false);
     assert_eq!(rt.state.active_note.as_ref().unwrap().id, blank);
-    assert_eq!((count(&rt), focused(&rt).as_str()), (all + 1, "note-title-input"));
+    assert_eq!(
+        (count(&rt), focused(&rt).as_str()),
+        (all + 1, block_input_key(&blocks(&rt)[0].id).as_str())
+    );
 
     // A list instead: the blank note goes. Leaving that untouched, so does the list.
     command(&mut rt, 'l', true);
@@ -2452,8 +2471,9 @@ fn a_hidden_sidebar_leaves_search_and_new_note_behind() {
     assert!(rt.state.palette_open);
     press(&mut rt, Key::Escape);
     click(&mut rt, "toolbar-new-note-btn");
-    assert_eq!(focused(&rt), "note-title-input");
-    assert_eq!(rt.state.title_edit.text, "");
+    assert_eq!(focused(&rt), block_input_key(&blocks(&rt)[0].id));
+    assert_eq!(blocks(&rt)[0].block_type, "h1");
+    assert_eq!(rt.state.active_note.as_ref().unwrap().title, "");
 }
 
 #[test]
@@ -2506,8 +2526,10 @@ fn the_empty_page_below_the_text_takes_the_caret() {
 fn mobile_notes_have_indent_controls_while_an_item_is_edited() {
     let mut rt = note_with(&[("paragraph", "Text"), ("bullet", "Item")], "note");
     rt.set_viewport(MOBILE, 2.0);
-    focus_block(&mut rt, 0, 0);
-    assert!(rt.find("note-edit-dock").is_none());
+    let p_id = focus_block(&mut rt, 0, 0);
+    // Formatting dock stays available on prose blocks, without indent arrows.
+    assert!(rt.find("note-edit-dock").is_some());
+    assert!(rt.find(&format!("todo-indent-{p_id}")).is_none());
     let id = focus_block(&mut rt, 1, 0);
     rt.set_keyboard_inset(300.0);
     finish_animations(&mut rt);
@@ -2548,8 +2570,9 @@ fn titles_hide_their_tags_at_rest_and_survive_clear() {
 
 #[test]
 fn converting_a_note_never_moves_nested_text_sideways() {
-    for (size, step) in [(DESKTOP, 30.0), (MOBILE, 34.0)] {
+    for (size, step) in [(DESKTOP, 30.0), (MOBILE, 38.0)] {
         assert_eq!(crate::editor::marker_width(size == MOBILE), step);
+        let cb = if size == MOBILE { 22.0 } else { 18.0 };
         for kind in ["todo", "bullet", "numbered"] {
             let lines = [(kind, "Zero", 0), (kind, "One", 1), (kind, "Two", 2), (kind, "Three", 3)];
             let mut state = state_with(&lines, "note");
@@ -2567,7 +2590,7 @@ fn converting_a_note_never_moves_nested_text_sideways() {
             if kind == "todo" {
                 let id = &blocks(&rt)[1].id;
                 let hit = element(&rt, &format!("inline-todo-check-{id}")).rect;
-                let square = hit[0] + (hit[2] - 18.0) / 2.0;
+                let square = hit[0] + (hit[2] - cb) / 2.0;
                 assert!((square - in_note[0]).abs() < 0.01, "{square} {in_note:?}");
             }
             rt.update(|s, _| s.toggle_kind_active());
@@ -3010,11 +3033,11 @@ fn undo_after_toggle_type_and_visiting_another_note_undoes_typing_first() {
 
 #[test]
 fn the_title_shares_the_notes_history() {
-    let mut rt = app_with(&[("paragraph", "Body")], "note");
+    let mut rt = app_with(&[("todo", "Body")], "list");
     click(&mut rt, "note-title-input");
     press(&mut rt, Key::End);
     type_text(&mut rt, "ing");
-    press(&mut rt, Key::Enter);
+    focus_block(&mut rt, 0, 0);
     type_text(&mut rt, "My ");
     let title = |rt: &Rt| {
         let note = rt.state.active_note.as_ref().unwrap();
@@ -3270,7 +3293,7 @@ fn a_note_deleted_elsewhere_keeps_its_text_until_it_is_copied() {
 
         click(&mut rt, "btn-deleted-copy");
         let copied = rt.take_copy_request().unwrap();
-        for text in ["Test edited", "Hello world", "```rust"] {
+        for text in ["Hello world", "```rust"] {
             assert!(copied.contains(text), "{text}");
         }
 
@@ -3772,8 +3795,8 @@ fn remote_delete_and_trash_clear_stale_pending_writes() {
     assert_eq!(live2.blocks.len(), 1);
     assert!(!rt_no_reload.state.has_unsaved_edits());
 
-    // Case B: Remotely renamed + trashed note during debounce — undo + flush must never overwrite Trash.
-    let mut rt3 = note_with(&[("paragraph", "body")], "note");
+    // Case B: Remotely renamed + trashed list during debounce — undo + flush must never overwrite Trash.
+    let mut rt3 = note_with(&[("todo", "body")], "list");
     let note_id3 = rt3.state.active_note.as_ref().unwrap().id.clone();
     click(&mut rt3, "note-title-input");
     type_text(&mut rt3, "Q");
@@ -3892,4 +3915,46 @@ fn completing_every_list_item_shows_calm_all_done_state() {
     }
     click(&mut rt, &format!("todo-check-{}", open_ids[0]));
     assert!(rt.find("list-all-done").is_none());
+}
+
+#[test]
+fn unified_headline_starts_as_h1_returns_to_body_and_unformats() {
+    let mut rt = runtime(AppState::new_empty_for_test(), MOBILE);
+    click(&mut rt, "btn-new-note");
+    let b0 = blocks(&rt)[0].id.clone();
+    assert_eq!(blocks(&rt)[0].block_type, "h1");
+    assert_eq!(focused(&rt), block_input_key(&b0));
+
+    type_text(&mut rt, "First line headline");
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(rt.state.active_note.as_ref().unwrap().title, "First line headline");
+
+    // Return automatically switches to a body paragraph.
+    press(&mut rt, Key::Enter);
+    assert_eq!(blocks(&rt).len(), 2);
+    assert_eq!(blocks(&rt)[1].block_type, "paragraph");
+    type_text(&mut rt, "Body text");
+
+    // Headline is not special: tapping `H` on the mobile bar removes its formatting cleanly.
+    focus_block(&mut rt, 0, 0);
+    click(&mut rt, "btn-mob-heading");
+    assert_eq!(blocks(&rt)[0].block_type, "paragraph");
+    assert_eq!(contents(&rt)[0], "First line headline");
+    click(&mut rt, "btn-mob-heading");
+    assert_eq!(blocks(&rt)[0].block_type, "h1");
+
+    // Backspace at caret 0 also removes heading formatting without deleting text.
+    focus_block(&mut rt, 0, 0);
+    press(&mut rt, Key::Backspace);
+    assert_eq!(blocks(&rt)[0].block_type, "paragraph");
+    assert_eq!(contents(&rt)[0], "First line headline");
+
+    // Tapping `/` on the mobile bar opens the slash menu without erasing text.
+    click(&mut rt, "btn-mob-slash");
+    assert!(rt.state.slash_menu.is_some());
+    rt.update(|_, tx| tx.scroll_into_view("slash-opt-quote"));
+    settle(&mut rt);
+    click(&mut rt, "slash-opt-quote");
+    assert_eq!(blocks(&rt)[0].block_type, "quote");
+    assert_eq!(contents(&rt)[0], "First line headline");
 }

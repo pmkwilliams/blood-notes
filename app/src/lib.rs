@@ -514,7 +514,7 @@ fn scene_desktop_dark_slash(s: &mut AppState) {
     }) else {
         return;
     };
-    let (above, below) = (&note.blocks[1].id, &note.blocks[2].id);
+    let (above, below) = (&note.blocks[2].id, &note.blocks[3].id);
     let _ = s.core.reorder_block(&line.id, Some(above), Some(below));
     s.refresh_lists();
     s.select_note(&note.id);
@@ -523,6 +523,7 @@ fn scene_desktop_dark_slash(s: &mut AppState) {
         block_id: line.id,
         query: String::new(),
         selected: 1,
+        from_button: false,
     });
 }
 
@@ -574,6 +575,17 @@ fn scene_mobile_light_sidebar(s: &mut AppState) {
     s.mobile_pane = MobilePane::List;
 }
 
+fn scene_mobile_dark_note(s: &mut AppState) {
+    *s = AppState::new_demo();
+    s.dark = true;
+    s.select_note("note-arch");
+    s.mobile_pane = MobilePane::Editor;
+    if let Some(first) = s.active_note.as_ref().and_then(|n| n.blocks.first()) {
+        s.focused_block_id = Some(first.id.clone());
+    }
+    s.simulated_keyboard_inset = 300.0;
+}
+
 fn scene_mobile_dark_keyboard(s: &mut AppState) {
     scene_mobile_dark_list(s);
     s.simulated_keyboard_inset = 300.0;
@@ -590,6 +602,7 @@ const SCENES: &[(&str, fn(&mut AppState))] = &[
     ("desktop_dark_sync", scene_desktop_dark_sync),
     ("desktop_dark_tags", scene_desktop_dark_tags),
     ("desktop_dark_collapsed", scene_desktop_dark_collapsed),
+    ("mobile_dark_note", scene_mobile_dark_note),
     ("mobile_dark_list", scene_mobile_dark_list),
     ("mobile_dark_sidebar", scene_mobile_dark_sidebar),
     ("mobile_light_sidebar", scene_mobile_light_sidebar),
@@ -2909,11 +2922,13 @@ mod tests {
             "350ms click after block blur must not reverse remote completion"
         );
 
-        // 2b. Title blur + intervening render frame
-        click_key(&mut rt, "note-title-input");
+        // 2b. Sibling block blur + intervening render frame
+        let other_id = rt.state.active_note.as_ref().unwrap().blocks[0].id.clone();
+        click_key(&mut rt, &block_input_key(&other_id));
         rt.update(|s, tx| {
-            s.title_edit = TextEdit::new("PointerCheckbox Edited");
-            s.on_title_changed(tx);
+            s.block_edits
+                .insert(other_id.clone(), TextEdit::new("PointerCheckbox Edited"));
+            s.on_block_changed(&other_id, tx);
         });
         std::thread::sleep(std::time::Duration::from_millis(2));
         dev_b.toggle_todo(&eggs_id, Some(true)).unwrap();
@@ -3735,8 +3750,9 @@ mod tests {
         assert!(!rt.state.palette_open);
         assert_eq!(rt.state.active_note.as_ref().unwrap().id, "note-coffee");
 
-        // Re-open via Cmd+K key event when palette input is focused / root preview active.
-        click_key(&mut rt, "note-title-input");
+        // Re-open via Cmd+K key event when a block input is focused.
+        let coffee_first = rt.state.active_note.as_ref().unwrap().blocks[0].id.clone();
+        click_key(&mut rt, &block_input_key(&coffee_first));
         rt.key(KeyEvent {
             key: Key::Command('k'),
             mods: Mods {

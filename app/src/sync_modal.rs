@@ -18,8 +18,8 @@ pub fn sync_modal_view(
     window_h: f32,
     insets: (f32, f32),
 ) -> El {
-    let field_h = if mobile { TOUCH_TARGET } else { 38.0 };
-    let gutter = if mobile { 16.0 } else { 20.0 };
+    let field_h = if mobile { 48.0 } else { 38.0 };
+    let gutter = if mobile { 18.0 } else { 20.0 };
 
     let header = row()
         .w_full()
@@ -32,7 +32,7 @@ pub fn sync_modal_view(
         .shrink_by(0.0)
         .child(
             text("Sync & Device Pairing")
-                .font(ty::H3)
+                .font(ty::h3(mobile))
                 .color(t.ink)
                 .grow(1.0)
                 .min_w(0.0),
@@ -420,6 +420,8 @@ fn bare_field(
     text_input(edit, ty::mono_field(mobile))
         .key(key)
         .label(label)
+        .single_line()
+        .clip_rounded(radius::MD)
         .align_y(rune::Align::Center)
         .placeholder(placeholder, t.ink_subtle)
         .color(t.ink)

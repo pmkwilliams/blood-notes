@@ -67,9 +67,9 @@ pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool) -> El {
 
 fn header_row(t: Palette, mobile: bool) -> El {
     let brand = row()
-        .gap(6.0)
+        .gap(if mobile { 8.0 } else { 6.0 })
         .center_y()
-        .child(brand_mark(if mobile { 10.0 } else { 9.0 }, t))
+        .child(brand_mark(if mobile { 12.0 } else { 9.0 }, t))
         .child(text("Blood Notes").font(ty::brand(mobile)).color(t.ink));
 
     let header = row()
@@ -254,7 +254,7 @@ fn filter_strip(s: &AppState, t: Palette, mobile: bool) -> El {
             .expanded(s.tag_popover_open)
             .on_press(|s: &mut AppState| s.toggle_tag_popover())
             .child(
-                icon(&icons::HASH, if mobile { 18.0 } else { 16.0 })
+                icon(&icons::HASH, if mobile { 21.0 } else { 16.0 })
                     .color(if active { t.ink } else { t.ink_muted })
                     .group_color(t.ink),
             );
@@ -647,32 +647,9 @@ fn note_row(
 ) -> El {
     let id = note.id.clone();
     let title = resting_title(note);
+    let age = format_relative_time(note.updated_at, now_ms);
 
-    let top = row()
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .child(
-            text(title)
-                .font(ty::row_title(mobile))
-                .color(t.ink)
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        )
-        .child(
-            text(format_relative_time(note.updated_at, now_ms))
-                .font(ty::meta(mobile))
-                .font_features([(*b"tnum", 1)])
-                .color(if selected && !mobile {
-                    t.ink_muted
-                } else {
-                    t.ink_subtle
-                })
-                .shrink_by(0.0),
-        );
-
-    // Checklist completion text with miniature progress bar, or the first line of text.
+    // Checklist completion text with miniature progress bar, or the first line of body text.
     let snippet = hit.map(|h| h.snippet.as_str()).filter(|s| !s.is_empty());
     let show_list_progress = snippet.is_none() && note.kind == "list" && note.todo_total > 0;
     let preview_text = if let Some(snippet) = snippet {
@@ -680,7 +657,14 @@ fn note_row(
     } else if show_list_progress {
         format!("{} of {} done", note.todo_done, note.todo_total)
     } else {
-        let preview = &note.preview[..resting_text_len(&note.preview, &note.tags)];
+        let mut preview = &note.preview[..resting_text_len(&note.preview, &note.tags)];
+        if note.kind == "note"
+            && !title.is_empty()
+            && title != "Untitled"
+            && let Some(rest) = preview.strip_prefix(&title)
+        {
+            preview = rest.trim();
+        }
         match (preview.is_empty(), note.kind == "list") {
             (false, _) => preview.to_string(),
             (true, true) => "Empty list".to_string(),
@@ -690,7 +674,7 @@ fn note_row(
     let second = if show_list_progress {
         row()
             .w_full()
-            .h(if mobile { 20.0 } else { 16.0 })
+            .h(if mobile { 22.0 } else { 16.0 })
             .gap(8.0)
             .center_y()
             .child(
@@ -704,7 +688,7 @@ fn note_row(
     } else {
         row()
             .w_full()
-            .h(if mobile { 20.0 } else { 16.0 })
+            .h(if mobile { 22.0 } else { 16.0 })
             .center_y()
             .child(
                 text(preview_text)
@@ -716,23 +700,63 @@ fn note_row(
             )
     };
 
-    let mut lines = col()
-        .w_full()
-        .py(if mobile { 13.0 } else { 9.0 })
-        .gap(if mobile { space::S1 } else { 3.0 })
-        .child(top)
-        .child(second);
     let card = el()
         .key(format!("note-item-{}", note.id))
         .w_full()
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_listed_note(&id, tx));
     if mobile {
+        // Mobile uses UpNote-style 3-line generous rows so titles never fight timestamps.
+        let mut lines = col()
+            .w_full()
+            .py(15.0)
+            .gap(5.0)
+            .child(
+                text(title)
+                    .font(ty::row_title(true))
+                    .color(t.ink)
+                    .truncate()
+                    .w_full(),
+            )
+            .child(second)
+            .child(
+                text(age)
+                    .font(ty::meta(true))
+                    .font_features([(*b"tnum", 1)])
+                    .color(t.ink_subtle),
+            );
         if !last {
             lines = lines.border_sides([0.0, 0.0, 1.0, 0.0], t.border);
         }
         return card.px(gutter(true)).press_fill(t.surface).child(lines);
     }
+
+    let top = row()
+        .w_full()
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(title)
+                .font(ty::row_title(false))
+                .color(t.ink)
+                .truncate()
+                .grow(1.0)
+                .min_w(0.0),
+        )
+        .child(
+            text(age)
+                .font(ty::meta(false))
+                .font_features([(*b"tnum", 1)])
+                .color(if selected { t.ink_muted } else { t.ink_subtle })
+                .shrink_by(0.0),
+        );
+
+    let lines = col()
+        .w_full()
+        .py(9.0)
+        .gap(3.0)
+        .child(top)
+        .child(second);
     card.px(inset(false))
         .radius(radius::MD)
         .continuous_corners()
@@ -777,7 +801,7 @@ fn sync_button(s: &AppState, t: Palette, mobile: bool) -> El {
         .child(sync_dot(s, t))
         .child(
             text(label)
-                .font(if mobile { ty::UI } else { ty::SMALL })
+                .font(if mobile { ty::preview(true) } else { ty::SMALL })
                 .color(t.ink_subtle)
                 .group_color(t.ink),
         )
@@ -831,7 +855,7 @@ fn mobile_bottom_bar(s: &AppState, t: Palette) -> El {
         .key("mobile-bottom-bar")
         .w_full()
         .px(gutter(true))
-        .py(8.0)
+        .py(10.0)
         .shrink_by(0.0)
         .justify_between()
         .center_y()
@@ -845,7 +869,7 @@ fn mobile_bottom_bar(s: &AppState, t: Palette) -> El {
         )
         .child(
             row()
-                .gap(8.0)
+                .gap(10.0)
                 .center_y()
                 .child(chrome_button(
                     "btn-new-list",
@@ -858,7 +882,7 @@ fn mobile_bottom_bar(s: &AppState, t: Palette) -> El {
                 .child(
                     el().key("btn-new-note")
                         .label("New note")
-                        .size(TOUCH_TARGET, TOUCH_TARGET)
+                        .size(54.0, 54.0)
                         .center()
                         .radius(radius::PILL)
                         .fill(t.primary_bg)
@@ -871,7 +895,7 @@ fn mobile_bottom_bar(s: &AppState, t: Palette) -> El {
                             s.create_new_note("note", Some(tx))
                         })
                         .child(
-                            icon(&icons::NOTE_PLUS, 18.0)
+                            icon(&icons::NOTE_PLUS, 22.0)
                                 .color(t.primary_fg)
                                 .ml(1.0)
                                 .mb(1.0),

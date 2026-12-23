@@ -20,27 +20,56 @@ use rune::{
 
 /// Text column where list-like blocks start, right of their checkbox, bullet or number, and so
 /// also one level of indent: a nested marker sits flush under its parent's text.
-/// Matches List mode's `(m.row + m.checkbox) / 2.0` (30pt desktop, 34pt mobile) so toggling
+/// Matches List mode's `(m.row + m.checkbox) / 2.0` (30pt desktop, 38pt mobile) so toggling
 /// Note <-> List produces zero horizontal shift.
 const MARKER_WIDTH: f32 = 30.0;
-const CHECKBOX: f32 = 18.0;
 
 pub(crate) const fn marker_width(mobile: bool) -> f32 {
-    if mobile { 34.0 } else { MARKER_WIDTH }
+    if mobile { 38.0 } else { MARKER_WIDTH }
+}
+
+const fn checkbox_size(mobile: bool) -> f32 {
+    if mobile { 22.0 } else { 18.0 }
 }
 
 pub fn editor_view(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool) -> El {
-    let mut blocks_col = col().w_full().pt(space::S2).gap(space::S1);
+    let mut blocks_col = col()
+        .key("blocks-col")
+        .w_full()
+        .gap(if mobile { 6.0 } else { space::S1 });
     let mut counters = [0usize; 4];
     for (idx, blk) in note.blocks.iter().enumerate() {
         let number = next_number(&mut counters, blk);
         blocks_col = blocks_col.child(block_row(s, note, blk, idx, number, t, mobile));
     }
 
-    let mut inner = page_column(mobile)
-        .child(note_title_input(s, note, t, mobile))
-        .child(meta_tags_row(note, s.clock_ms(), t, mobile))
-        .child(blocks_col);
+    // UpNote-style unified canvas: no separate title box or metadata divider between the first
+    // headline and the body. Only show a quiet fallback H1 if a read-only trashed note still has
+    // a legacy separate title that isn't already in Block 0.
+    let mut inner = page_column(mobile);
+    if note.trashed && !note.title.trim().is_empty() {
+        let first_matches = note
+            .blocks
+            .iter()
+            .find(|b| b.block_type != "divider" && !b.content.trim().is_empty())
+            .is_some_and(|b| {
+                b.content.lines().next().unwrap_or("").trim() == note.title.trim()
+            });
+        if !first_matches {
+            inner = inner.child(
+                text(note.title.clone())
+                    .font(ty::headline(mobile))
+                    .color(t.ink),
+            );
+        }
+    }
+    inner = inner.child(blocks_col);
+
+    // Quiet borderless `#tag` pills live unobtrusively below the prose when the note has tags.
+    if !note.tags.is_empty() {
+        inner = inner.child(el().w_full().pt(space::S2).child(note_tags_strip(note, t, mobile)));
+    }
+
     if !note.trashed {
         let mut add_label = text("+ Add block")
             .font(ty::SMALL)
@@ -71,21 +100,107 @@ pub fn editor_view(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool) ->
     }
 }
 
-/// Indent controls for the item being edited, above the keyboard, as List mode has them.
+/// Compact 48pt UpNote-style formatting bar pinned right above the mobile soft keyboard while
+/// editing a note: `/` block menu, To-Do toggle, `H` headline toggle, Undo/Redo, indent controls
+/// on list items, and keyboard dismiss.
 fn mobile_note_dock(s: &AppState, note: &NoteDetail, t: Palette) -> Option<El> {
     let id = s.focused_block_id.as_deref()?;
     let blk = note.blocks.iter().find(|b| b.id == id)?;
-    matches!(blk.block_type.as_str(), "todo" | "bullet" | "numbered").then(|| {
+    let is_heading = matches!(blk.block_type.as_str(), "h1" | "h2" | "h3");
+    let is_todo = blk.block_type == "todo";
+    let is_list_item = matches!(blk.block_type.as_str(), "todo" | "bullet" | "numbered");
+    let slash_open = s
+        .slash_menu
+        .as_ref()
+        .is_some_and(|m| m.block_id == blk.id);
+
+    let dock_btn = |key: &'static str, label: &'static str, active: bool| {
+        el().key(key)
+            .label(label)
+            .size(TOUCH_TARGET, TOUCH_TARGET)
+            .center()
+            .shrink_by(0.0)
+            .radius(radius::MD)
+            .continuous_corners()
+            .fill(if active {
+                t.surface_hover
+            } else {
+                Color::TRANSPARENT
+            })
+            .press_scale(0.96)
+            .press_motion(press_down(), press_up())
+            .cursor(Cursor::Pointer)
+    };
+
+    let mut left = row()
+        .gap(2.0)
+        .center_y()
+        .child(
+            dock_btn("btn-mob-slash", "Block menu", slash_open)
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut AppState| s.toggle_slash_for_active_block())
+                .child(
+                    icon(&icons::SLASH_BOX, 20.0)
+                        .color(if slash_open { t.ink } else { t.ink_muted }),
+                ),
+        )
+        .child(
+            dock_btn("btn-mob-todo", "Toggle to-do", is_todo)
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_todo_active_block(tx))
+                .child(
+                    icon(&icons::TODO_BOX, 20.0)
+                        .color(if is_todo { t.ink } else { t.ink_muted }),
+                ),
+        )
+        .child(
+            dock_btn("btn-mob-heading", "Toggle headline", is_heading)
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_heading_active_block(tx))
+                .child(
+                    text("H")
+                        .font(ty::toolbar(true))
+                        .color(if is_heading { t.ink } else { t.ink_muted }),
+                ),
+        )
+        .child(
+            dock_btn("btn-mob-undo", "Undo", false)
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.undo_last(tx);
+                })
+                .child(icon(&icons::UNDO, 19.0).color(t.ink_muted)),
+        )
+        .child(
+            dock_btn("btn-mob-redo", "Redo", false)
+                .preserve_focus_on_press(true)
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    s.redo_last(tx);
+                })
+                .child(icon(&icons::REDO, 19.0).color(t.ink_muted)),
+        );
+    if is_list_item {
+        left = left.children(indent_controls(blk, TOUCH_TARGET, t));
+    }
+
+    Some(
         row()
             .key("note-edit-dock")
             .w_full()
+            .h(48.0)
             .shrink_by(0.0)
-            .px(MOBILE_GUTTER)
+            .px(10.0)
+            .justify_between()
             .center_y()
-            .fill(t.canvas)
+            .fill(t.surface)
             .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-            .children(indent_controls(blk, TOUCH_TARGET, t))
-    })
+            .child(left)
+            .child(
+                dock_btn("btn-mob-hide-kb", "Done editing", false)
+                    .on_press(|s: &mut AppState| s.dismiss_mobile_keyboard())
+                    .child(icon(&icons::CHEVRON_DOWN, 20.0).color(t.ink)),
+            ),
+    )
 }
 
 /// Advances the per-indent counters past `blk` and returns its number in a numbered list.
@@ -359,11 +474,7 @@ pub fn editor_toolbar(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool)
                         }))
                         .child(
                             text(if note.pinned { "Pinned" } else { "Pin" })
-                                .font(if mobile {
-                                    ty::filter(true)
-                                } else {
-                                    ty::SMALL_MEDIUM
-                                })
+                                .font(ty::toolbar(mobile))
                                 .color(if note.pinned { t.ink } else { t.ink_muted })
                                 .group_color(t.ink),
                         ),
@@ -406,21 +517,21 @@ pub fn toolbar_bar(t: Palette, mobile: bool) -> El {
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
 }
 
-/// `‹ Notes`, optically nudged left so the chevron tip aligns flush with the 16pt title gutter.
+/// `‹ Notes`, optically nudged left so the chevron tip aligns flush with the mobile title gutter.
 pub fn back_button(t: Palette) -> El {
     row()
         .key("mobile-back-btn")
         .label("Back to notes")
         .h(TOUCH_TARGET)
         .min_w(TOUCH_TARGET)
-        .ml(-5.0)
+        .ml(-6.0)
         .pr(space::S3)
         .gap(6.0)
         .center_y()
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut AppState| s.return_to_list())
-        .child(rune::icon(&icons::CHEVRON_LEFT, 16.0).color(t.ink))
-        .child(text("Notes").font(ty::filter(true)).color(t.ink))
+        .child(rune::icon(&icons::CHEVRON_LEFT, 20.0).color(t.ink))
+        .child(text("Notes").font(ty::toolbar(true)).color(t.ink))
 }
 
 /// What the hidden sidebar's header offered: show it again, search, and a new note.
@@ -556,6 +667,51 @@ fn conceal_shown_tags(input: El, text: &str, tags: &[String]) -> El {
     } else {
         input
     }
+}
+
+/// Quiet borderless `#tags` strip shown below a Note's prose when it has tags.
+fn note_tags_strip(note: &NoteDetail, t: Palette, mobile: bool) -> El {
+    let mut r = row()
+        .key("note-meta")
+        .w_full()
+        .gap(if mobile { space::S1 } else { 6.0 })
+        .center_y()
+        .flex_wrap();
+    for (idx, tag) in note.tags.iter().enumerate() {
+        let name = tag.clone();
+        let pill = el()
+            .h(if mobile { 28.0 } else { 22.0 })
+            .px(6.0)
+            .center()
+            .radius(radius::PILL)
+            .group_fill(t.surface)
+            .child(
+                text(format!("#{tag}"))
+                    .font(ty::meta(mobile))
+                    .color(t.ink_muted)
+                    .group_color(t.ink),
+            );
+        let mut btn = if idx == 0 {
+            row()
+                .key(format!("editor-tag-{tag}"))
+                .h(if mobile { TOUCH_TARGET } else { 22.0 })
+                .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
+                .ml(-6.0)
+                .center_y()
+        } else {
+            el().key(format!("editor-tag-{tag}"))
+                .h(if mobile { TOUCH_TARGET } else { 22.0 })
+                .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
+                .center()
+        };
+        btn = btn
+            .hover_group()
+            .cursor(Cursor::Pointer)
+            .on_press(move |s: &mut AppState| s.filter_by_note_tag(&name))
+            .child(pill);
+        r = r.child(btn);
+    }
+    r
 }
 
 /// Quiet borderless `#tags` at rest (subtle pill on hover), then when the note last changed
@@ -749,10 +905,17 @@ fn block_row(
     let focused = s.focused_block_id.as_deref() == Some(&blk.id);
     let is_code = blk.block_type == "code";
     let is_heading = matches!(blk.block_type.as_str(), "h1" | "h2" | "h3");
+    let is_blank_first = idx == 0 && note.blocks.len() == 1 && s.block_text(blk).trim().is_empty();
     let (style, label, placeholder, top_pad) = match blk.block_type.as_str() {
-        "h1" => (ty::H1, "Heading 1", "Heading 1", if idx == 0 { 2.0 } else { 28.0 }),
-        "h2" => (ty::h2(mobile), "Heading 2", "Heading 2", if idx == 0 { 2.0 } else { 22.0 }),
-        "h3" => (ty::h3(mobile), "Heading 3", "Heading 3", if idx == 0 { 2.0 } else { 16.0 }),
+        "h1" if idx == 0 => (
+            ty::headline(mobile),
+            "Headline",
+            if is_blank_first { "Type / for menu..." } else { "Heading 1" },
+            0.0,
+        ),
+        "h1" => (ty::h1(mobile), "Heading 1", "Heading 1", 28.0),
+        "h2" => (ty::h2(mobile), "Heading 2", "Heading 2", if idx == 0 { 0.0 } else { 22.0 }),
+        "h3" => (ty::h3(mobile), "Heading 3", "Heading 3", if idx == 0 { 0.0 } else { 16.0 }),
         "quote" => (ty::quote(mobile), "Quote", "Quote", space::S1),
         "code" => (ty::code(mobile), "Code", "Code", space::S1),
         "todo" => (ty::body(mobile), "To-do", "To-do", 2.0),
@@ -760,7 +923,7 @@ fn block_row(
         "numbered" => (ty::body(mobile), "Numbered item", "List item", 2.0),
         // The hint shows where typing will land, not on every blank line.
         _ if focused || note.blocks.len() == 1 => {
-            (ty::body(mobile), "Paragraph", "Type '/' for commands", 2.0)
+            (ty::body(mobile), "Paragraph", "Type / for menu...", 2.0)
         }
         _ => (ty::body(mobile), "Paragraph", "", 2.0),
     };
@@ -805,8 +968,9 @@ fn block_row(
         ),
         "todo" => {
             // The square sits flush with the text column; its hit box overhangs it evenly.
+            let cb = checkbox_size(mobile);
             let hit = if mobile { TOUCH_TARGET } else { 26.0 };
-            let overhang = (hit - CHECKBOX) / 2.0;
+            let overhang = (hit - cb) / 2.0;
             let id = blk.id.clone();
             let want_checked = !blk.checked;
             let mut check = el()
@@ -820,7 +984,7 @@ fn block_row(
                 .shrink_by(0.0)
                 .radius(radius::MD)
                 .continuous_corners()
-                .child(checkbox_visual(blk.checked, CHECKBOX, t));
+                .child(checkbox_visual(blk.checked, cb, t));
             if !note.trashed {
                 let press_id = id.clone();
                 check = check
@@ -1063,7 +1227,7 @@ fn handle_block_key(
         }
         _ => match caret_leaves_field(ev, block_id, tx) {
             Some(delta) if s.focus_adjacent_block(block_id, delta, tx) => true,
-            Some(-1) => {
+            Some(-1) if s.active_is_list() => {
                 tx.focus("note-title-input", false);
                 true
             }

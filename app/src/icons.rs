@@ -123,3 +123,24 @@ pub static QUOTE_MARK: Icon = Icon {
     view: 16.0,
     body: r#"<path d="M6.75 5.25C5 5.6 3.75 6.85 3.75 8.5V10.75H6.5V8.25H5.15C5.25 7.2 5.9 6.55 6.75 6.25V5.25ZM12.25 5.25C10.5 5.6 9.25 6.85 9.25 8.5V10.75H12V8.25H10.65C10.75 7.2 11.4 6.55 12.25 6.25V5.25Z" fill="currentColor"/>"#,
 };
+
+/// Rounded box with a diagonal slash for opening the `/` block menu on mobile.
+pub static SLASH_BOX: Icon = Icon {
+    name: "bn-slash-box",
+    view: 16.0,
+    body: r#"<rect x="2.5" y="2.5" width="11" height="11" rx="2.5" stroke="currentColor" stroke-width="1.5"/><path d="M9.5 5L6.5 11" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/>"#,
+};
+
+/// Curved counter-clockwise undo arrow for mobile formatting bar.
+pub static UNDO: Icon = Icon {
+    name: "bn-undo",
+    view: 16.0,
+    body: r#"<path d="M5.75 3.75L2.75 6.75L5.75 9.75M3 6.75H9.25A3.5 3.5 0 0 1 9.25 13.75H7.25" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// Curved clockwise redo arrow for mobile formatting bar.
+pub static REDO: Icon = Icon {
+    name: "bn-redo",
+    view: 16.0,
+    body: r#"<path d="M10.25 3.75L13.25 6.75L10.25 9.75M13 6.75H6.75A3.5 3.5 0 0 0 6.75 13.75H8.75" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
