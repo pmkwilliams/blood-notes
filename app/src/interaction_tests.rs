@@ -4346,16 +4346,20 @@ fn geist_split_view_card_padding_resize_and_shortcut() {
     finish_animations(&mut rt);
 
     // Body pane uses `shadcn-geist` inset gutters: 8pt top/right/bottom and 1pt left at the
-    // visible sidebar boundary so the 1px outer material shadow is never clipped.
+    // visible sidebar boundary, and the 11pt resize rail centers its 1px line directly on top
+    // of `main-pane`'s 1px left border (`border_x = main_pane[0]`).
     let pane_open = element(&rt, "main-pane").rect;
     assert_eq!(pane_open[0], SIDEBAR_WIDTH + 1.0);
     assert_eq!(pane_open[1], 8.0);
     assert_eq!(DESKTOP.0 - (pane_open[0] + pane_open[2]), 8.0);
     assert_eq!(DESKTOP.1 - (pane_open[1] + pane_open[3]), 8.0);
+    let handle_open = element(&rt, "sidebar-resize-handle").rect;
+    assert_eq!(handle_open[0] + 5.0, pane_open[0]);
+    assert_eq!(handle_open[2], 11.0);
 
     // Hovering directly on the seam (and ±4pt around it) activates the 1px cursor-centered
     // gradient hover state, tracks pointer Y, and shows `Cursor::ResizeEw`.
-    for x in [SIDEBAR_WIDTH - 4.0, SIDEBAR_WIDTH, SIDEBAR_WIDTH + 4.0] {
+    for x in [pane_open[0] - 4.0, pane_open[0], pane_open[0] + 4.0] {
         rt.pointer_move(x, 340.0);
         settle(&mut rt);
         assert!(rt.state.resize_hovered, "expected resize_hovered at x={x}");

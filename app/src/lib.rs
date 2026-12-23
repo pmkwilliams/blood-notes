@@ -262,9 +262,12 @@ fn sidebar_resize_handle(
 ) -> El {
     let dragging = s.sidebar_drag.is_some();
     let hidden = shown_w <= 0.5;
-    // When open, sits right on the sidebar/main seam (`shown_w`); when hidden, sits right on
-    // the 8px-inset main card's left outline (`FRAME_INSET`), matching `translate-x-[7px]`.
-    let center_x = if hidden { FRAME_INSET } else { shown_w };
+    // Align the 1px gradient line directly on top of `main-pane`'s 1px left border:
+    // - Open: `main-column` has `pl(1.0)`, so `main-pane`'s 1px border spans `shown_w + 1.0 .. shown_w + 2.0`.
+    // - Hidden: `main-column` has `pl(FRAME_INSET)`, so `main-pane`'s 1px border spans `FRAME_INSET .. FRAME_INSET + 1.0`.
+    // Using an odd 11pt hit box centered at `border_x - 5.0` places the centered 1px line at
+    // exact integer coordinates `[border_x, border_x + 1.0]` with zero hairline offset.
+    let border_x = if hidden { FRAME_INSET } else { shown_w + 1.0 };
     let cursor = if hidden || shown_w <= SIDEBAR_MIN_WIDTH + 0.5 {
         Cursor::ResizeE
     } else if shown_w >= SIDEBAR_MAX_WIDTH - 0.5 {
@@ -305,8 +308,8 @@ fn sidebar_resize_handle(
     el().key("sidebar-resize-handle")
         .role("separator")
         .label("Resize sidebar")
-        .pin(Some(center_x - 5.0), Some(0.0), None, Some(0.0))
-        .w(10.0)
+        .pin(Some(border_x - 5.0), Some(0.0), None, Some(0.0))
+        .w(11.0)
         .frame_motion(snap_anim)
         .center()
         .cursor(cursor)

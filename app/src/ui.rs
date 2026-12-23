@@ -2,64 +2,84 @@
 //! machined popover/modal elevation, and the toast.
 
 use crate::icons;
-use crate::state::{AppState, SidebarIconHint, Toast};
+use crate::state::{AppState, Toast};
 use crate::sync_worker::SyncStatus;
 use crate::theme::{Palette, TOUCH_TARGET, radius, ty};
 use rune::{
-    Anim, Color, Curve, Cursor, Easing, El, IntoPressHandler, Shadow, Spring, Transition, col, el,
-    icon, row, text,
+    Beat, Color, Curve, Cursor, Easing, El, IntoPressHandler, Sequence, Shadow, Spring, Transition,
+    col, el, icon, row, text,
 };
 
-/// Evaluates `shadcn-geist`'s exact `geist-sidebar-open-hint` (680ms) and
-/// `geist-sidebar-close-hint` (1050ms) keyframes (`src/styles/motion.css:173-225`).
-/// Returns `(dx_points, opacity)` for the inner line inside a 17pt `SidebarIcon`.
-fn sidebar_icon_hint_pose(hint: Option<SidebarIconHint>) -> (f32, f32) {
-    let Some(hint) = hint else {
-        return (0.0, 1.0);
-    };
-    let shift = -4.0 * (17.0 / 24.0);
-    if hint.is_close {
-        let p = (hint.elapsed / 1.05).clamp(0.0, 1.0);
-        if p < 0.28 {
-            let t = Easing::cubic(0.32, 0.0, 0.67, 0.0).eval(p / 0.28);
-            (shift * t, 1.0 - t)
-        } else if p < 0.52 {
-            (0.0, 0.0)
-        } else {
-            let t = Easing::cubic(0.4, 0.0, 0.2, 1.0).eval((p - 0.52) / 0.48);
-            (0.0, t)
-        }
-    } else {
-        let p = (hint.elapsed / 0.68).clamp(0.0, 1.0);
-        if p < 0.18 {
-            let t = Easing::EASE_OUT.eval(p / 0.18);
-            (0.0, 1.0 - t)
-        } else if p < 0.34 {
-            (shift, 0.0)
-        } else {
-            let dx_t = Easing::cubic(0.22, 1.0, 0.36, 1.0).eval((p - 0.34) / 0.66);
-            let op_t = if p < 0.54 {
-                Easing::cubic(0.22, 1.0, 0.36, 1.0).eval((p - 0.34) / 0.20)
-            } else {
-                1.0
-            };
-            (shift * (1.0 - dx_t), op_t)
-        }
-    }
-}
+/// `shadcn-geist` `geist-sidebar-close-hint` (1050ms) sampled natively on Rune's display-rate
+/// GPU render clock — zero timer polling, zero layout rebuilds, zero sub-pixel clip flicker.
+const SIDEBAR_CLOSE_HINT: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0).opacity(1.0),
+    Beat::new(0.294)
+        .translate(-2.2, 0.0)
+        .opacity(0.0)
+        .easing(Easing::cubic(0.32, 0.0, 0.67, 0.0)),
+    Beat::new(0.305)
+        .translate(0.0, 0.0)
+        .opacity(0.0)
+        .easing(Easing::LINEAR),
+    Beat::new(0.546)
+        .translate(0.0, 0.0)
+        .opacity(0.0)
+        .easing(Easing::LINEAR),
+    Beat::new(1.05)
+        .translate(0.0, 0.0)
+        .opacity(1.0)
+        .easing(Easing::cubic(0.4, 0.0, 0.2, 1.0)),
+];
+
+/// `shadcn-geist` `geist-sidebar-open-hint` (680ms) sampled natively on Rune's display-rate
+/// GPU render clock.
+const SIDEBAR_OPEN_HINT: &[Beat] = &[
+    Beat::new(0.0).translate(0.0, 0.0).opacity(1.0),
+    Beat::new(0.122)
+        .translate(0.0, 0.0)
+        .opacity(0.0)
+        .easing(Easing::EASE_OUT),
+    Beat::new(0.136)
+        .translate(-2.2, 0.0)
+        .opacity(0.0)
+        .easing(Easing::LINEAR),
+    Beat::new(0.231)
+        .translate(-2.2, 0.0)
+        .opacity(0.0)
+        .easing(Easing::LINEAR),
+    Beat::new(0.367)
+        .translate(-0.7, 0.0)
+        .opacity(1.0)
+        .easing(Easing::cubic(0.22, 1.0, 0.36, 1.0)),
+    Beat::new(0.68)
+        .translate(0.0, 0.0)
+        .opacity(1.0)
+        .easing(Easing::cubic(0.22, 1.0, 0.36, 1.0)),
+];
 
 /// Custom `shadcn-geist` `SidebarIcon` inside a 28×28 ghost toggle button (`SIDEBAR_TOGGLE_BUTTON_CLASS`).
-/// On pointer entry, plays the 680ms open or 1050ms close inner-line hint animation while the outer
-/// frame stays stationary.
+/// On pointer entry, plays the 680ms open or 1050ms close inner-line hint animation natively on
+/// Rune's GPU render clock while the outer frame stays stationary.
 pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
     let open = s.sidebar_open();
     let label = if open { "Hide sidebar" } else { "Show sidebar" };
-    let (dx, alpha) = sidebar_icon_hint_pose(s.sidebar_icon_hint);
 
-    // 17pt rendered icon on a 24×24 viewBox; clip rect `(3.5, 3.5, 17, 17, rx=1.5)` scaled by 17/24.
-    let inset = 3.5 * (17.0 / 24.0);
-    let inner = 17.0 * (17.0 / 24.0);
-    let clip_r = 1.5 * (17.0 / 24.0);
+    let mut line = icon(&icons::SIDEBAR_LINE, 17.0)
+        .color(t.ink_muted)
+        .group_color(t.ink)
+        .absolute(0.0, 0.0);
+    if let Some(hint) = s.sidebar_icon_hint {
+        let beats = if hint.is_close {
+            SIDEBAR_CLOSE_HINT
+        } else {
+            SIDEBAR_OPEN_HINT
+        };
+        line = line
+            .key(format!("sidebar-icon-line-{}", hint.seq))
+            .sequence(Sequence::new(beats).release());
+    }
+
     let glyph = el()
         .size(17.0, 17.0)
         .shrink_by(0.0)
@@ -68,21 +88,7 @@ pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
                 .color(t.ink_muted)
                 .group_color(t.ink),
         )
-        .child(
-            el().absolute(inset, inset)
-                .size(inner, inner)
-                .clip_rounded(clip_r)
-                .child(
-                    icon(&icons::SIDEBAR_LINE, 17.0)
-                        .color(t.ink_muted)
-                        .group_color(t.ink)
-                        .absolute(-inset, -inset)
-                        .offset(dx, 0.0)
-                        .offset_motion(Anim::INSTANT)
-                        .opacity(alpha)
-                        .opacity_motion(Anim::INSTANT),
-                ),
-        );
+        .child(line);
 
     el().key("sidebar-toggle")
         .label(label)
@@ -102,9 +108,9 @@ pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
             Curve::tween(0.15, Easing::EASE_OUT),
         )
         .cursor(Cursor::Pointer)
-        .on_hover_change(|s: &mut AppState, inside, tx| {
+        .on_hover_change(|s: &mut AppState, inside, _| {
             if inside {
-                s.trigger_sidebar_icon_hint(tx);
+                s.trigger_sidebar_icon_hint();
             }
         })
         .on_press(|s: &mut AppState| s.toggle_sidebar())

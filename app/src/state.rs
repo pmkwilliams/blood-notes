@@ -76,13 +76,12 @@ pub struct SidebarDragState {
     pub moved: bool,
 }
 
-/// One-shot hover hint animation for `shadcn-geist`'s `SidebarIcon` inner line (`680ms` open /
-/// `1050ms` close), matching `src/styles/motion.css`.
-#[derive(Clone, Copy, Debug)]
+/// One-shot hover hint trigger for `shadcn-geist`'s `SidebarIcon` inner line, driven on
+/// Rune's native display-rate GPU `Sequence` clock (no timer polling or view rebuilds).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SidebarIconHint {
     pub is_close: bool,
-    pub started_at: Option<f64>,
-    pub elapsed: f32,
+    pub seq: u64,
 }
 
 #[derive(Clone, Debug)]
@@ -429,6 +428,7 @@ pub struct AppState {
     pub resize_hovered: bool,
     pub resize_pointer_y: Option<f32>,
     pub sidebar_icon_hint: Option<SidebarIconHint>,
+    sidebar_icon_hint_seq: u64,
     pub mobile_pane: MobilePane,
     pub filter_mode: FilterMode,
     pub selected_tag: Option<String>,
@@ -643,6 +643,7 @@ impl AppState {
             resize_hovered: false,
             resize_pointer_y: None,
             sidebar_icon_hint: None,
+            sidebar_icon_hint_seq: 0,
             mobile_pane: MobilePane::List,
             filter_mode: FilterMode::All,
             selected_tag: None,
@@ -748,7 +749,6 @@ impl AppState {
         if self.poll_code_copy(now_secs, tx) {
             changed = true;
         }
-        changed |= self.poll_sidebar_icon_hint(now_secs, tx);
         changed |= self.poll_clock(tx);
 
         // 0. Pick up formatting-only mutations in `doc_edit` (⌘B, ⌘I, Tab indent, Backspace
@@ -2434,30 +2434,13 @@ impl AppState {
     }
 
     /// Triggers one-shot `shadcn-geist` hover hint animation (`680ms` open / `1050ms` close)
-    /// on pointer entry to the sidebar toggle button.
-    pub fn trigger_sidebar_icon_hint(&mut self, tx: &mut Tx) {
+    /// on pointer entry to the sidebar toggle button via Rune's GPU `Sequence` clock.
+    pub fn trigger_sidebar_icon_hint(&mut self) {
+        self.sidebar_icon_hint_seq = self.sidebar_icon_hint_seq.wrapping_add(1);
         self.sidebar_icon_hint = Some(SidebarIconHint {
             is_close: self.sidebar_open,
-            started_at: None,
-            elapsed: 0.0,
+            seq: self.sidebar_icon_hint_seq,
         });
-        tx.wake_after(Duration::from_millis(1));
-    }
-
-    fn poll_sidebar_icon_hint(&mut self, now_secs: f64, tx: &mut Tx) -> bool {
-        let Some(hint) = self.sidebar_icon_hint.as_mut() else {
-            return false;
-        };
-        let duration = if hint.is_close { 1.05 } else { 0.68 };
-        let start = *hint.started_at.get_or_insert(now_secs);
-        let elapsed = (now_secs - start).max(0.0) as f32;
-        if elapsed >= duration {
-            self.sidebar_icon_hint = None;
-            return true;
-        }
-        hint.elapsed = elapsed;
-        tx.wake_after(Duration::from_millis(16));
-        true
     }
 
     pub fn save_sidebar_width(&mut self, width: f32) {
