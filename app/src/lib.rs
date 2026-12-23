@@ -16,8 +16,7 @@ pub mod updater;
 
 use crate::command_palette::command_palette_view;
 use crate::editor::{
-    back_button, collapsed_sidebar_buttons, editor_view, overflow_menu, slash_menu_popover,
-    toolbar_bar,
+    back_button, editor_view, overflow_menu, slash_menu_popover, toolbar_bar,
 };
 use crate::sidebar::{sidebar_view, tag_popover};
 use crate::state::{
@@ -101,6 +100,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         // - 10px resize rail centered on the seam with a 1px cursor-centered vertical linear
         //   gradient fading ±192px (25% foreground on hover, crimson ring while dragging)
         let shown_w = s.sidebar_display_width();
+        let focus_mode = shown_w <= 0.5;
         let dragging = s.sidebar_drag.as_ref().is_some_and(|d| d.moved);
         let snap_anim: Anim = if dragging || cx.is_reduced_motion() {
             Anim::INSTANT
@@ -119,13 +119,13 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .frame_motion(snap_anim)
             .child(sidebar_view(s, t, false, titlebar_inset));
 
-        let mut inner_card = col()
-            .w_full()
-            .grow(1.0)
-            .min_w(0.0)
-            .min_h(0.0)
-            .radius(radius::MD)
-            .clip_rounded(radius::MD);
+        let mut inner_card = col().w_full().grow(1.0).min_w(0.0).min_h(0.0);
+        if !focus_mode {
+            inner_card = inner_card
+                .radius(radius::BODY)
+                .continuous_corners()
+                .clip_rounded(radius::BODY);
+        }
         if s.is_temporary_session {
             inner_card = inner_card.child(temporary_session_bar(s.active_note.is_some(), t, false));
         }
@@ -134,29 +134,33 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         }
         inner_card = inner_card.child(main_pane.grow(1.0).min_h(0.0));
 
-        let card = col()
+        let mut card = col()
             .key("main-pane")
             .role("main")
             .w_full()
             .grow(1.0)
             .min_w(0.0)
             .min_h(0.0)
-            .fill(t.canvas)
-            .radius(radius::MD)
-            .border(1.0, t.inset_card_outline())
-            .border_layout()
-            .box_shadow(t.inset_card_shadow())
-            .child(inner_card);
+            .fill(t.canvas);
+        if !focus_mode {
+            card = card
+                .radius(radius::BODY)
+                .continuous_corners()
+                .border(1.0, t.inset_card_outline())
+                .border_layout()
+                .box_shadow(t.inset_card_shadow());
+        }
+        let card = card.child(inner_card);
 
         let main_col = col()
             .key("main-column")
             .grow(1.0)
             .min_w(0.0)
             .h_full()
-            .pt(FRAME_INSET)
-            .pr(FRAME_INSET)
-            .pb(FRAME_INSET)
-            .pl(if shown_w > 0.5 { 1.0 } else { FRAME_INSET })
+            .pt(if focus_mode { 0.0 } else { FRAME_INSET })
+            .pr(if focus_mode { 0.0 } else { FRAME_INSET })
+            .pb(if focus_mode { 0.0 } else { FRAME_INSET })
+            .pl(if focus_mode { 0.0 } else { 1.0 })
             .frame_motion(snap_anim)
             .child(card);
 
@@ -168,12 +172,25 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(sidebar_slot)
             .child(main_col);
 
+        // Permanently pinned beside the macOS traffic lights (or top-left on headless/Linux) so
+        // toggling between Sidebar Open and Focus Mode never moves, reparents, or animates it
+        // past the traffic lights. Matches exact 22pt glyph gap from the green traffic light
+        // (`x = 76 + 16 = 92pt`, center `106pt`, `y = 11pt`, center `25pt`).
+        let toggle_x = if titlebar_inset > 0.0 {
+            titlebar_inset + 16.0
+        } else {
+            12.0
+        };
+        let toggle_y = FRAME_INSET + 1.0 + (HEADER_HEIGHT - 28.0) / 2.0;
+        let pinned_toggle = ui::sidebar_toggle_button(s, t).absolute(toggle_x, toggle_y);
+
         let shell_wrap = el()
             .w_full()
             .grow(1.0)
             .min_h(0.0)
             .child(split)
-            .child(sidebar_resize_handle(s, t, window_h, shown_w, snap_anim));
+            .child(sidebar_resize_handle(s, t, window_h, shown_w, snap_anim))
+            .child(pinned_toggle);
 
         col()
             .w_full()
@@ -263,12 +280,10 @@ fn sidebar_resize_handle(
 ) -> El {
     let dragging = s.sidebar_drag.is_some();
     let hidden = shown_w <= 0.5;
-    // Align the 1px gradient line directly on top of `main-pane`'s 1px left border:
-    // - Open: `main-column` has `pl(1.0)`, so `main-pane`'s 1px border spans `shown_w + 1.0 .. shown_w + 2.0`.
-    // - Hidden: `main-column` has `pl(FRAME_INSET)`, so `main-pane`'s 1px border spans `FRAME_INSET .. FRAME_INSET + 1.0`.
-    // Using an odd 11pt hit box centered at `border_x - 5.0` places the centered 1px line at
-    // exact integer coordinates `[border_x, border_x + 1.0]` with zero hairline offset.
-    let border_x = if hidden { FRAME_INSET } else { shown_w + 1.0 };
+    // Align the 1px gradient line directly on top of `main-pane`'s 1px left border when open,
+    // or pin cleanly to the flush left edge (`x = 0`, below the header) in Focus Mode so the user
+    // can still pull the sidebar back out by dragging or clicking the left edge.
+    let border_x = shown_w + 1.0;
     let cursor = if hidden || shown_w <= SIDEBAR_MIN_WIDTH + 0.5 {
         Cursor::ResizeE
     } else if shown_w >= SIDEBAR_MAX_WIDTH - 0.5 {
@@ -306,13 +321,23 @@ fn sidebar_resize_handle(
         line = line.linear_gradient(std::f32::consts::PI, stops);
     }
 
-    el().key("sidebar-resize-handle")
+    let handle = el()
+        .key("sidebar-resize-handle")
         .role("separator")
-        .label("Resize sidebar")
-        .pin(Some(border_x - 5.0), Some(0.0), None, Some(0.0))
-        .w(11.0)
+        .label("Resize sidebar");
+    let handle = if hidden {
+        handle
+            .pin(Some(0.0), Some(HEADER_HEIGHT + FRAME_INSET + 1.0), None, Some(0.0))
+            .w(8.0)
+            .items_start()
+    } else {
+        handle
+            .pin(Some(border_x - 5.0), Some(0.0), None, Some(0.0))
+            .w(11.0)
+            .center()
+    };
+    handle
         .frame_motion(snap_anim)
-        .center()
         .cursor(cursor)
         .on_hover_change(|s: &mut AppState, inside, _| {
             s.resize_hovered = inside;
@@ -418,18 +443,15 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
 }
 
 fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
+    let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
     let leading = if mobile && titlebar_inset > 0.0 {
         titlebar_inset + 14.0
-    } else if !mobile && !s.sidebar_open() && titlebar_inset > 0.0 {
-        (titlebar_inset + 12.0 - FRAME_INSET).max(12.0)
     } else {
         0.0
     };
-    let mut header = toolbar_bar(t, mobile, leading);
+    let mut header = toolbar_bar(t, mobile, leading, focus_mode);
     if mobile {
         header = header.child(back_button(t, leading > 0.0));
-    } else if !s.sidebar_open() {
-        header = header.child(collapsed_sidebar_buttons(s, t));
     }
 
     let center_box = col()
@@ -812,9 +834,9 @@ pub fn build_app_spec() -> AppSpec<AppState> {
 
 fn build_app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
-        // Traffic lights centred vertically on the 44pt header inside the 8pt-inset Geist body
-        // surface (y = 8 + (44 - 14)/2 = 23pt).
-        .titlebar(Titlebar::new(HEADER_HEIGHT + FRAME_INSET).traffic_lights(16.0, 23.0))
+        // Traffic lights at (17, 18) -> center y = 25pt, dead-center with the 32pt header inside
+        // the 9pt top inset (y = 9..41 -> center y = 25pt).
+        .titlebar(Titlebar::new(HEADER_HEIGHT + FRAME_INSET + 1.0).traffic_lights(17.0, 18.0))
         .on_key_capture(handle_global_key)
         .on_back_gesture(handle_back_gesture)
         .on_open_url(|s: &mut AppState, url: &str, _| s.handle_open_url(url))

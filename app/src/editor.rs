@@ -10,7 +10,7 @@ use crate::theme::{
 use crate::icons;
 use crate::ui::{
     chrome_button, danger_button, ghost_button, icon_button, ink_button, list_progress,
-    popover_surface, press_down, press_up, selection_tick, sidebar_toggle_button, unbounded,
+    popover_surface, press_down, press_up, selection_tick, unbounded,
 };
 use rune::{
     Align, Anim, Block, CodeBlockStyle, Color, Curve, Cursor, Easing, El, Key, KeyEvent, Mark,
@@ -488,37 +488,34 @@ fn trash_banner(s: &AppState, t: Palette, mobile: bool) -> El {
 }
 
 fn pin_button(note: &NoteDetail, t: Palette, mobile: bool) -> El {
-    let pin_h = if mobile { space::S8 } else { 28.0 };
-    el().key("btn-toggle-pin")
-        .label(if note.pinned { "Unpin note" } else { "Pin note" })
-        .h(if mobile { TOUCH_TARGET } else { 28.0 })
-        .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
+    let size = if mobile { TOUCH_TARGET } else { 30.0 };
+    let glyph = if note.pinned { &icons::PIN_FILLED } else { &icons::PIN };
+    let rest_color = if note.pinned { t.accent_red } else { t.ink_muted };
+    let hover_color = if note.pinned { t.accent_red } else { t.ink };
+    let label = if note.pinned { "Unpin note" } else { "Pin note" };
+    let btn = el()
+        .key("btn-toggle-pin")
+        .label(label)
+        .size(size, size)
+        .shrink_by(0.0)
         .center()
+        .radius(radius::MD)
+        .continuous_corners()
         .hover_group()
-        .press_group()
+        .press_scale(0.96)
+        .press_motion(press_down(), press_up())
         .cursor(Cursor::Pointer)
         .on_press(|s: &mut AppState| s.toggle_pin_active())
         .child(
-            row()
-                .h(pin_h)
-                .px(9.0)
-                .gap(6.0)
-                .center_y()
-                .radius(radius::MD)
-                .continuous_corners()
-                .group_press_scale(0.96)
-                .press_motion(press_down(), press_up())
-                .group_fill(t.surface_hover)
-                .children(note.pinned.then(|| {
-                    el().size(5.0, 5.0).radius(radius::PILL).fill(t.accent_red)
-                }))
-                .child(
-                    text(if note.pinned { "Pinned" } else { "Pin" })
-                        .font(ty::toolbar(mobile))
-                        .color(if note.pinned { t.ink } else { t.ink_muted })
-                        .group_color(t.ink),
-                ),
-        )
+            icon(glyph, if mobile { 18.0 } else { 15.0 })
+                .color(rest_color)
+                .group_color(hover_color),
+        );
+    if mobile {
+        btn
+    } else {
+        btn.hover_fill(t.surface_hover).help(label)
+    }
 }
 
 fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
@@ -537,38 +534,6 @@ fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
     more
 }
 
-/// Collapsed desktop header controls (`shadcn-geist` AppShell): animated `SidebarIcon` toggle
-/// + 16px vertical separator + Search & New Note, entering with a 150ms fade + 8px left slide.
-pub fn collapsed_sidebar_buttons(s: &AppState, t: Palette) -> El {
-    row()
-        .key("collapsed-sidebar-controls")
-        .gap(4.0)
-        .center_y()
-        .transition(Transition::opacity().combined(Transition::offset(-8.0, 0.0)))
-        .transition_motion(
-            Curve::tween(0.15, Easing::EASE_OUT),
-            Curve::tween(0.10, Easing::EASE_IN),
-        )
-        .child(sidebar_toggle_button(s, t))
-        .child(el().size(1.0, 16.0).mx(2.0).fill(t.border))
-        .child(chrome_button(
-            "toolbar-search-btn",
-            &icons::SEARCH,
-            "Search notes (⌘K)",
-            false,
-            t,
-            |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
-        ))
-        .child(chrome_button(
-            "toolbar-new-note-btn",
-            &icons::NOTE_PLUS,
-            "New note (⌘N)",
-            false,
-            t,
-            |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
-        ))
-}
-
 pub fn editor_toolbar(
     s: &AppState,
     note: &NoteDetail,
@@ -576,11 +541,10 @@ pub fn editor_toolbar(
     mobile: bool,
     titlebar_inset: f32,
 ) -> El {
+    let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
     let mut left = row().center_y();
     if mobile {
         left = left.child(back_button(t, titlebar_inset > 0.0));
-    } else if !s.sidebar_open() {
-        left = left.child(collapsed_sidebar_buttons(s, t));
     }
 
     let mut actions = row().gap(space::S1).center_y();
@@ -591,18 +555,28 @@ pub fn editor_toolbar(
 
     let leading = if mobile && titlebar_inset > 0.0 {
         titlebar_inset + 14.0
-    } else if !mobile && !s.sidebar_open() && titlebar_inset > 0.0 {
-        // The inset body card already starts 8pt from the window edge, so pad past traffic lights.
-        (titlebar_inset + 12.0 - FRAME_INSET).max(12.0)
     } else {
         0.0
     };
-    toolbar_bar(t, mobile, leading).child(left).child(actions)
+    toolbar_bar(t, mobile, leading, focus_mode)
+        .child(left)
+        .child(actions)
 }
 
-/// The top bar of the mobile / narrow-window editor pane.
-pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32) -> El {
+/// The top bar of the editor/list/empty canvas pane.
+/// In desktop Focus Mode (`focus_mode == true`), the body is full-bleed with zero outer padding
+/// and border, so the toolbar absorbs the `FRAME_INSET + 1.0` (9pt) top inset to keep its icons
+/// and bottom hairline aligned dead-center with the macOS traffic lights (`y = 31pt`) and the
+/// permanently pinned `sidebar-toggle` button without any vertical shift.
+pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32, focus_mode: bool) -> El {
     let on_macos_window = mobile && leading_inset > 0.0;
+    let top_inset = if focus_mode && !mobile {
+        FRAME_INSET + 1.0
+    } else if on_macos_window {
+        FRAME_INSET
+    } else {
+        0.0
+    };
     let left_pad = if leading_inset > 0.0 {
         leading_inset
     } else if mobile {
@@ -613,8 +587,10 @@ pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32) -> El {
     let mut bar = row()
         .key("editor-toolbar")
         .w_full()
-        .h(if on_macos_window {
-            HEADER_HEIGHT + FRAME_INSET
+        .h(if focus_mode && !mobile {
+            HEADER_HEIGHT + FRAME_INSET + 1.0
+        } else if on_macos_window {
+            TOUCH_TARGET + FRAME_INSET
         } else if mobile {
             HEADER_HEIGHT_MOBILE
         } else {
@@ -627,8 +603,8 @@ pub fn toolbar_bar(t: Palette, mobile: bool, leading_inset: f32) -> El {
         .center_y()
         .border_sides([0.0, 0.0, 1.0, 0.0], t.border)
         .window_drag();
-    if on_macos_window {
-        bar = bar.pt(FRAME_INSET);
+    if top_inset > 0.0 {
+        bar = bar.pt(top_inset);
     }
     bar
 }

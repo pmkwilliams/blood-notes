@@ -1039,7 +1039,7 @@ fn desktop_chrome_is_two_rows_of_named_icons() {
     let rt = demo("note-arch", DESKTOP);
     let rail = element(&rt, "sidebar-rail").rect;
     let list = element(&rt, "note-list-scroll").rect;
-    assert_eq!(list[1] - rail[1], 89.0);
+    assert_eq!(list[1] - rail[1], 75.0);
     for (key, label) in [
         ("sidebar-search-trigger", "Search notes (⌘K)"),
         ("btn-new-note", "New note (⌘N)"),
@@ -1400,7 +1400,7 @@ fn headers_and_titles_line_up() {
     let mut rt = demo("note-arch", DESKTOP);
     let (side, bar) = (element(&rt, "sidebar-header").rect, element(&rt, "editor-toolbar").rect);
     assert_eq!((side[1], side[3]), (bar[1], bar[3]));
-    assert_eq!(bar[3], 44.0);
+    assert_eq!(bar[3], 32.0);
     for size in [DESKTOP, MOBILE] {
         let first_top = |id: &str| {
             let rt = demo(id, size);
@@ -2624,14 +2624,27 @@ fn enter_in_mobile_search_opens_the_top_match() {
 // --- Toolbar, footer and canvas ----------------------------------------------------------
 
 #[test]
-fn a_hidden_sidebar_leaves_search_and_new_note_behind() {
+fn focus_mode_hides_sidebar_actions_and_goes_full_bleed() {
     let mut rt = real_app("note-arch", DESKTOP);
-    assert!(rt.find("toolbar-search-btn").is_none());
+    let toggle_open = element(&rt, "sidebar-toggle").rect;
     command(&mut rt, '\\', false);
-    click(&mut rt, "toolbar-search-btn");
+    finish_animations(&mut rt);
+
+    // Focus Mode drops right-aligned sidebar actions (`toolbar-search-btn`, `toolbar-new-note-btn`)
+    // and keeps `sidebar-toggle` rock-solid in the exact same position.
+    assert!(rt.find("toolbar-search-btn").is_none());
+    assert!(rt.find("toolbar-new-note-btn").is_none());
+    assert_eq!(element(&rt, "sidebar-toggle").rect, toggle_open);
+
+    // Full-bleed body with zero padding or outer border.
+    let pane = element(&rt, "main-pane").rect;
+    assert_eq!(pane, [0.0, 0.0, DESKTOP.0, DESKTOP.1]);
+
+    // Keyboard shortcuts (`⌘K`, `⌘N`) still work seamlessly in Focus Mode.
+    command(&mut rt, 'k', false);
     assert!(rt.state.palette_open);
     press(&mut rt, Key::Escape);
-    click(&mut rt, "toolbar-new-note-btn");
+    command(&mut rt, 'n', false);
     assert_eq!(focused(&rt), "note-doc-input");
     assert_eq!(doc_blocks(&rt), [Block::Heading(1)]);
     assert_eq!(rt.state.active_note.as_ref().unwrap().title, "");
@@ -4279,38 +4292,39 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
     rt.set_titlebar_inset(76.0);
     finish_animations(&mut rt);
 
-    // 1. Sidebar open: 44pt sidebar-header (mt 8pt) clears 76pt macOS traffic lights.
+    // 1. Sidebar open: 44pt sidebar-header (mt 9pt) clears 76pt macOS traffic lights,
+    //    `sidebar-toggle` sits permanently beside the traffic lights, and the right-aligned
+    //    creation/search icons sit to its right inside the sidebar header.
     let header = element(&rt, "sidebar-header").rect;
-    assert_eq!((header[1], header[3]), (9.0, 44.0));
-    assert!(
-        !on_screen(&rt, "Blood Notes"),
-        "title text must yield to macOS traffic lights when titlebar_inset > 0"
-    );
+    assert_eq!((header[1], header[3]), (9.0, 32.0));
     let toggle_open = element(&rt, "sidebar-toggle").rect;
     assert!(
         toggle_open[0] >= 76.0 && toggle_open[0] + toggle_open[2] <= SIDEBAR_WIDTH,
-        "open sidebar-toggle at {toggle_open:?} must sit inside the sidebar past 76pt"
+        "open sidebar-toggle at {toggle_open:?} must sit right beside 76pt traffic lights"
     );
+    for key in ["sidebar-search-trigger", "btn-new-list", "btn-new-note"] {
+        let rect = element(&rt, key).rect;
+        assert!(
+            rect[0] >= toggle_open[0] + toggle_open[2] && rect[0] + rect[2] <= SIDEBAR_WIDTH,
+            "{key} at {rect:?} must sit right of sidebar-toggle ({toggle_open:?}) inside sidebar"
+        );
+    }
 
-    // 2. Sidebar collapsed: `sidebar-toggle` mounts at the leading edge of `editor-toolbar`
-    //    past the 76pt traffic lights, followed by the separator and Search / New Note controls.
+    // 2. Focus Mode (sidebar hidden): `sidebar-toggle` stays at the EXACT same rect beside the
+    //    traffic lights (zero jump/animation across traffic lights), right-aligned search/new
+    //    toolbar controls are hidden, and the full-bleed toolbar bottom aligns with open mode.
     command(&mut rt, '\\', false);
     finish_animations(&mut rt);
     assert!(!rt.state.sidebar_open());
     let toolbar = element(&rt, "editor-toolbar").rect;
-    assert_eq!(toolbar[3], 44.0);
+    assert_eq!((toolbar[1], toolbar[3]), (0.0, 41.0));
     let toggle_closed = element(&rt, "sidebar-toggle").rect;
-    assert!(
-        toggle_closed[0] >= 76.0 && toggle_closed[0] < toggle_open[0],
-        "collapsed sidebar-toggle at {toggle_closed:?} must clear 76pt (was {toggle_open:?})"
+    assert_eq!(
+        toggle_closed, toggle_open,
+        "sidebar-toggle must stay stationary when toggling Focus Mode"
     );
-    for key in ["toolbar-search-btn", "toolbar-new-note-btn"] {
-        let rect = element(&rt, key).rect;
-        assert!(
-            rect[0] >= toggle_closed[0] + toggle_closed[2],
-            "{key} at {rect:?} must clear collapsed sidebar-toggle at {toggle_closed:?}"
-        );
-    }
+    assert!(rt.find("toolbar-search-btn").is_none());
+    assert!(rt.find("toolbar-new-note-btn").is_none());
 
     // 3. Empty canvas with collapsed sidebar also clears 76pt.
     let mut empty = runtime(AppState::new_empty_for_test(), DESKTOP);
@@ -4385,25 +4399,22 @@ fn geist_split_view_card_padding_resize_and_shortcut() {
     assert_eq!(rt.state.sidebar_width, SIDEBAR_WIDTH + 60.0);
     assert_eq!(element(&rt, "main-pane").rect[0], SIDEBAR_WIDTH + 60.0 + 1.0);
 
-    // Single-click (< 3pt move) on the resize rail toggles the sidebar hidden (`shadcn-geist`),
-    // framing all four card edges with 8pt padding and keeping the handle on the 8pt card edge.
+    // Single-click (< 3pt move) on the resize rail enters Focus Mode (full-bleed body with zero
+    // outer padding or border, resize handle parked quietly on the flush left edge below header).
     let seam = rt.state.sidebar_width;
     rt.pointer_down(seam, 300.0);
     rt.pointer_up(seam, 300.0);
     finish_animations(&mut rt);
     assert!(!rt.state.sidebar_open());
     let pane_closed = element(&rt, "main-pane").rect;
-    assert_eq!(pane_closed[0], 8.0);
-    assert_eq!(pane_closed[1], 8.0);
-    assert_eq!(DESKTOP.0 - (pane_closed[0] + pane_closed[2]), 8.0);
-    assert_eq!(DESKTOP.1 - (pane_closed[1] + pane_closed[3]), 8.0);
+    assert_eq!(pane_closed, [0.0, 0.0, DESKTOP.0, DESKTOP.1]);
 
-    // Hovering the hidden card's left outline (`x = 8pt`) shows `Cursor::ResizeE`, and
+    // Hovering the flush left edge (`x = 2pt`, below header) shows `Cursor::ResizeE`, and
     // single-clicking reopens the sidebar at its remembered width.
-    rt.pointer_move(8.0, 300.0);
+    rt.pointer_move(2.0, 300.0);
     assert_eq!(rt.cursor(), rune::Cursor::ResizeE);
-    rt.pointer_down(8.0, 300.0);
-    rt.pointer_up(8.0, 300.0);
+    rt.pointer_down(2.0, 300.0);
+    rt.pointer_up(2.0, 300.0);
     finish_animations(&mut rt);
     assert!(rt.state.sidebar_open());
     assert_eq!(rt.state.sidebar_width, SIDEBAR_WIDTH + 60.0);

@@ -15,12 +15,13 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
 /// Primary sans and monospace family names registered by `BUNDLED_FONTS`.
 pub const FONT_FAMILIES: (&str, &str) = ("Geist", "Geist Mono");
 
-/// Geometry radii matching DESIGN.md Section 6 (base 6px).
+/// Geometry radii matching DESIGN.md Section 6 (base 6px, 12px inset body card).
 pub mod radius {
     pub const SM: f32 = 4.0;
     pub const MD: f32 = 6.0;
     pub const LG: f32 = 8.0;
     pub const XL: f32 = 12.0;
+    pub const BODY: f32 = 12.0;
     pub const PILL: f32 = 999.0;
 }
 
@@ -39,14 +40,15 @@ pub const MOBILE_BREAKPOINT: f32 = 720.0;
 
 /// Desktop sidebar rail default width and resize bounds.
 pub const SIDEBAR_WIDTH: f32 = 276.0;
-pub const SIDEBAR_MIN_WIDTH: f32 = 200.0;
+pub const SIDEBAR_MIN_WIDTH: f32 = 224.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 380.0;
 
 /// Outer window padding around the framed inset body surface on desktop (`py-2 pe-2`, `ps-2`/`ps-px`).
 pub const FRAME_INSET: f32 = 8.0;
 
-/// Desktop sidebar header and main card header height (`h-11` = 44px in `shadcn-geist`).
-pub const HEADER_HEIGHT: f32 = 44.0;
+/// Desktop sidebar header and main card header height (32pt inside the 9pt top inset -> center y = 25pt,
+/// dead-center with macOS traffic lights at `(17, 18)`).
+pub const HEADER_HEIGHT: f32 = 32.0;
 
 /// Mobile header height for both panes.
 pub const HEADER_HEIGHT_MOBILE: f32 = 54.0;

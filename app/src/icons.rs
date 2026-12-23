@@ -62,6 +62,13 @@ pub static SEARCH: Icon = Icon {
     body: r#"<path d="M11.5 7A4.5 4.5 0 1 1 2.5 7A4.5 4.5 0 0 1 11.5 7ZM10.25 10.25L13.5 13.5" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
 };
 
+/// Clean plus symbol for New Note.
+pub static PLUS: Icon = Icon {
+    name: "bn-plus",
+    view: 16.0,
+    body: r#"<path d="M8 3.25V12.75M3.25 8H12.75" stroke="currentColor" stroke-width="1" stroke-linecap="round"/>"#,
+};
+
 /// A sheet with an open, crisp pen across its upper-right corner.
 pub static NOTE_PLUS: Icon = Icon {
     name: "bn-note-plus",
@@ -102,6 +109,20 @@ pub static MORE_HORIZONTAL: Icon = Icon {
     name: "bn-more-horizontal",
     view: 16.0,
     body: r#"<circle cx="3.25" cy="8" r="0.65" stroke="currentColor" stroke-width="1"/><circle cx="8" cy="8" r="0.65" stroke="currentColor" stroke-width="1"/><circle cx="12.75" cy="8" r="0.65" stroke="currentColor" stroke-width="1"/>"#,
+};
+
+/// 45° push-pin outline for unpinned notes.
+pub static PIN: Icon = Icon {
+    name: "bn-pin",
+    view: 16.0,
+    body: r#"<path d="M9.75 2.5L13.5 6.25M10.25 3L7.5 6.25L5.25 6.75L9.25 10.75L9.75 8.5L13 5.75M7.25 8.75L3 13" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round"/>"#,
+};
+
+/// 45° filled push-pin for pinned notes (tinted Blood red).
+pub static PIN_FILLED: Icon = Icon {
+    name: "bn-pin-filled",
+    view: 16.0,
+    body: r#"<path d="M10.25 3L7.5 6.25L5.25 6.75L9.25 10.75L9.75 8.5L13 5.75Z" fill="currentColor" stroke="currentColor" stroke-width="1" stroke-linejoin="round"/><path d="M9.75 2.5L13.5 6.25M7.25 8.75L3 13" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round"/>"#,
 };
 
 /// Signature solid crimson ink drop: rounded bulb with a crisp nib leaning subtly upper-right.

@@ -14,7 +14,7 @@ use crate::theme::{
 };
 use crate::ui::{
     brand_mark, chrome_button, danger_button, ghost_button, list_progress, popover_surface,
-    press_down, press_up, selection_tick, sidebar_toggle_button, sync_dot,
+    press_down, press_up, selection_tick, sync_dot,
 };
 use rune::{
     Align, Color, Current, Cursor, El, Key, KeyEvent, ScrollSpec, Side, col, el, icon, row, text,
@@ -175,7 +175,7 @@ fn header_row(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El
             .key("sidebar-header")
             .w_full()
             .h(if on_macos_window {
-                HEADER_HEIGHT + FRAME_INSET
+                TOUCH_TARGET + FRAME_INSET
             } else {
                 HEADER_HEIGHT_MOBILE
             })
@@ -204,78 +204,64 @@ fn header_row(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El
             ));
     }
 
-    // Desktop Geist sidebar header (`mt-2 h-11 px-2.5`): lines up dead-center with macOS
-    // traffic lights at `(16, 23)` and the 44pt main card header inside the 8pt inset.
-    let left_slot = if titlebar_inset > 0.0 {
-        el().w(titlebar_inset).h(1.0).shrink_by(0.0)
-    } else {
-        row()
-            .pl(12.0)
-            .gap(6.0)
-            .center_y()
-            .child(brand_mark(9.0, t))
-            .child(text("Blood Notes").font(ty::brand(false)).color(t.ink))
-    };
-
+    // Desktop sidebar header (`mt: 9pt`, `h: 32pt`, center `y = 25pt`): `sidebar-toggle` is
+    // permanently pinned beside the traffic lights at the shell root; right-aligned icons sit
+    // on a crisp 30pt center-to-center pitch with `+` (New Note) on the far right.
     row()
         .key("sidebar-header")
         .w_full()
         .h(HEADER_HEIGHT)
         .mt(FRAME_INSET + 1.0)
         .shrink_by(0.0)
-        .pl(if titlebar_inset > 0.0 { 8.0 } else { 10.0 })
-        .pr(10.0)
-        .justify_between()
+        .pl(if titlebar_inset > 0.0 {
+            titlebar_inset + 48.0
+        } else {
+            46.0
+        })
+        .pr(9.0)
+        .gap(0.0)
+        .justify_end()
         .center_y()
         .window_drag()
-        .child(left_slot)
-        .children(s.sidebar_open().then(|| sidebar_toggle_button(s, t)))
+        .child(chrome_button(
+            "sidebar-search-trigger",
+            &icons::SEARCH,
+            "Search notes (⌘K)",
+            false,
+            t,
+            |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
+        ))
+        .child(chrome_button(
+            "btn-new-list",
+            &icons::LIST_PLUS,
+            "New list (⌘⇧L)",
+            false,
+            t,
+            |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("list", Some(tx)),
+        ))
+        .child(chrome_button(
+            "btn-new-note",
+            &icons::PLUS,
+            "New note (⌘N)",
+            false,
+            t,
+            |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
+        ))
 }
 
-/// Quiet, borderless desktop view switcher (`All Notes ▾`) paired with Search / New Note / New List
-/// directly beneath the sidebar header, aligned on the rail's 22pt text gutter.
+/// Quiet, borderless desktop view switcher (`All Notes ▾`) positioned cleanly below the top icons
+/// (matching the 24pt glyph-to-label rhythm) and aligned on the rail's 22pt text gutter.
 fn desktop_view_row(s: &AppState, t: Palette) -> El {
     row()
         .key("desktop-view-row")
         .w_full()
-        .h(36.0)
+        .h(28.0)
+        .mt(6.0)
         .shrink_by(0.0)
         .pl(gutter(false) + inset(false))
         .pr(10.0)
-        .gap(6.0)
-        .justify_between()
         .center_y()
         .child(view_menu_trigger(s, t, false).shrink().min_w(0.0))
-        .child(
-            row()
-                .gap(2.0)
-                .center_y()
-                .shrink_by(0.0)
-                .child(chrome_button(
-                    "sidebar-search-trigger",
-                    &icons::SEARCH,
-                    "Search notes (⌘K)",
-                    false,
-                    t,
-                    |s: &mut AppState, tx: &mut rune::Tx| s.open_palette(Some(tx)),
-                ))
-                .child(chrome_button(
-                    "btn-new-note",
-                    &icons::NOTE_PLUS,
-                    "New note (⌘N)",
-                    false,
-                    t,
-                    |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("note", Some(tx)),
-                ))
-                .child(chrome_button(
-                    "btn-new-list",
-                    &icons::LIST_PLUS,
-                    "New list (⌘⇧L)",
-                    false,
-                    t,
-                    |s: &mut AppState, tx: &mut rune::Tx| s.create_new_note("list", Some(tx)),
-                )),
-        )
 }
 
 /// The inline search field, up while it is in use. Desktop searches in the `⌘K` palette.
@@ -1069,12 +1055,7 @@ fn mobile_bottom_bar(s: &AppState, t: Palette) -> El {
                         .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
                             s.create_new_note("note", Some(tx))
                         })
-                        .child(
-                            icon(&icons::NOTE_PLUS, 22.0)
-                                .color(t.primary_fg)
-                                .ml(1.0)
-                                .mb(1.0),
-                        ),
+                        .child(icon(&icons::PLUS, 22.0).color(t.primary_fg)),
                 ),
         )
 }
