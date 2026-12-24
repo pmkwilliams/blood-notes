@@ -187,8 +187,20 @@ jobs:
           ls -la "$SDK/platforms" "$SDK/build-tools"
 
       - name: Build & verify Android APK (arm64-v8a)
+        env:
+          RUNE_ANDROID_KEYSTORE_B64: ${{ secrets.RUNE_ANDROID_KEYSTORE_B64 }}
+          RUNE_ANDROID_KEY_ALIAS: ${{ secrets.RUNE_ANDROID_KEY_ALIAS }}
+          RUNE_ANDROID_STORE_PASS: ${{ secrets.RUNE_ANDROID_STORE_PASS }}
+          RUNE_ANDROID_KEY_PASS: ${{ secrets.RUNE_ANDROID_KEY_PASS }}
         shell: bash
         run: |
+          set -euo pipefail
+          if [[ -n "${RUNE_ANDROID_KEYSTORE_B64:-}" ]]; then
+            KS_FILE="$RUNNER_TEMP/bloodnotes-release.p12"
+            trap 'rm -f "$KS_FILE"' EXIT
+            printf '%s' "$RUNE_ANDROID_KEYSTORE_B64" | base64 --decode > "$KS_FILE"
+            export RUNE_ANDROID_KEYSTORE="$KS_FILE"
+          fi
           blood pkg fetch
           ./scripts/build-android.sh
 

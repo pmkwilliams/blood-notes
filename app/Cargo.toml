@@ -1,6 +1,6 @@
 [package]
 name = "blood-notes"
-version = "0.1.13"
+version = "0.1.14"
 edition = "2024"
 description = "Minimal, local-first notes and checklists app built with Blood and Rune"
 
