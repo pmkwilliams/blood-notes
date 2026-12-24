@@ -11,6 +11,30 @@ use crate::bridge::{
 };
 use rune::{Block, Mark, MarkRange, TextEdit};
 
+/// Builds a `TextEdit::rich()` configured with the exact marks and block kinds that Blood
+/// Notes' Markdown storage persists losslessly (preventing phantom marks like Underline or H4–H6
+/// from appearing on HTML paste or `⌘U` and then vanishing on reload).
+pub fn rich_doc_edit(text: impl Into<String>, marks: Vec<MarkRange>, blocks: Vec<Block>) -> TextEdit {
+    TextEdit::from_parts(text, marks, blocks)
+        .rich()
+        .allow_marks([Mark::Bold, Mark::Italic, Mark::Strike, Mark::Code])
+        .allow_blocks([
+            Block::Heading(1),
+            Block::Heading(2),
+            Block::Heading(3),
+            Block::Bullet(0),
+            Block::Numbered(0),
+            Block::Quote,
+            Block::Code,
+            Block::Rule,
+        ])
+}
+
+/// An empty single-document Note starting with an automatic Headline (`H1`) on line 1.
+pub fn empty_doc_edit() -> TextEdit {
+    rich_doc_edit("", Vec::new(), vec![Block::Heading(1)])
+}
+
 /// Builds a single continuous rich `TextEdit` from a Blood `NoteDetail`.
 pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
     let mut lines: Vec<String> = Vec::new();
@@ -40,6 +64,7 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
 
     // Preserve a legacy v0.1.0 separate title if it isn't already the first non-empty block.
     if !note.title.trim().is_empty() {
+        let title_trimmed = note.title.trim();
         let first_matches = note
             .blocks
             .iter()
@@ -47,10 +72,16 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
             .is_some_and(|b| {
                 let first_line = b.content.lines().next().unwrap_or("").trim();
                 let (plain, _) = parse_inline_marks(first_line);
-                plain.trim() == note.title.trim() || first_line == note.title.trim()
+                let plain_t = plain.trim();
+                plain_t == title_trimmed
+                    || first_line == title_trimmed
+                    || (b.block_type == "todo"
+                        && (format!("[ ] {plain_t}") == title_trimmed
+                            || format!("[x] {plain_t}") == title_trimmed
+                            || format!("[X] {plain_t}") == title_trimmed))
             });
         if !first_matches {
-            let (plain, m) = parse_inline_marks(note.title.trim());
+            let (plain, m) = parse_inline_marks(title_trimmed);
             push_line(
                 plain,
                 Block::Heading(1),
@@ -135,11 +166,49 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
 
     if lines.is_empty() {
         // Brand-new or empty note: line 1 starts as an automatic Headline (`H1`).
-        return TextEdit::from_parts("", Vec::new(), vec![Block::Heading(1)]).rich();
+        return empty_doc_edit();
     }
 
     let full_text = lines.join("\n");
-    TextEdit::from_parts(full_text, marks, blocks).rich()
+    rich_doc_edit(full_text, marks, blocks)
+}
+
+/// Builds a rich `TextEdit` from unsaved `PendingDocEdit` blocks without mutating the
+/// committed `NoteDetail` (so `active_note.blocks` keeps real database IDs and HLCs).
+pub fn pending_doc_to_edit(title: &str, blocks: &[NewBlockInput]) -> TextEdit {
+    let fake_blocks: Vec<BlockItem> = blocks
+        .iter()
+        .enumerate()
+        .map(|(i, b)| BlockItem {
+            id: format!("pending-{i}"),
+            note_id: String::new(),
+            position: format!("a{i:04}"),
+            block_type: b.block_type.clone(),
+            content: b.content.clone(),
+            checked: b.checked,
+            indent: b.indent,
+            deleted: false,
+            hlc: String::new(),
+            updated_at: 0,
+            props_json: b.props_json.clone(),
+        })
+        .collect();
+    let synthetic = NoteDetail {
+        id: String::new(),
+        title: title.to_string(),
+        kind: "note".to_string(),
+        pinned: false,
+        trashed: false,
+        created_at: 0,
+        updated_at: 0,
+        hlc: String::new(),
+        preview: String::new(),
+        todo_done: 0,
+        todo_total: 0,
+        tags: Vec::new(),
+        blocks: fake_blocks,
+    };
+    note_to_doc_edit(&synthetic)
 }
 
 /// Converts the single rich `TextEdit` document back into Blood `NewBlockInput` rows, merging
@@ -234,7 +303,16 @@ pub fn doc_edit_title(edit: &TextEdit) -> String {
         if p.block == Block::Rule {
             continue;
         }
-        let line = edit.text[p.range.start..p.range.end].trim();
+        let mut line = edit.text[p.range.start..p.range.end].trim();
+        if matches!(p.block, Block::Bullet(_)) {
+            if let Some(rest) = line
+                .strip_prefix("[ ] ")
+                .or_else(|| line.strip_prefix("[x] "))
+                .or_else(|| line.strip_prefix("[X] "))
+            {
+                line = rest.trim();
+            }
+        }
         if !line.is_empty() {
             return line.to_string();
         }
@@ -406,8 +484,8 @@ pub fn sync_doc_to_core(
     Ok(Some(core.get_note(note_id)?))
 }
 
-/// Parses inline Markdown (`**bold**`, `*italic*`, `~~strike~~`, `` `code` ``) into plain text
-/// and byte-offset `MarkRange`s relative to the line start.
+/// Parses inline Markdown (`***bold+italic***`, `**bold**`, `*italic*`, `~~strike~~`, `` `code` ``,
+/// including nested marks) into plain text and byte-offset `MarkRange`s relative to the line start.
 pub fn parse_inline_marks(src: &str) -> (String, Vec<MarkRange>) {
     let bytes = src.as_bytes();
     let len = bytes.len();
@@ -415,8 +493,14 @@ pub fn parse_inline_marks(src: &str) -> (String, Vec<MarkRange>) {
     let mut marks = Vec::new();
     let mut i = 0;
 
+    let trim_valid = |inner: &str| {
+        !inner.is_empty()
+            && !inner.starts_with(char::is_whitespace)
+            && !inner.ends_with(char::is_whitespace)
+    };
+
     while i < len {
-        // Inline code: `...`
+        // Inline code: `...` (verbatim; never parses nested marks inside code)
         if bytes[i] == b'`'
             && let Some(rel_end) = src[i + 1..].find('`')
             && rel_end > 0
@@ -429,18 +513,47 @@ pub fn parse_inline_marks(src: &str) -> (String, Vec<MarkRange>) {
             i += rel_end + 2;
             continue;
         }
+        // Bold + Italic: ***...***
+        if i + 2 < len
+            && bytes[i] == b'*'
+            && bytes[i + 1] == b'*'
+            && bytes[i + 2] == b'*'
+            && let Some(rel_end) = src[i + 3..].find("***")
+            && trim_valid(&src[i + 3..i + 3 + rel_end])
+        {
+            let inner = &src[i + 3..i + 3 + rel_end];
+            let (inner_plain, inner_marks) = parse_inline_marks(inner);
+            let start = out.len();
+            out.push_str(&inner_plain);
+            let end = out.len();
+            marks.push(MarkRange::new(start..end, Mark::Bold));
+            marks.push(MarkRange::new(start..end, Mark::Italic));
+            for mut m in inner_marks {
+                m.start += start;
+                m.end += start;
+                marks.push(m);
+            }
+            i += rel_end + 6;
+            continue;
+        }
         // Bold: **...**
         if i + 1 < len
             && bytes[i] == b'*'
             && bytes[i + 1] == b'*'
             && let Some(rel_end) = src[i + 2..].find("**")
-            && rel_end > 0
+            && trim_valid(&src[i + 2..i + 2 + rel_end])
         {
             let inner = &src[i + 2..i + 2 + rel_end];
+            let (inner_plain, inner_marks) = parse_inline_marks(inner);
             let start = out.len();
-            out.push_str(inner);
+            out.push_str(&inner_plain);
             let end = out.len();
             marks.push(MarkRange::new(start..end, Mark::Bold));
+            for mut m in inner_marks {
+                m.start += start;
+                m.end += start;
+                marks.push(m);
+            }
             i += rel_end + 4;
             continue;
         }
@@ -449,30 +562,60 @@ pub fn parse_inline_marks(src: &str) -> (String, Vec<MarkRange>) {
             && bytes[i] == b'~'
             && bytes[i + 1] == b'~'
             && let Some(rel_end) = src[i + 2..].find("~~")
-            && rel_end > 0
+            && trim_valid(&src[i + 2..i + 2 + rel_end])
         {
             let inner = &src[i + 2..i + 2 + rel_end];
+            let (inner_plain, inner_marks) = parse_inline_marks(inner);
             let start = out.len();
-            out.push_str(inner);
+            out.push_str(&inner_plain);
             let end = out.len();
             marks.push(MarkRange::new(start..end, Mark::Strike));
+            for mut m in inner_marks {
+                m.start += start;
+                m.end += start;
+                marks.push(m);
+            }
             i += rel_end + 4;
             continue;
         }
-        // Italic: *...* (single asterisk, not followed by whitespace or another asterisk)
+        // Italic: *...* (single asterisk, not `**`, not starting/ending with whitespace)
         if bytes[i] == b'*'
             && i + 1 < len
             && bytes[i + 1] != b'*'
-            && !bytes[i + 1].is_ascii_whitespace()
-            && let Some(rel_end) = src[i + 1..].find('*')
-            && rel_end > 0
-            && !src[i + 1..i + 1 + rel_end].ends_with(char::is_whitespace)
+            && let Some(rel_end) = find_single_closing_star(&src[i + 1..])
+            && trim_valid(&src[i + 1..i + 1 + rel_end])
         {
             let inner = &src[i + 1..i + 1 + rel_end];
+            let (inner_plain, inner_marks) = parse_inline_marks(inner);
             let start = out.len();
-            out.push_str(inner);
+            out.push_str(&inner_plain);
             let end = out.len();
             marks.push(MarkRange::new(start..end, Mark::Italic));
+            for mut m in inner_marks {
+                m.start += start;
+                m.end += start;
+                marks.push(m);
+            }
+            i += rel_end + 2;
+            continue;
+        }
+        // Italic: _..._ (word-boundary underscores only, so snake_case and #blood_tag stay literal)
+        if bytes[i] == b'_'
+            && !out.chars().last().is_some_and(|c| c.is_ascii_alphanumeric())
+            && let Some(rel_end) = find_closing_underscore(&src[i + 1..])
+            && trim_valid(&src[i + 1..i + 1 + rel_end])
+        {
+            let inner = &src[i + 1..i + 1 + rel_end];
+            let (inner_plain, inner_marks) = parse_inline_marks(inner);
+            let start = out.len();
+            out.push_str(&inner_plain);
+            let end = out.len();
+            marks.push(MarkRange::new(start..end, Mark::Italic));
+            for mut m in inner_marks {
+                m.start += start;
+                m.end += start;
+                marks.push(m);
+            }
             i += rel_end + 2;
             continue;
         }
@@ -485,7 +628,41 @@ pub fn parse_inline_marks(src: &str) -> (String, Vec<MarkRange>) {
     (out, marks)
 }
 
-/// Serializes inline marks overlapping `[line_start, line_end)` back into Markdown markers.
+/// Finds the first closing `_` that is not immediately followed by an ASCII alphanumeric char.
+fn find_closing_underscore(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    for (i, &ch) in b.iter().enumerate() {
+        if ch == b'_' {
+            let next_alnum = b.get(i + 1).is_some_and(|n| n.is_ascii_alphanumeric());
+            if !next_alnum {
+                return Some(i);
+            }
+        }
+    }
+    None
+}
+
+/// Finds the first closing single `*` (skipping `**` pairs so `*a **b** c*` finds the real end).
+fn find_single_closing_star(s: &str) -> Option<usize> {
+    let b = s.as_bytes();
+    let mut i = 0;
+    let mut in_double = false;
+    while i < b.len() {
+        if i + 1 < b.len() && b[i] == b'*' && b[i + 1] == b'*' {
+            in_double = !in_double;
+            i += 2;
+            continue;
+        }
+        if b[i] == b'*' && !in_double {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Serializes inline marks overlapping `[line_start, line_end)` back into valid CommonMark
+/// markers with proper nesting and whitespace pushed outside emphasis delimiters.
 pub fn serialize_inline_marks(
     full_text: &str,
     line_start: usize,
@@ -495,24 +672,38 @@ pub fn serialize_inline_marks(
     if line_start >= line_end {
         return String::new();
     }
-    let relevant: Vec<(usize, usize, &Mark)> = marks
-        .iter()
-        .filter_map(|m| {
-            let s = m.start.max(line_start);
-            let e = m.end.min(line_end);
-            (s < e
-                && matches!(
-                    m.mark,
-                    Mark::Bold | Mark::Italic | Mark::Strike | Mark::Code
-                ))
-            .then_some((s, e, &m.mark))
-        })
-        .collect();
+    let trim_ws_span = |mut s: usize, mut e: usize| -> Option<(usize, usize)> {
+        let slice = &full_text[s..e];
+        let lead = slice.len() - slice.trim_start().len();
+        let trail = slice.len() - slice.trim_end().len();
+        s += lead;
+        e = e.saturating_sub(trail);
+        (s < e).then_some((s, e))
+    };
+
+    let mut relevant: Vec<(usize, usize, Mark)> = Vec::new();
+    for m in marks {
+        let s = m.start.max(line_start);
+        let e = m.end.min(line_end);
+        if s >= e {
+            continue;
+        }
+        match m.mark {
+            Mark::Code => relevant.push((s, e, Mark::Code)),
+            Mark::Bold | Mark::Italic | Mark::Strike => {
+                // Keep emphasis markers hugging non-whitespace text so `*hello *` becomes `*hello* `.
+                if let Some((ts, te)) = trim_ws_span(s, e) {
+                    relevant.push((ts, te, m.mark.clone()));
+                }
+            }
+            _ => {}
+        }
+    }
     if relevant.is_empty() {
         return full_text[line_start..line_end].to_string();
     }
 
-    // Collect boundary points so overlapping marks emit cleanly per segment.
+    // Collect boundary points and coalesce adjacent runs sharing identical active marks.
     let mut cuts = vec![line_start, line_end];
     for &(s, e, _) in &relevant {
         cuts.push(s);
@@ -521,44 +712,124 @@ pub fn serialize_inline_marks(
     cuts.sort_unstable();
     cuts.dedup();
 
-    let mut out = String::with_capacity(line_end - line_start + relevant.len() * 4);
+    #[derive(Clone, Copy, PartialEq, Eq, Default)]
+    struct Flags {
+        code: bool,
+        bold: bool,
+        italic: bool,
+        strike: bool,
+    }
+
+    let mut runs: Vec<(usize, usize, Flags)> = Vec::new();
     for w in cuts.windows(2) {
         let (a, b) = (w[0], w[1]);
         if a >= b {
             continue;
         }
-        let seg = &full_text[a..b];
-        let has = |kind: Mark| relevant.iter().any(|&(s, e, m)| s <= a && e >= b && m == &kind);
+        let has = |kind: Mark| relevant.iter().any(|(s, e, m)| *s <= a && *e >= b && *m == kind);
         let code = has(Mark::Code);
-        let bold = !code && has(Mark::Bold);
-        let italic = !code && has(Mark::Italic);
-        let strike = !code && has(Mark::Strike);
+        let flags = Flags {
+            code,
+            bold: !code && has(Mark::Bold),
+            italic: !code && has(Mark::Italic),
+            strike: !code && has(Mark::Strike),
+        };
+        if let Some(last) = runs.last_mut().filter(|r| r.2 == flags && r.1 == a) {
+            last.1 = b;
+        } else {
+            runs.push((a, b, flags));
+        }
+    }
 
-        if code {
-            out.push('`');
+    // Emit properly nested open/close tags ordered by longest contiguous mark extent so outer
+    // spans wrap inner spans without delimiter collisions. When Italic shares a boundary with an
+    // asymmetric Bold span (e.g. Bold(0..3) inside Italic(0..7)), use `_` for that Italic wrapper
+    // so CommonMark never sees ambiguous `***foo** bar*` or `****`.
+    let mut out = String::with_capacity(line_end - line_start + relevant.len() * 4);
+    let mut open_stack: Vec<(Mark, &'static str)> = Vec::new();
+
+    let want = |flags: Flags, m: &Mark| match m {
+        Mark::Code => flags.code,
+        Mark::Bold => flags.bold,
+        Mark::Italic => flags.italic,
+        Mark::Strike => flags.strike,
+        _ => false,
+    };
+
+    for (idx, &(a, b, flags)) in runs.iter().enumerate() {
+        // Close down to the deepest open mark that is no longer active.
+        if let Some(first_off) = open_stack.iter().position(|(m, _)| !want(flags, m)) {
+            while open_stack.len() > first_off {
+                let (_, tag) = open_stack.pop().unwrap();
+                out.push_str(tag);
+            }
         }
-        if bold {
-            out.push_str("**");
+
+        // Collect newly active marks and sort by contiguous end index descending (outermost first).
+        let extent_of = |m: &Mark| -> usize {
+            let mut end = idx;
+            while end + 1 < runs.len() && want(runs[end + 1].2, m) {
+                end += 1;
+            }
+            end
+        };
+        let mut to_open: Vec<(Mark, usize, u8)> = Vec::new();
+        for (prio, candidate) in [
+            (0u8, Mark::Strike),
+            (1u8, Mark::Bold),
+            (2u8, Mark::Italic),
+            (3u8, Mark::Code),
+        ] {
+            if want(flags, &candidate) && !open_stack.iter().any(|(m, _)| *m == candidate) {
+                to_open.push((candidate.clone(), extent_of(&candidate), prio));
+            }
         }
-        if italic {
-            out.push('*');
+        to_open.sort_by(|x, y| y.1.cmp(&x.1).then_with(|| x.2.cmp(&y.2)));
+
+        let bold_ext = if flags.bold { Some(extent_of(&Mark::Bold)) } else { None };
+        let bold_already_open = open_stack.iter().any(|(om, _)| *om == Mark::Bold);
+        let prev_alnum = a > line_start
+            && full_text[line_start..a]
+                .chars()
+                .last()
+                .is_some_and(|c| c.is_ascii_alphanumeric());
+
+        for (m, ext, _) in to_open {
+            let tag = match m {
+                Mark::Code => "`",
+                Mark::Bold => "**",
+                Mark::Strike => "~~",
+                Mark::Italic => {
+                    let next_end_byte = runs[ext].1;
+                    let next_alnum = next_end_byte < line_end
+                        && full_text[next_end_byte..line_end]
+                            .chars()
+                            .next()
+                            .is_some_and(|c| c.is_ascii_alphanumeric());
+                    // Only disambiguate with `_` when Italic shares its opening or closing run
+                    // with an asymmetric Bold span (e.g. `Bold(0..3) + Italic(0..7)` -> `_**foo** bar_`),
+                    // leaving strictly nested `**bold *and italic* end**` as standard `*`.
+                    let shares_start_diff_end =
+                        !bold_already_open && bold_ext.is_some_and(|be| be != ext);
+                    let shares_end_diff_start = bold_already_open && bold_ext == Some(ext);
+                    if (shares_start_diff_end || shares_end_diff_start)
+                        && !prev_alnum
+                        && !next_alnum
+                    {
+                        "_"
+                    } else {
+                        "*"
+                    }
+                }
+                _ => "",
+            };
+            out.push_str(tag);
+            open_stack.push((m, tag));
         }
-        if strike {
-            out.push_str("~~");
-        }
-        out.push_str(seg);
-        if strike {
-            out.push_str("~~");
-        }
-        if italic {
-            out.push('*');
-        }
-        if bold {
-            out.push_str("**");
-        }
-        if code {
-            out.push('`');
-        }
+        out.push_str(&full_text[a..b]);
+    }
+    while let Some((_, tag)) = open_stack.pop() {
+        out.push_str(tag);
     }
     out
 }
@@ -632,5 +903,118 @@ mod tests {
         assert_eq!(back[6].block_type, "divider");
         assert_eq!(back[7].block_type, "code");
         assert_eq!(back[7].content, "let x = 1;\nlet y = 2;");
+    }
+
+    #[test]
+    fn inline_marks_edge_cases_nested_whitespace_math_and_snake_case() {
+        // 1. Bold + italic on same span (`***...***`).
+        let (p, m) = parse_inline_marks("Very ***important*** note");
+        assert_eq!(p, "Very important note");
+        assert!(m.contains(&MarkRange::new(5..14, Mark::Bold)));
+        assert!(m.contains(&MarkRange::new(5..14, Mark::Italic)));
+        assert_eq!(serialize_inline_marks(&p, 0, p.len(), &m), "Very ***important*** note");
+
+        // 2. Bold wrapping italic (`**bold *and italic* end**`).
+        let (p, m) = parse_inline_marks("**bold *and italic* end**");
+        assert_eq!(p, "bold and italic end");
+        assert_eq!(serialize_inline_marks(&p, 0, p.len(), &m), "**bold *and italic* end**");
+
+        // 3. Italic wrapping bold (`*italic **and bold** end*`).
+        let (p, m) = parse_inline_marks("*italic **and bold** end*");
+        assert_eq!(p, "italic and bold end");
+        assert_eq!(serialize_inline_marks(&p, 0, p.len(), &m), "*italic **and bold** end*");
+
+        // 4. Asymmetric overlap (`Bold(0..3)` inside `Italic(0..7)` on `"foo bar"`):
+        // serializes cleanly using `_**foo** bar_` and round-trips losslessly.
+        let asym_marks = vec![
+            MarkRange::new(0..3, Mark::Bold),
+            MarkRange::new(0..7, Mark::Italic),
+        ];
+        let asym_md = serialize_inline_marks("foo bar", 0, 7, &asym_marks);
+        assert_eq!(asym_md, "_**foo** bar_");
+        let (p2, m2) = parse_inline_marks(&asym_md);
+        assert_eq!(p2, "foo bar");
+        assert!(m2.contains(&MarkRange::new(0..3, Mark::Bold)));
+        assert!(m2.contains(&MarkRange::new(0..7, Mark::Italic)));
+
+        // 5. Trailing/leading whitespace inside an emphasis mark is pushed outside delimiters
+        // so `*hello *` never corrupts into literal asterisks on reload.
+        let ws_marks = vec![MarkRange::new(0..6, Mark::Italic)];
+        let ws_md = serialize_inline_marks("hello world", 0, 11, &ws_marks);
+        assert_eq!(ws_md, "*hello* world");
+        let (p3, m3) = parse_inline_marks(&ws_md);
+        assert_eq!(p3, "hello world");
+        assert_eq!(m3, vec![MarkRange::new(0..5, Mark::Italic)]);
+
+        // 6. Math expressions, snake_case identifiers, and #tags stay completely literal.
+        for literal in [
+            "Compute 2 * 3 * 4 = 24",
+            "a * b + c * d",
+            "Use snake_case_var and #blood_tag_v2",
+            "Keep `a * b_c` verbatim",
+        ] {
+            let (plain, marks) = parse_inline_marks(literal);
+            let round = serialize_inline_marks(&plain, 0, plain.len(), &marks);
+            assert_eq!(round, literal, "round-trip failed for {literal:?}");
+        }
+    }
+
+    #[test]
+    fn checklist_or_bold_first_line_never_duplicates_headline_on_reload() {
+        let core = InMemoryCore::new_empty();
+        // Checklist as line 1
+        let todo_note = core
+            .create_note(
+                "Buy milk",
+                "note",
+                Some(vec![NewBlockInput {
+                    block_type: "todo".into(),
+                    content: "Buy milk".into(),
+                    checked: false,
+                    indent: 0,
+                    props_json: String::new(),
+                }]),
+                false,
+            )
+            .unwrap();
+        let edit = note_to_doc_edit(&todo_note);
+        assert_eq!(edit.text, "[ ] Buy milk");
+        assert_eq!(edit.blocks(), &[Block::Bullet(0)]);
+        assert_eq!(doc_edit_title(&edit), "Buy milk");
+
+        // Bold headline as line 1
+        let bold_note = core
+            .create_note(
+                "Blood Notes",
+                "note",
+                Some(vec![
+                    NewBlockInput::typed("h1", "**Blood** Notes"),
+                    NewBlockInput::paragraph("Body"),
+                ]),
+                false,
+            )
+            .unwrap();
+        let bold_edit = note_to_doc_edit(&bold_note);
+        assert_eq!(bold_edit.text, "Blood Notes\nBody");
+        assert_eq!(bold_edit.blocks(), &[Block::Heading(1), Block::Paragraph]);
+        assert_eq!(doc_edit_title(&bold_edit), "Blood Notes");
+    }
+
+    #[test]
+    fn rich_doc_edit_drops_unpersistable_marks_and_blocks() {
+        let mut edit = empty_doc_edit();
+        edit.insert("hello");
+        edit.set_selection(0, 5);
+        edit.toggle_mark(Mark::Underline);
+        assert!(
+            edit.marks().is_empty(),
+            "Mark::Underline must be disallowed so it cannot vanish on reload"
+        );
+        edit.set_block(Block::Heading(4));
+        assert_eq!(
+            edit.blocks()[0],
+            Block::Heading(1),
+            "Block::Heading(4) must be disallowed"
+        );
     }
 }

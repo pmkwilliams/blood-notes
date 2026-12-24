@@ -4097,4 +4097,256 @@ mod tests {
         assert!(manifest.contains(r#"android.permission.ACCESS_NETWORK_STATE"#));
         assert!(manifest.contains(r#"android:scheme="bloodnotes""#));
     }
+
+    #[test]
+    fn blood_ffi_single_doc_sync_wal_ticks_and_concurrent_device_qa() {
+        let lib = real_blood_core_so();
+        let dir = std::env::temp_dir().join(format!(
+            "blood-notes-qa-sync-{}-{}",
+            std::process::id(),
+            crate::bridge::now_ms()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let db_a = dir.join("dev_a.db").to_string_lossy().into_owned();
+        let db_b = dir.join("dev_b.db").to_string_lossy().into_owned();
+        let core_a = Arc::new(BloodFfiCore::open(&lib, &db_a).unwrap());
+        let core_b = Arc::new(BloodFfiCore::open(&lib, &db_b).unwrap());
+        core_a
+            .sync_patch_config(Some("https://sync.test"), Some("tok"), Some("devA1111"), None)
+            .unwrap();
+        core_b
+            .sync_patch_config(Some("https://sync.test"), Some("tok"), Some("devB2222"), None)
+            .unwrap();
+
+        let mut seq: i64 = 0;
+        let mut sync_pair = |from: &BloodFfiCore, to: &BloodFfiCore| -> (i64, i64) {
+            let mut ops = from.sync_prepare_push().unwrap().ops;
+            for op in &mut ops {
+                seq += 1;
+                op.seq = seq;
+            }
+            let ids: Vec<String> = ops.iter().map(|op| op.op_id.clone()).collect();
+            let ack_res = from.sync_apply_pull(seq, &ids, &[]).unwrap();
+            let pull_res = to.sync_apply_pull(seq, &[], &ops).unwrap();
+            (ack_res.applied, pull_res.applied)
+        };
+
+        // Seed Note A and Note B on Device A, then sync to Device B.
+        let note_a = core_a
+            .create_note(
+                "Draft Spec",
+                "note",
+                Some(vec![
+                    NewBlockInput::typed("h1", "Draft Spec"),
+                    NewBlockInput::paragraph("First line"),
+                ]),
+                false,
+            )
+            .unwrap();
+        let note_b = core_a
+            .create_note(
+                "Other Note",
+                "note",
+                Some(vec![
+                    NewBlockInput::typed("h1", "Other Note"),
+                    NewBlockInput::paragraph("Quiet"),
+                ]),
+                false,
+            )
+            .unwrap();
+        sync_pair(&core_a, &core_b);
+
+        let mut rt = Runtime::new(
+            AppState::with_core(core_a.clone(), true),
+            view,
+            (1200.0, 800.0),
+            Env::new(false, 2.0),
+        );
+        rt.update(|s, _| s.select_note(&note_a.id));
+        rt.frame(0.0);
+
+        // Scenario 1 (Patrick's exact macOS bug):
+        // Flush batch 1 -> start typing batch 2 (`pending_docs` active) -> SyncWorker ack-only
+        // `sync_apply_pull` writes to dev_a.db-wal (changing `external_change_stamp()`) ->
+        // 500ms `poll_frame` runs -> draft must NEVER revert or show false conflict!
+        click_key(&mut rt, "note-doc-input");
+        let end = rt.state.doc_edit.text.len();
+        rt.update(|s, _| s.doc_edit.set_caret(end));
+        type_str(&mut rt, " part one");
+        rt.update(|s, _| s.flush_pending_edits());
+        rt.frame(0.016);
+
+        // Start batch 2 without flushing yet.
+        type_str(&mut rt, " and part two");
+        assert!(rt.state.has_unsaved_edits());
+
+        // Real ack-only sync on Device A mutates dev_a.db-wal while batch 2 is pending!
+        let (ack_applied, _) = sync_pair(&core_a, &core_b);
+        assert_eq!(ack_applied, 0);
+
+        // Trigger the external-change reload while `pending_docs` is still active.
+        rt.update(|s, _| s.reload_active_note_preserve_edits());
+        rt.frame(0.016);
+        assert_eq!(
+            rt.state.doc_edit.text,
+            "Draft Spec\nFirst line part one and part two"
+        );
+        assert!(
+            rt.state
+                .active_note
+                .as_ref()
+                .unwrap()
+                .blocks
+                .iter()
+                .all(|b| !b.id.starts_with("unsaved-")),
+            "real SQLite blocks must never be overwritten by synthetic unsaved-* IDs"
+        );
+
+        // Flush batch 2 -> must succeed with ZERO conflict toast and sync cleanly to Device B.
+        rt.update(|s, _| s.flush_pending_edits());
+        rt.frame(0.016);
+        assert!(
+            rt.state.toast.is_none(),
+            "unexpected conflict toast after ack-only WAL tick: {:?}",
+            rt.state.toast
+        );
+        sync_pair(&core_a, &core_b);
+        assert_eq!(
+            core_b.get_note(&note_a.id).unwrap().blocks[1].content,
+            "First line part one and part two"
+        );
+
+        // Scenario 2: Device B edits Note B and syncs to Device A while Device A is editing Note A
+        // (post-flush, caret mid-line, undo history populated). Note A must be 100% undisturbed.
+        let b_blk = core_b.get_note(&note_b.id).unwrap().blocks[1].clone();
+        core_b
+            .upsert_block(&crate::bridge::UpsertBlockParams {
+                note_id: note_b.id.clone(),
+                id: Some(b_blk.id),
+                position: Some(b_blk.position),
+                block_type: b_blk.block_type,
+                content: "Edited on Device B".to_string(),
+                checked: Some(false),
+                indent: Some(0),
+                props_json: None,
+            })
+            .unwrap();
+        let mid_caret = rt.state.doc_edit.text.find("part one").unwrap();
+        rt.update(|s, _| s.doc_edit.set_caret(mid_caret));
+        let undo_depth = rt.state.doc_edit.history_len().0;
+        assert!(undo_depth > 0);
+
+        let (_, applied_a) = sync_pair(&core_b, &core_a);
+        assert!(applied_a > 0);
+        rt.update(|s, _| s.reload_active_note_preserve_edits());
+        rt.frame(0.016);
+        assert_eq!(rt.state.doc_edit.range(), (mid_caret, mid_caret));
+        assert_eq!(rt.state.doc_edit.history_len().0, undo_depth);
+        assert_eq!(
+            rt.state.doc_edit.text,
+            "Draft Spec\nFirst line part one and part two"
+        );
+
+        // Scenario 3: Device B appends a brand-new block to Note A while Device A edits Line 0.
+        // Both Device A's Line 0 edit AND Device B's appended block survive and surface in doc_edit.
+        core_b
+            .upsert_block(&crate::bridge::UpsertBlockParams {
+                note_id: note_a.id.clone(),
+                id: None,
+                position: None,
+                block_type: "paragraph".to_string(),
+                content: "Remote appended line".to_string(),
+                checked: Some(false),
+                indent: Some(0),
+                props_json: None,
+            })
+            .unwrap();
+
+        rt.update(|s, _| s.doc_edit.set_caret(10)); // end of "Draft Spec"
+        type_str(&mut rt, " v2");
+        // Pull Device B's new block into Device A's SQLite before Device A flushes.
+        sync_pair(&core_b, &core_a);
+        rt.update(|s, _| s.flush_pending_edits());
+        rt.frame(0.016);
+
+        let after_append = core_a.get_note(&note_a.id).unwrap();
+        assert_eq!(after_append.blocks.len(), 3);
+        assert_eq!(after_append.blocks[0].content, "Draft Spec v2");
+        assert_eq!(after_append.blocks[2].content, "Remote appended line");
+        assert!(
+            rt.state.doc_edit.text.contains("Remote appended line"),
+            "concurrently appended remote block must surface in doc_edit so next keystroke cannot delete it: {:?}",
+            rt.state.doc_edit.text
+        );
+
+        // Scenario 4: True conflicting remote edit to the SAME block on Note A rejects stale draft,
+        // displays conflict toast, reloads remote winner cleanly, and allows subsequent edits.
+        sync_pair(&core_a, &core_b);
+        let blk1_b = core_b.get_note(&note_a.id).unwrap().blocks[1].clone();
+        core_b
+            .upsert_block(&crate::bridge::UpsertBlockParams {
+                note_id: note_a.id.clone(),
+                id: Some(blk1_b.id),
+                position: Some(blk1_b.position),
+                block_type: blk1_b.block_type,
+                content: "Device B conflict winner".to_string(),
+                checked: Some(false),
+                indent: Some(0),
+                props_json: None,
+            })
+            .unwrap();
+
+        // Device A edits the same block before pulling Device B's change (2 chars so it stays
+        // well inside the 140ms debounce window even in unoptimized debug builds).
+        let line1_end = rt.state.doc_edit.line_range(1).end;
+        rt.update(|s, _| s.doc_edit.set_caret(line1_end));
+        type_str(&mut rt, " !");
+        assert!(
+            rt.state.has_unsaved_edits(),
+            "local draft should still be pending before remote pull lands (doc_focused={}, text={:?}, active_blocks={:?})",
+            rt.state.doc_focused,
+            rt.state.doc_edit.text,
+            rt.state
+                .active_note
+                .as_ref()
+                .map(|n| n.blocks.iter().map(|b| &b.content).collect::<Vec<_>>()),
+        );
+
+        // Remote edit lands in Device A's SQLite before Device A flushes.
+        let (_, applied_conflict) = sync_pair(&core_b, &core_a);
+        assert!(applied_conflict > 0, "Device B edit must apply to Device A SQLite");
+        rt.update(|s, _| s.flush_pending_edits());
+        rt.frame(0.016);
+
+        assert_eq!(
+            rt.state.toast.as_ref().map(|t| t.message.as_str()),
+            Some("Changed on another device")
+        );
+        assert!(!rt.state.has_unsaved_edits());
+        assert!(
+            rt.state.doc_edit.text.contains("Device B conflict winner"),
+            "doc_edit must cleanly reload remote winner on true conflict: {:?}",
+            rt.state.doc_edit.text
+        );
+        assert_eq!(
+            core_a.get_note(&note_a.id).unwrap().blocks[1].content,
+            "Device B conflict winner"
+        );
+
+        // Subsequent edit on Device A after conflict resolution saves cleanly!
+        let end_after = rt.state.doc_edit.text.len();
+        rt.update(|s, _| s.doc_edit.set_caret(end_after));
+        type_str(&mut rt, " - followed up");
+        rt.update(|s, _| s.flush_pending_edits());
+        rt.frame(0.016);
+        assert!(
+            core_a.get_note(&note_a.id).unwrap().blocks[2]
+                .content
+                .ends_with(" - followed up")
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

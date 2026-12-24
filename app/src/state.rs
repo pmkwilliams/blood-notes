@@ -671,7 +671,7 @@ impl AppState {
             detached_deleted_note: false,
             opened: 0,
             fresh_note_ids: Vec::new(),
-            doc_edit: TextEdit::from_parts("", Vec::new(), vec![rune::Block::Heading(1)]).rich(),
+            doc_edit: crate::doc::empty_doc_edit(),
             doc_focused: false,
             title_edit: TextEdit::new(""),
             title_focused: false,
@@ -1138,22 +1138,21 @@ impl AppState {
         self.flush_pending_edits();
     }
 
-    /// Keeps a Note's stored `title` derived from its first non-empty block (UpNote-style
+    /// Keeps a Note's stored `title` derived from its first non-empty line (UpNote-style
     /// unified headline) so sidebar rows, search, sync, and MCP always match Block 0.
     fn sync_derived_note_title(&mut self) {
         if self.detached_deleted_note {
             return;
         }
-        let Some((note_id, current_title, derived)) = self.active_note.as_ref().and_then(|n| {
-            if n.kind != "note" || n.trashed {
+        let Some((note_id, derived)) = self.active_note.as_ref().and_then(|n| {
+            if n.kind != "note" || n.trashed || self.pending_docs.contains_key(&n.id) {
                 return None;
             }
-            let derived = derived_note_title(n, &self.block_edits);
-            (derived != n.title).then(|| (n.id.clone(), n.title.clone(), derived))
+            let derived = crate::doc::doc_edit_title(&self.doc_edit);
+            (derived != n.title).then(|| (n.id.clone(), derived))
         }) else {
             return;
         };
-        let _ = current_title;
         if let Ok(summary) = self
             .core
             .update_note_meta(&note_id, Some(&derived), None, None, None)
@@ -1486,18 +1485,30 @@ impl AppState {
                     self.save_error = None;
                 }
                 if self.active_note.as_ref().is_some_and(|n| n.id == note_id) {
-                    if detail.kind == "note" {
-                        let cur_blocks = crate::doc::doc_edit_to_blocks(&self.doc_edit);
-                        let matches_doc = cur_blocks.len() == detail.blocks.len()
-                            && cur_blocks.iter().zip(&detail.blocks).all(|(a, b)| {
-                                a.block_type == b.block_type
-                                    && a.content == b.content
-                                    && a.checked == b.checked
-                                    && a.indent == b.indent
-                            });
-                        if !matches_doc {
-                            self.doc_edit = crate::doc::note_to_doc_edit(&detail);
+                    // Never clobber `self.doc_edit` on our own successful save: `detail` was just
+                    // persisted from `self.doc_edit`, so replacing `self.doc_edit` would only
+                    // destroy the user's caret position, selection, and local undo stack.
+                    // Only rebuild `self.doc_edit` if a concurrent remote/MCP change (e.g. a newly
+                    // inserted remote block, kind conversion, or Trash) appeared in `detail`.
+                    let matches_saved = detail.kind == "note"
+                        && !detail.trashed
+                        && detail.blocks.len() == pending.blocks.len()
+                        && detail.blocks.iter().zip(&pending.blocks).all(|(live, want)| {
+                            live.block_type == want.block_type
+                                && live.content == want.content
+                                && live.checked == want.checked
+                                && live.indent == want.indent
+                        });
+                    if !matches_saved {
+                        let mut fresh = crate::doc::note_to_doc_edit(&detail);
+                        let prev_caret = self.doc_edit.range().1;
+                        let mut clamped = prev_caret.min(fresh.text.len());
+                        while clamped > 0 && !fresh.text.is_char_boundary(clamped) {
+                            clamped -= 1;
                         }
+                        fresh.set_caret(clamped);
+                        fresh.focused = self.doc_edit.focused;
+                        self.doc_edit = fresh;
                     }
                     self.title_edit = TextEdit::new(detail.title.clone());
                     self.block_edits.clear();
@@ -1517,7 +1528,7 @@ impl AppState {
             Ok(None) => {
                 self.pending_docs.remove(note_id);
                 if self.active_note.as_ref().is_some_and(|n| n.id == note_id) {
-                    self.reload_active_note_tracking_remote_flips();
+                    self.reload_active_note_after_conflict();
                     let trashed = self
                         .active_note
                         .as_ref()
@@ -1696,36 +1707,14 @@ impl AppState {
     }
 
     /// Puts text the core hasn't saved yet back over what it returned (never over Trash).
+    /// For single-document Notes (`pending_docs`), `self.doc_edit` is the live editor buffer and
+    /// `detail.blocks` MUST retain its real committed DB IDs & HLCs so subsequent saves never
+    /// guard on synthetic `"unsaved-*"` IDs.
     fn overlay_unsaved(&self, detail: &mut NoteDetail) {
         if detail.trashed {
             return;
         }
-        if let Some(pending) = self.pending_docs.get(&detail.id) {
-            detail.title = pending.title.clone();
-            detail.blocks = pending
-                .blocks
-                .iter()
-                .enumerate()
-                .map(|(i, b)| BlockItem {
-                    id: detail
-                        .blocks
-                        .get(i)
-                        .map_or_else(|| format!("unsaved-{i}"), |old| old.id.clone()),
-                    note_id: detail.id.clone(),
-                    position: detail
-                        .blocks
-                        .get(i)
-                        .map_or_else(|| format!("z{i:04}"), |old| old.position.clone()),
-                    block_type: b.block_type.clone(),
-                    content: b.content.clone(),
-                    checked: b.checked,
-                    indent: b.indent,
-                    deleted: false,
-                    hlc: String::new(),
-                    updated_at: 0,
-                    props_json: b.props_json.clone(),
-                })
-                .collect();
+        if self.pending_docs.contains_key(&detail.id) {
             return;
         }
         if let Some(pending) = self.pending_titles.get(&detail.id) {
@@ -1920,10 +1909,16 @@ impl AppState {
                     .insert(b.id.clone(), TextEdit::new(b.content.clone()));
             }
             if detail.kind == "note" {
-                self.doc_edit = crate::doc::note_to_doc_edit(&detail);
+                if !detail.trashed
+                    && let Some(pending) = self.pending_docs.get(&detail.id)
+                {
+                    self.doc_edit =
+                        crate::doc::pending_doc_to_edit(&pending.title, &pending.blocks);
+                } else {
+                    self.doc_edit = crate::doc::note_to_doc_edit(&detail);
+                }
             } else {
-                self.doc_edit =
-                    TextEdit::from_parts("", Vec::new(), vec![rune::Block::Heading(1)]).rich();
+                self.doc_edit = crate::doc::empty_doc_edit();
             }
             self.doc_focused = false;
             self.focused_block_id = None;
@@ -2043,7 +2038,17 @@ impl AppState {
         }
     }
 
+    /// Reloads the active note after a genuine CAS conflict discard: skips re-queuing the
+    /// rejected local `doc_edit` and unconditionally reloads `doc_edit` from live SQLite.
+    fn reload_active_note_after_conflict(&mut self) {
+        self.reload_active_note_inner(true);
+    }
+
     pub fn reload_active_note_preserve_edits(&mut self) {
+        self.reload_active_note_inner(false);
+    }
+
+    fn reload_active_note_inner(&mut self, force_reload_doc: bool) {
         let Some(id) = self.active_note.as_ref().map(|n| n.id.clone()) else {
             self.refresh_lists();
             return;
@@ -2078,21 +2083,56 @@ impl AppState {
                     self.active_typing = None;
                 }
             }
+            // Capture any formatting-only changes (`⌘B`, `⌘I`, `Tab`, `Backspace` unformat)
+            // into `pending_docs` before evaluating whether a remote DB change arrived
+            // (never during a conflict discard, where `doc_edit` holds rejected stale text).
+            if !force_reload_doc && !detail.trashed && detail.kind == "note" {
+                self.queue_doc_if_dirty(None);
+            }
             if !self.has_unsaved_edits() {
                 self.save_error = None;
             }
+            let doc_changed_in_db = self.active_note.as_ref().is_none_or(|prev| {
+                prev.id != detail.id
+                    || prev.kind != detail.kind
+                    || prev.trashed != detail.trashed
+                    || prev.title != detail.title
+                    || prev.blocks.len() != detail.blocks.len()
+                    || prev.blocks.iter().zip(&detail.blocks).any(|(a, b)| {
+                        a.id != b.id
+                            || a.hlc != b.hlc
+                            || a.position != b.position
+                            || a.block_type != b.block_type
+                            || a.content != b.content
+                            || a.checked != b.checked
+                            || a.indent != b.indent
+                    })
+            });
             self.overlay_unsaved(&mut detail);
-            if detail.kind == "note" && !self.pending_docs.contains_key(&id) {
-                let fresh = crate::doc::note_to_doc_edit(&detail);
-                if fresh.text != self.doc_edit.text
+            if detail.kind == "note"
+                && !self.pending_docs.contains_key(&id)
+                && (force_reload_doc || doc_changed_in_db)
+            {
+                let mut fresh = crate::doc::note_to_doc_edit(&detail);
+                if force_reload_doc
+                    || fresh.text != self.doc_edit.text
                     || fresh.blocks() != self.doc_edit.blocks()
                     || fresh.marks() != self.doc_edit.marks()
                 {
+                    let prev_caret = self.doc_edit.range().1;
+                    let mut clamped = prev_caret.min(fresh.text.len());
+                    while clamped > 0 && !fresh.text.is_char_boundary(clamped) {
+                        clamped -= 1;
+                    }
+                    fresh.set_caret(clamped);
+                    fresh.focused = self.doc_edit.focused && !detail.trashed;
                     self.doc_edit = fresh;
                 }
             }
             if self.title_edit.text != detail.title {
+                let was_focused = self.title_edit.focused && !detail.trashed;
                 self.title_edit = TextEdit::new(detail.title.clone());
+                self.title_edit.focused = was_focused;
             }
 
             self.block_edits.retain(|k, _| live_ids.contains(k));
@@ -2144,6 +2184,15 @@ impl AppState {
             self.detach(&id);
         }
         self.refresh_lists();
+        // Keep the open Note's optimistic sidebar title & preview while an unsaved draft awaits flush.
+        if let Some(active) = self.active_note.as_ref()
+            && active.kind == "note"
+            && self.pending_docs.contains_key(&active.id)
+            && let Some(row) = self.notes.iter_mut().find(|n| n.id == active.id)
+        {
+            row.title = crate::doc::doc_edit_title(&self.doc_edit);
+            row.preview = crate::doc::doc_edit_preview(&self.doc_edit);
+        }
     }
 
     /// Closes everything that floats over the panes, and any inline confirmation.
@@ -2216,8 +2265,7 @@ impl AppState {
         if self.active_note.as_ref().is_some_and(|n| n.kind == kind) && self.active_is_blank() {
             if kind == "note" {
                 self.ensure_blank_note_starts_with_headline();
-                self.doc_edit =
-                    TextEdit::from_parts("", Vec::new(), vec![rune::Block::Heading(1)]).rich();
+                self.doc_edit = crate::doc::empty_doc_edit();
             }
             self.refresh_lists();
             self.mobile_pane = MobilePane::Editor;
@@ -2720,14 +2768,11 @@ impl AppState {
         let Some(applied) = self.landed(converted) else {
             return;
         };
-        let Some((summary, prev_types)) = applied else {
+        let Some((_summary, prev_types)) = applied else {
             self.reload_active_note_preserve_edits();
             return;
         };
-        if let Some(active) = self.active_note.as_mut() {
-            active.apply_summary(summary);
-        }
-        self.reload_active_note_preserve_edits();
+        self.reload_active_note_inner(true);
         self.notify_local_change();
         self.show_undo_toast(
             if next_kind == "list" {
@@ -4469,16 +4514,14 @@ impl AppState {
         // 2. Slash menu trigger ("/" or "/<query>" at the start of the active non-code line).
         self.update_doc_slash_menu();
 
-        // 3. Optimistic sidebar title & preview update + debounced atomic save.
+        // Optimistically update the sidebar row (leaving `active_note.title` at its committed DB
+        // baseline so reloads accurately compare committed DB state and `base_title` stays intact).
         let blocks = crate::doc::doc_edit_to_blocks(&self.doc_edit);
         let title = crate::doc::doc_edit_title(&self.doc_edit);
         let preview = crate::doc::doc_edit_preview(&self.doc_edit);
-        if let Some(active) = self.active_note.as_mut() {
-            active.title = title.clone();
-            if let Some(row) = self.notes.iter_mut().find(|n| n.id == active.id) {
-                row.title = title.clone();
-                row.preview = preview;
-            }
+        if let Some(row) = self.notes.iter_mut().find(|n| n.id == note.id) {
+            row.title = title.clone();
+            row.preview = preview;
         }
 
         let (base_blocks, base_title) = self
@@ -4544,12 +4587,9 @@ impl AppState {
             .map(|p| (p.base_blocks.clone(), p.base_title.clone()))
             .unwrap_or_else(|| (note.blocks.clone(), note.title.clone()));
         let preview = crate::doc::doc_edit_preview(&self.doc_edit);
-        if let Some(active) = self.active_note.as_mut() {
-            active.title = title.clone();
-            if let Some(row) = self.notes.iter_mut().find(|n| n.id == active.id) {
-                row.title = title.clone();
-                row.preview = preview;
-            }
+        if let Some(row) = self.notes.iter_mut().find(|n| n.id == note_id) {
+            row.title = title.clone();
+            row.preview = preview;
         }
         self.pending_docs.insert(
             note_id,

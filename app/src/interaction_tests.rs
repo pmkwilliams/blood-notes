@@ -4615,3 +4615,179 @@ fn sidebar_toggle_moves_text_body_monotonically_without_bounce_or_vertical_jump(
         "document x overshot bounds during open: {xs_open:?}"
     );
 }
+
+#[test]
+fn ux_qa_draft_stability_across_flushes_and_background_reloads() {
+    // Reproduces the real-world macOS/Android editing flow: multi-paragraph typing with inline
+    // formatting, literal math asterisks, and raw `**markdown**` while periodic 500ms WAL/sync
+    // reloads fire BOTH mid-debounce (pending_docs active) AND post-flush (pending_docs empty).
+    let mut rt = doc_app(&[("h1", "Draft Plan"), ("paragraph", "Start")]);
+    let note_id = rt.state.active_note.as_ref().unwrap().id.clone();
+
+    // 1. Mid-debounce reload must NEVER poison `active_note.blocks` with synthetic `"unsaved-*"`
+    // IDs or trigger a false `"Changed on another device"` revert when flushing.
+    let end = rt.state.doc_edit.text.len();
+    focus_doc(&mut rt, end);
+    type_text(&mut rt, " editing draft");
+    assert!(rt.state.has_unsaved_edits());
+
+    // Simulate a 500ms WAL/sync reload firing mid-debounce.
+    rt.update(|s, _| s.reload_active_note_preserve_edits());
+    settle(&mut rt);
+    assert!(
+        rt.state
+            .active_note
+            .as_ref()
+            .unwrap()
+            .blocks
+            .iter()
+            .all(|b| !b.id.starts_with("unsaved-")),
+        "reload mid-debounce must never inject synthetic unsaved-* block IDs"
+    );
+    assert_eq!(doc_lines(&rt), ["Draft Plan", "Start editing draft"]);
+
+    // Type more after the mid-debounce reload and flush -> must save cleanly with ZERO conflict!
+    type_text(&mut rt, " smoothly");
+    rt.update(|s, _| s.flush_pending_edits());
+    settle(&mut rt);
+    assert!(
+        rt.state.toast.is_none(),
+        "unexpected conflict toast: {:?}",
+        rt.state.toast
+    );
+    assert_eq!(doc_lines(&rt), ["Draft Plan", "Start editing draft smoothly"]);
+
+    // 2. Post-flush reload must NEVER reset caret, wipe undo history, or rewrite literal syntax
+    // like `2 * 3 * 4` or `**raw**` while the user is still actively editing the note.
+    press(&mut rt, Key::Enter);
+    type_text(&mut rt, "Math 2 * 3 * 4 and **raw**");
+    rt.update(|s, _| s.flush_pending_edits());
+    settle(&mut rt);
+    // Place caret in the middle of line 2 (after "Math ") and record undo history depth.
+    let mid_caret = rt.state.doc_edit.text.find("2 * 3").unwrap();
+    rt.update(|s, _| s.doc_edit.set_caret(mid_caret));
+    let undo_before = rt.state.doc_edit.history_len().0;
+    assert!(undo_before > 0);
+
+    // Fire repeated post-flush reloads (simulating 500ms WAL ticks after SyncWorker acks).
+    for _ in 0..3 {
+        rt.update(|s, _| s.reload_active_note_preserve_edits());
+        settle(&mut rt);
+    }
+    assert_eq!(
+        doc_caret(&rt),
+        (mid_caret, mid_caret),
+        "post-flush reload must not jump caret to 0"
+    );
+    assert_eq!(
+        rt.state.doc_edit.history_len().0,
+        undo_before,
+        "post-flush reload must not wipe local undo stack"
+    );
+    assert_eq!(
+        doc_lines(&rt)[2],
+        "Math 2 * 3 * 4 and **raw**",
+        "post-flush reload must not rewrite text mid-edit"
+    );
+
+    // 3. Formatting-only edits (⌘B, ⌘I, bold+italic, italic with trailing space) survive a
+    // reload that fires BEFORE the debounce flushes, and persist cleanly across note switches.
+    let line1_start = rt.state.doc_edit.line_range(1).start;
+    // Bold + italic on "editing", italic with trailing space on "draft ".
+    let edit_start = rt.state.doc_edit.text[line1_start..].find("editing").unwrap() + line1_start;
+    rt.update(|s, _| s.doc_edit.set_selection(edit_start, edit_start + 7));
+    command(&mut rt, 'b', false);
+    command(&mut rt, 'i', false);
+
+    let draft_start = rt.state.doc_edit.text[line1_start..].find("draft ").unwrap() + line1_start;
+    rt.update(|s, _| s.doc_edit.set_selection(draft_start, draft_start + 6));
+    command(&mut rt, 'i', false);
+
+    // Trigger reload BEFORE flush: formatting-only edits must NOT revert!
+    rt.update(|s, _| s.reload_active_note_preserve_edits());
+    settle(&mut rt);
+    assert!(rt.state.doc_edit.marks().iter().any(|m| m.mark == rune::Mark::Bold));
+    assert!(rt.state.doc_edit.marks().iter().any(|m| m.mark == rune::Mark::Italic));
+
+    // Switch to another note and back -> verify clean round-trip from SQLite.
+    let other = rt
+        .state
+        .core
+        .create_note("Other", "note", None, false)
+        .unwrap()
+        .id;
+    rt.update(|s, _| {
+        s.select_note(&other);
+        s.select_note(&note_id);
+    });
+    settle(&mut rt);
+    let persisted = rt.state.core.get_note(&note_id).unwrap();
+    assert_eq!(
+        persisted.blocks[1].content,
+        "Start ***editing*** *draft* smoothly"
+    );
+    assert_eq!(
+        doc_lines(&rt)[1],
+        "Start editing draft smoothly",
+        "italic with trailing space must round-trip cleanly without literal asterisks"
+    );
+}
+
+#[test]
+fn ux_qa_markdown_shortcuts_pinning_kind_toggle_and_disallowed_underline() {
+    let mut rt = doc_app(&[("h1", "Shortcuts")]);
+    let note_id = rt.state.active_note.as_ref().unwrap().id.clone();
+
+    // 1. Live Markdown shortcuts on new lines: `## `, `- `, `1. `, `> `, and `⌘U` ignored.
+    let end = rt.state.doc_edit.text.len();
+    focus_doc(&mut rt, end);
+    press(&mut rt, Key::Enter);
+    type_text(&mut rt, "## Subhead");
+    press(&mut rt, Key::Enter);
+    type_text(&mut rt, "- Bullet item");
+    press(&mut rt, Key::Enter);
+    press(&mut rt, Key::Enter); // exit bullet list
+    type_text(&mut rt, "1. Numbered");
+    press(&mut rt, Key::Enter);
+    press(&mut rt, Key::Enter); // exit numbered list
+    type_text(&mut rt, "> Calm quote");
+
+    // ⌘U must not attach an unpersistable Mark::Underline.
+    let sub_start = rt.state.doc_edit.text.find("Subhead").unwrap();
+    rt.update(|s, _| s.doc_edit.set_selection(sub_start, sub_start + 7));
+    command(&mut rt, 'u', false);
+    assert!(
+        !rt.state
+            .doc_edit
+            .marks()
+            .iter()
+            .any(|m| m.mark == rune::Mark::Underline),
+        "⌘U must not attach unpersistable Underline mark"
+    );
+
+    // Bold part of the headline and pin the note -> zero duplicate headline!
+    rt.update(|s, _| s.doc_edit.set_selection(0, 5));
+    command(&mut rt, 'b', false);
+    rt.update(|s, _| s.toggle_pin_active());
+    settle(&mut rt);
+    assert_eq!(doc_lines(&rt)[0], "Shortcuts");
+    assert_eq!(rt.state.doc_edit.blocks()[0], rune::Block::Heading(1));
+    assert_eq!(rt.state.doc_edit.blocks()[1], rune::Block::Heading(2));
+    assert_eq!(rt.state.doc_edit.blocks()[2], rune::Block::Bullet(0));
+    assert_eq!(rt.state.doc_edit.blocks()[3], rune::Block::Numbered(0));
+    assert_eq!(rt.state.doc_edit.blocks()[4], rune::Block::Quote);
+    assert!(rt.state.active_note.as_ref().unwrap().pinned);
+
+    // 2. Convert Note -> List -> Note via `toggle_kind_active`: `doc_edit` always updates.
+    rt.update(|s, _| s.toggle_kind_active());
+    settle(&mut rt);
+    assert_eq!(rt.state.active_note.as_ref().unwrap().kind, "list");
+    rt.update(|s, _| s.toggle_kind_active());
+    settle(&mut rt);
+    assert_eq!(rt.state.active_note.as_ref().unwrap().kind, "note");
+    assert_eq!(rt.state.core.get_note(&note_id).unwrap().kind, "note");
+    assert!(
+        rt.state.doc_edit.text.contains("Shortcuts"),
+        "converting List -> Note must repopulate doc_edit"
+    );
+}
