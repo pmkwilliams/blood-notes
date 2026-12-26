@@ -250,6 +250,8 @@ fn quit_and_update_wait_for_unsaved_edits_and_relaunch_can_recover() {
                 .contains("before restarting")
         );
         s.finish_session();
+        // The process would end here, and its hold on the unsaved text with it.
+        s.recovery.end_session();
     });
     let mut state = AppState::with_core(core.clone(), true);
     state.attach_recovery(path.clone());

@@ -1350,8 +1350,6 @@ impl AppState {
         self.flush_pending_edits();
         let detached_saved = self.leave_detached();
         self.checkpoint_drafts();
-        // Unsaved text still in the drafts file is now left behind for the next launch.
-        self.recovery.end_session();
         if !detached_saved || self.has_unsaved_edits() || self.recovery.write_failed {
             return false;
         }
@@ -2307,10 +2305,10 @@ impl AppState {
         // Keep the open Note's optimistic sidebar title & preview while an unsaved draft awaits flush.
         if let Some(active) = self.active_note.as_ref()
             && active.kind == "note"
-            && self.pending_docs.contains_key(&active.id)
+            && let Some(pending) = self.pending_docs.get(&active.id)
             && let Some(row) = self.notes.iter_mut().find(|n| n.id == active.id)
         {
-            row.title = crate::doc::doc_edit_title(&self.doc_edit);
+            row.title = pending.title.clone();
             row.preview = crate::doc::doc_edit_preview(&self.doc_edit);
         }
     }
@@ -4889,7 +4887,8 @@ impl AppState {
         let source = self.pending_docs.get(&note.id)
             .map_or(note.blocks.as_slice(), |p| &p.base_blocks);
         let blocks = crate::doc::blocks_for_save(&self.doc_edit, source);
-        let title = crate::doc::doc_edit_title(&self.doc_edit);
+        let saved_title = self.pending_docs.get(&note.id).map_or(&note.title, |p| &p.base_title);
+        let title = crate::doc::title_for_save(&self.doc_edit, source, &blocks, saved_title);
         let same_block = |a_bt: &str, a_c: &str, a_ck: bool, a_in: i64, b: &NewBlockInput| {
             a_bt == b.block_type && a_c == b.content && a_ck == b.checked && a_in == b.indent
         };
@@ -6690,7 +6689,8 @@ impl AppState {
         let url = self.sync_url_edit.text.trim();
         let token = self.sync_token_edit.text.trim();
         // A pasted link always takes precedence over the manual fields.
-        if !pasted.is_empty() || url.starts_with("bloodnotes:") {
+        let is_link = url.get(..11).is_some_and(|scheme| scheme.eq_ignore_ascii_case("bloodnotes:"));
+        if !pasted.is_empty() || is_link {
             let uri = if pasted.is_empty() { url } else { pasted };
             self.review_link(parse_pairing_uri(uri), action);
         } else if action == SyncAction::Pair && url.is_empty() && token.is_empty() {
@@ -6745,7 +6745,8 @@ impl AppState {
     /// Links can come from any page. They can open a review but never commit settings.
     pub fn handle_open_url(&mut self, url: &str) {
         let url = url.trim();
-        if !url.starts_with("bloodnotes://pair") {
+        // The parser accepts the scheme in any letter case, and so does this.
+        if !url.get(..17).is_some_and(|start| start.eq_ignore_ascii_case("bloodnotes://pair")) {
             return;
         }
         self.open_sync_modal();

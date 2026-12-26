@@ -272,3 +272,28 @@ fn a_file_that_cannot_be_read_at_all_is_left_alone() {
     assert!(rt.state.recovery.unreadable);
     assert!(path.is_dir());
 }
+
+/// Found in review: a failed write must not count as this window's last checkpoint, or
+/// the retry sees nothing to write and the file keeps the older text.
+#[cfg(unix)]
+#[test]
+fn a_retry_after_a_failed_write_still_writes_what_changed() {
+    use std::os::unix::fs::PermissionsExt;
+    let (mut a, _b, _core, path, [_, list, _]) = two_windows("retry", 1, 2);
+    click(&mut a, "quick-add-input");
+    type_text(&mut a, "Tea");
+    a.update(|s, _| s.checkpoint_drafts());
+    assert_eq!(file(&path)["quick_add"][&list], "Tea");
+
+    let dir = path.parent().unwrap();
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    type_text(&mut a, " and jam");
+    a.update(|s, _| s.checkpoint_drafts());
+    let failed = a.state.recovery.write_failed;
+    std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(failed, "the write should have failed in a read-only folder");
+
+    a.update(|s, _| s.retry_draft_file());
+    assert!(!a.state.recovery.write_failed);
+    assert_eq!(file(&path)["quick_add"][&list], "Tea and jam");
+}

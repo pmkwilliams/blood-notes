@@ -61,15 +61,62 @@ pub fn keep_selection(old: &TextEdit, fresh: &mut TextEdit) {
 /// code span holding only a space shows none, unless those characters are the title
 /// as typed.
 fn title_line<'a>(block: &'a BlockItem, title: &str) -> Option<&'a str> {
-    if block.block_type == "divider" {
+    title_line_in(&block.block_type, &block.content, title)
+}
+
+fn title_line_in<'a>(block_type: &str, content: &'a str, title: &str) -> Option<&'a str> {
+    if block_type == "divider" {
         return None;
     }
-    block.content.split('\n').map(str::trim).find(|line| {
+    content.split('\n').map(str::trim).find(|line| {
         !line.is_empty()
-            && (block.block_type == "code"
+            && (block_type == "code"
                 || *line == title
                 || !parse_inline_marks(line).0.trim().is_empty())
     })
+}
+
+/// Whether a block whose first line of text is `first_line` is the headline of a note
+/// titled `title`, as this version or v0.1.14 saved it.
+fn is_headline(block_type: &str, first_line: &str, title: &str) -> bool {
+    // Code is shown as stored.
+    if block_type == "code" {
+        return first_line == title;
+    }
+    let (plain, _) = parse_inline_marks(first_line);
+    let plain = plain.trim();
+    plain == title
+        || first_line == title
+        || v0_1_14_text(first_line).trim() == title
+        || (block_type == "todo"
+            && ["[ ] ", "[x] ", "[X] "].iter().any(|mark| title.strip_prefix(mark) == Some(plain)))
+}
+
+/// The title to save with `blocks`. A headline this save leaves exactly as stored
+/// keeps the title it had. v0.1.14 read some lines differently and knows its headline
+/// by the title it saved, so a new title over the same bytes would make it add a
+/// second headline.
+pub fn title_for_save(
+    edit: &TextEdit,
+    source: &[BlockItem],
+    blocks: &[NewBlockInput],
+    saved: &str,
+) -> String {
+    let title = saved.trim();
+    let before = source.iter().find_map(|b| Some((b, title_line(b, title)?)));
+    let shown = doc_edit_title(edit);
+    let after = blocks.iter().find(|b| title_line_in(&b.block_type, &b.content, &shown).is_some());
+    match (before, after) {
+        (Some((old, line)), Some(new))
+            if !title.is_empty()
+                && old.block_type == new.block_type
+                && old.content == new.content
+                && is_headline(&old.block_type, line, title) =>
+        {
+            saved.to_string()
+        }
+        _ => shown,
+    }
 }
 
 /// The text v0.1.14 showed for a line of inline Markdown. It paired delimiters by its
@@ -183,23 +230,13 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
         let first_key = candidates.peek().map(|(b, _)| b.position.as_str());
         let first_matches = candidates
             .take_while(|(b, _)| Some(b.position.as_str()) == first_key)
-            .any(|(b, first_line)| {
-                let (plain, _) = parse_inline_marks(first_line);
-                let plain_t = plain.trim();
-                plain_t == title_trimmed
-                    || first_line == title_trimmed
-                    || v0_1_14_text(first_line).trim() == title_trimmed
-                    || (b.block_type == "todo"
-                        && (format!("[ ] {plain_t}") == title_trimmed
-                            || format!("[x] {plain_t}") == title_trimmed
-                            || format!("[X] {plain_t}") == title_trimmed))
-            });
+            .any(|(b, first_line)| is_headline(&b.block_type, first_line, title_trimmed));
         if !first_matches {
-            let (plain, m) = parse_inline_marks(title_trimmed);
+            // A title is plain text. Its punctuation was never Markdown.
             push_line(
-                plain,
+                title_trimmed.to_string(),
                 Block::Heading(1),
-                m,
+                Vec::new(),
                 &mut lines,
                 &mut blocks,
                 &mut marks,
@@ -363,8 +400,14 @@ fn edit_to_blocks(edit: &TextEdit, stored: bool) -> Vec<NewBlockInput> {
     // `note_to_doc_edit`. Escaping it would make v0.1.14 add a second headline.
     let inline = |index: usize, start: usize, end: usize| {
         let formatted = marks.iter().any(|m| {
-            m.start.max(start) < m.end.min(end)
-                && matches!(m.mark, Mark::Bold | Mark::Italic | Mark::Strike | Mark::Code)
+            let (from, to) = (m.start.max(start), m.end.min(end));
+            from < to
+                && match m.mark {
+                    Mark::Code => true,
+                    // Emphasis over nothing but spaces is never written.
+                    Mark::Bold | Mark::Italic | Mark::Strike => !edit.text[from..to].trim().is_empty(),
+                    _ => false,
+                }
         });
         if stored && title_line == Some(index) && !paragraphs[index].soft_break && !formatted {
             edit.text[start..end].to_string()
@@ -518,7 +561,7 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
     let title = doc_edit_title(edit);
     let literal = blocks
         .iter()
-        .position(|b| b.block_type != "divider" && !b.content.trim().is_empty())
+        .position(|b| title_line_in(&b.block_type, &b.content, &title).is_some())
         .filter(|&i| {
             !title.is_empty() && blocks[i].content.split('\n').next().is_some_and(|l| l.trim() == title)
         });

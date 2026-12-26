@@ -89,8 +89,8 @@ impl Recovery {
         self.pending_exit = None;
     }
 
-    /// Stop holding this window's unsaved text as a running window's. If the session
-    /// goes on after all, the next checkpoint holds it again.
+    /// What the end of the process does: this window's unsaved text is left behind.
+    #[cfg(test)]
     pub fn end_session(&mut self) {
         self.alive = None;
     }
@@ -112,11 +112,16 @@ fn window_alive(path: &Path, window: &str) -> bool {
     let Some(lock) = window_lock(path, window) else {
         return false;
     };
-    let Ok(file) = fs::File::open(&lock) else {
-        return false;
+    let file = match fs::File::open(&lock) {
+        Ok(file) => file,
+        // Only a missing file says the window is gone. Anything else says nothing.
+        Err(e) => return e.kind() != io::ErrorKind::NotFound,
     };
-    if matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)) {
-        return true;
+    match file.try_lock() {
+        Ok(()) => {}
+        // Where files can't be locked, no window could hold one either.
+        Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {}
+        Err(_) => return true,
     }
     let _ = fs::remove_file(lock);
     false
@@ -461,18 +466,34 @@ impl AppState {
         };
         // A second window on the same database writes the same file. Hold the folder
         // while reading and replacing it, so neither window works from a stale copy.
-        // Where a folder can't be opened or locked at all, there is nothing to wait for.
-        let lock = path.parent().and_then(|dir| fs::File::open(dir).ok());
-        if let Some(dir) = &lock {
-            let held = (0..100).any(|_| match dir.try_lock() {
-                Err(fs::TryLockError::WouldBlock) => {
-                    std::thread::sleep(std::time::Duration::from_millis(2));
-                    false
+        // Where the lock file can't be made, nothing can be written beside it either,
+        // and reading needs no lock.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("lock"))
+            .ok();
+        if let Some(file) = &lock {
+            let mut held = false;
+            for _ in 0..100 {
+                match file.try_lock() {
+                    Ok(()) => held = true,
+                    Err(fs::TryLockError::WouldBlock) => {
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        continue;
+                    }
+                    // This filesystem has no locks to wait for.
+                    Err(fs::TryLockError::Error(e)) if e.kind() == io::ErrorKind::Unsupported => {
+                        held = true;
+                    }
+                    Err(fs::TryLockError::Error(_)) => {}
                 }
-                _ => true,
-            });
+                break;
+            }
             if !held {
-                // Another window is still writing. Writing now could replace its changes.
+                // Another window is still writing, or the lock failed. Writing now
+                // could replace that window's changes.
                 eprintln!("[blood-notes] couldn't save recovery drafts: the file is in use");
                 self.recovery.write_failed = true;
                 return;
@@ -488,7 +509,6 @@ impl AppState {
             Ok(Err(e)) => return self.leave_draft_file(&e),
             Err(e) => return self.leave_draft_file(&e),
         };
-        self.recovery.own_quick_add = self.local_quick_add();
         if self.recovery.window.is_empty() {
             static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -509,13 +529,10 @@ impl AppState {
                 unsaved.insert(self.recovery.window.clone(), mine);
             }
         }
-        if !unsaved.contains_key(&self.recovery.window) {
-            if self.recovery.alive.take().is_some()
-                && let Some(lock) = window_lock(&path, &self.recovery.window)
-            {
-                let _ = fs::remove_file(lock);
-            }
-        } else if self.recovery.alive.is_none()
+        // Hold this window's lock before its text is in the file, and until it is out.
+        let mine = unsaved.contains_key(&self.recovery.window);
+        if mine
+            && self.recovery.alive.is_none()
             && let Some(lock) = window_lock(&path, &self.recovery.window)
         {
             self.recovery.alive = fs::OpenOptions::new()
@@ -524,7 +541,7 @@ impl AppState {
                 .write(true)
                 .open(lock)
                 .ok()
-                .inspect(|file| drop(file.try_lock()));
+                .filter(|file| file.try_lock().is_ok());
         }
         let data = LocalFile {
             drafts: self.recovery.drafts.clone(),
@@ -532,19 +549,23 @@ impl AppState {
             unsaved,
             extra: self.recovery.last_written.extra.clone(),
         };
-        if data == self.recovery.last_written {
-            self.recovery.write_failed = false;
-            return;
-        }
-        match replace_file(&path, &data) {
-            Ok(()) => {
-                self.recovery.last_written = data;
-                self.recovery.write_failed = false;
-            }
-            Err(e) => {
+        if data != self.recovery.last_written {
+            if let Err(e) = replace_file(&path, &data) {
+                // What this window held at its last good checkpoint still stands, so
+                // the next try sees the same changes to write.
                 eprintln!("[blood-notes] couldn't save recovery drafts: {e}");
                 self.recovery.write_failed = true;
+                return;
             }
+            self.recovery.last_written = data;
+        }
+        self.recovery.write_failed = false;
+        self.recovery.own_quick_add = self.local_quick_add();
+        if !mine
+            && self.recovery.alive.take().is_some()
+            && let Some(lock) = window_lock(&path, &self.recovery.window)
+        {
+            let _ = fs::remove_file(lock);
         }
     }
 

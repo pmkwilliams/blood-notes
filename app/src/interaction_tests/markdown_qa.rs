@@ -228,7 +228,16 @@ fn changing_only_the_punctuation_of_a_literal_headline_is_saved() {
 /// resembles it.
 #[test]
 fn a_separate_title_that_only_resembles_the_first_paragraph_is_kept() {
-    for (title, first) in [("foo_bar", "foobar"), (r"C:\temp", "C:temp"), ("Plan", "*Plan"), ("Plan_", "Plan")] {
+    for (title, first) in [
+        ("foo_bar", "foobar"),
+        (r"C:\temp", "C:temp"),
+        ("Plan", "*Plan"),
+        ("Plan_", "Plan"),
+        ("my_plan", "myplan"),
+        ("Plan", "Plan_"),
+        ("__init__", "init"),
+        ("2*3", "23"),
+    ] {
         let note = stored_note(title, &[("paragraph", first), ("paragraph", "Body")]);
         let edit = note_to_doc_edit(&note);
         assert_eq!(edit.text, format!("{title}\n{first}\nBody"));
@@ -252,4 +261,102 @@ fn a_headline_typed_as_backticks_around_a_space_stays_as_typed() {
 fn a_title_after_a_soft_break_and_an_inline_code_space_is_not_duplicated() {
     let note = stored_note("Real title", &[("paragraph", "` `\nReal title"), ("paragraph", "Body")]);
     assert_eq!(note_to_doc_edit(&note).text, " \nReal title\nBody");
+}
+
+/// A note as v0.1.14 leaves it (the title is its reading of the headline), opened here
+/// with one character typed at the end of the body.
+fn body_edit(title: &str, headline: &str) -> Rt {
+    let mut state = AppState::new_empty_for_test();
+    let blocks = vec![NewBlockInput::typed("h1", headline), NewBlockInput::paragraph("body")];
+    let note = state.core.create_note(title, "note", Some(blocks), false).unwrap();
+    state.refresh_lists();
+    state.select_note(&note.id);
+    let mut rt = real_app_with(state, DESKTOP);
+    let end = rt.state.doc_edit.text.len();
+    focus_doc(&mut rt, end);
+    type_text(&mut rt, "!");
+    rt.update(|s, _| s.flush_pending_edits());
+    rt
+}
+
+/// Found by QA against a real v0.1.14 build: typing in the body must leave such a
+/// headline and its title exactly as v0.1.14 saved them, or v0.1.14 adds a second
+/// headline on its next visit.
+#[test]
+fn a_body_edit_leaves_a_v0_1_14_headline_and_its_title_alone() {
+    for (title, headline) in [
+        (r"copy C:\src\.rs D:\out\.bak", r"copy C:\src\*.rs D:\out\*.bak"),
+        (r"\not italic\", r"\*not italic\*"),
+        ("rm *.o */.tmp", "rm *.o **/*.tmp"),
+        (r"x \\ y \\z", r"x \\ y \\*z*"),
+        ("234", "2*3*4"),
+    ] {
+        let rt = body_edit(title, headline);
+        let note = rt.state.active_note.as_ref().unwrap();
+        assert_eq!((note.title.as_str(), note.blocks[0].content.as_str()), (title, headline));
+        assert_eq!(note.blocks[1].content, "body!");
+    }
+}
+
+/// Emphasis that covers only a space is never written, so it is not formatting.
+#[test]
+fn a_headline_with_emphasis_on_a_space_only_is_stored_as_typed() {
+    let edit = rich_doc_edit(
+        "2*3*4 \nbody",
+        vec![MarkRange::new(5..6, Mark::Italic)],
+        vec![Block::Heading(1), Block::Paragraph],
+    );
+    assert_eq!(doc_edit_to_blocks(&edit)[0].content, "2*3*4 ");
+}
+
+#[test]
+fn an_inline_code_space_then_a_soft_break_does_not_duplicate_the_headline() {
+    let edit = rich_doc_edit(
+        " \nReal title",
+        vec![MarkRange::new(0..1, Mark::Code)],
+        vec![Block::Paragraph, Block::Paragraph],
+    )
+    .with_soft_breaks(vec![1]);
+    let reopened = pending_doc_to_edit(&doc_edit_title(&edit), &doc_edit_to_blocks(&edit));
+    assert_eq!(reopened.text, edit.text);
+}
+
+/// Found in review: the headline is the first block that shows text, here the second.
+#[test]
+fn a_literal_headline_below_a_blank_code_span_saves_a_change_of_punctuation() {
+    let mut state = AppState::new_empty_for_test();
+    let blocks = vec![
+        NewBlockInput::paragraph("` `"),
+        NewBlockInput::typed("h1", "*word*"),
+        NewBlockInput::paragraph("Body"),
+    ];
+    let note = state.core.create_note("*word*", "note", Some(blocks), false).unwrap();
+    state.refresh_lists();
+    state.select_note(&note.id);
+    let mut rt = real_app_with(state, DESKTOP);
+    assert_eq!(doc_lines(&rt), [" ", "*word*", "Body"]);
+    let at = rt.state.doc_edit.text.find("*word*").unwrap();
+    focus_doc(&mut rt, at);
+    rt.update(|s, _| s.doc_edit.set_selection(at, at + 6));
+    type_text(&mut rt, "_word_");
+    rt.update(|s, _| s.flush_pending_edits());
+    let note = rt.state.active_note.as_ref().unwrap();
+    assert_eq!((note.title.as_str(), note.blocks[1].content.as_str()), ("_word_", "_word_"));
+    assert_eq!(reopened(&rt), [" ", "_word_", "Body"]);
+}
+
+/// Found in review: code is shown as stored, so `**Plan**` in a code block is not the
+/// headline `Plan`.
+#[test]
+fn a_separate_title_above_a_code_block_is_kept() {
+    let note = stored_note("Plan", &[("code", "**Plan**"), ("paragraph", "Body")]);
+    assert_eq!(note_to_doc_edit(&note).text, "Plan\n**Plan**\nBody");
+}
+
+#[test]
+fn a_pairing_link_opens_whatever_the_case_of_its_scheme() {
+    let mut state = AppState::new_empty_for_test();
+    state.handle_open_url("BloodNotes://PAIR?url=https%3A%2F%2Fone.example&token=abc#section");
+    let pending = state.pending_pair.as_ref().expect("the link opened a review");
+    assert_eq!((pending.server_url.as_str(), pending.auth_token.as_str()), ("https://one.example", "abc"));
 }
