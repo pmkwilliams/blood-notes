@@ -21,6 +21,7 @@ mod find;
 mod history;
 mod list_entry;
 mod navigation;
+mod shared_drafts;
 
 type Rt = Runtime<AppState>;
 

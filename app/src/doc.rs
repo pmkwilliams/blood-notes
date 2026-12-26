@@ -439,10 +439,18 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
         if old.block_type == "code" || !old.content.contains(inline_syntax) {
             return false;
         }
+        // A heading is bold already, so the editor drops that mark. Its markers stay
+        // in an untouched heading.
+        let heading = matches!(old.block_type.as_str(), "h1" | "h2" | "h3");
+        let read = |line: &str| {
+            let (text, mut marks) = parse_inline_marks(line);
+            marks.retain(|m| !(heading && m.mark == Mark::Bold));
+            (text, marks)
+        };
         let mut edited = new.content.split('\n');
         for line in old.content.split('\n') {
             let Some(other) = edited.next() else { return false };
-            if line != other && parse_inline_marks(line) != parse_inline_marks(other) {
+            if line != other && read(line) != read(other) {
                 return false;
             }
         }

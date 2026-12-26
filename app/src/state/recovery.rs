@@ -1,6 +1,7 @@
 //! Recovery drafts stay local to the database until the user restores a copy.
 use super::*;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -11,6 +12,9 @@ pub(crate) struct Draft {
     kind: String,
     title: String,
     blocks: Vec<NewBlockInput>,
+    /// Fields a newer version wrote. They go back into the file untouched.
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 impl Draft {
@@ -33,6 +37,12 @@ impl Draft {
 struct LocalFile {
     drafts: Vec<Draft>,
     quick_add: HashMap<String, String>,
+    /// Text a window could not save yet, by window. It is that window's until it saves
+    /// or the app is launched again, and then it becomes a draft.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    unsaved: BTreeMap<String, Vec<Draft>>,
+    #[serde(flatten)]
+    extra: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Default)]
@@ -42,6 +52,10 @@ pub(crate) struct Recovery {
     /// The unfinished list items this window held at its last checkpoint. A difference
     /// from them is this window's own change. The file can also hold another window's.
     own_quick_add: HashMap<String, String>,
+    /// Names this window in the file's `unsaved`.
+    window: String,
+    /// Unsaved text other windows left behind, turned into drafts at launch.
+    claimed: BTreeMap<String, Vec<Draft>>,
     pub drafts: Vec<Draft>,
     pub review: Option<usize>,
     pub confirm_discard: bool,
@@ -80,7 +94,7 @@ impl Recovery {
 
 // Replace in the same directory. Never truncate a known-good file on a short write.
 fn replace_file(path: &Path, data: &LocalFile) -> io::Result<()> {
-    if data.drafts.is_empty() && data.quick_add.is_empty() {
+    if data.drafts.is_empty() && data.quick_add.is_empty() && data.unsaved.is_empty() {
         return match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
@@ -170,6 +184,12 @@ impl AppState {
             self.quick_add_edit.set_caret(end);
         }
         self.recovery.drafts = data.drafts.clone();
+        for draft in data.unsaved.values().flatten() {
+            if !self.recovery.drafts.contains(draft) {
+                self.recovery.drafts.push(draft.clone());
+            }
+        }
+        self.recovery.claimed = data.unsaved.clone();
         self.recovery.own_quick_add = self.local_quick_add();
         self.recovery.last_written = data;
         if !self.quick_add_drafts.is_empty() {
@@ -185,6 +205,7 @@ impl AppState {
                 kind: "note".into(),
                 title: p.title.clone(),
                 blocks: p.blocks.clone(),
+                extra: Default::default(),
             };
         }
         let note = self
@@ -228,6 +249,7 @@ impl AppState {
                     props_json: b.props_json,
                 })
                 .collect(),
+            extra: Default::default(),
         }
     }
 
@@ -272,6 +294,7 @@ impl AppState {
             kind: note.kind,
             title: note.title,
             blocks,
+            extra: Default::default(),
         };
         if !self.recovery.drafts.contains(&draft) {
             self.recovery.drafts.push(draft);
@@ -307,6 +330,7 @@ impl AppState {
                     ..NewBlockInput::typed("todo", item.content)
                 })
                 .collect(),
+            extra: Default::default(),
         };
         if !self.recovery.drafts.contains(&draft) {
             self.recovery.drafts.push(draft);
@@ -421,17 +445,32 @@ impl AppState {
             }
         };
         self.recovery.own_quick_add = self.local_quick_add();
-        let mut data = LocalFile {
-            drafts: self.recovery.drafts.clone(),
-            quick_add,
-        };
+        if self.recovery.window.is_empty() {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            self.recovery.window = format!("{}-{}-{n}", std::process::id(), now_ms());
+        }
+        // Other windows' unsaved text stays theirs, apart from what this one took over
+        // at launch.
+        let mut unsaved = self.recovery.last_written.unsaved.clone();
+        unsaved.retain(|window, drafts| self.recovery.claimed.get(window) != Some(drafts));
+        self.recovery.claimed.retain(|window, _| self.recovery.last_written.unsaved.contains_key(window));
+        unsaved.remove(&self.recovery.window);
         if self.save_error.is_some() || self.detached_deleted_note {
-            for draft in self.pending_drafts() {
-                if !data.drafts.contains(&draft) {
-                    data.drafts.push(draft);
-                }
+            let mine: Vec<Draft> = self
+                .pending_drafts()
+                .filter(|draft| !self.recovery.drafts.contains(draft))
+                .collect();
+            if !mine.is_empty() {
+                unsaved.insert(self.recovery.window.clone(), mine);
             }
         }
+        let data = LocalFile {
+            drafts: self.recovery.drafts.clone(),
+            quick_add,
+            unsaved,
+            extra: self.recovery.last_written.extra.clone(),
+        };
         if data == self.recovery.last_written {
             self.recovery.write_failed = false;
             return;
