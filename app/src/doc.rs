@@ -92,10 +92,19 @@ fn is_headline(block_type: &str, first_line: &str, title: &str) -> bool {
             && ["[ ] ", "[x] ", "[X] "].iter().any(|mark| title.strip_prefix(mark) == Some(plain)))
 }
 
-/// The title to save with `blocks`. A headline this save leaves exactly as stored
-/// keeps the title it had. v0.1.14 read some lines differently and knows its headline
-/// by the title it saved, so a new title over the same bytes would make it add a
-/// second headline.
+/// The text this version shows for the first line of a headline under `title`.
+fn shown_headline(block_type: &str, line: &str, title: &str) -> String {
+    if line == title || block_type == "code" {
+        line.to_string()
+    } else {
+        parse_inline_marks(line).0.trim().to_string()
+    }
+}
+
+/// The title to save with `blocks`. A headline this save leaves exactly as stored,
+/// and that still shows what it showed when opened, keeps the title it had. v0.1.14
+/// read some lines differently and knows its headline by the title it saved, so a new
+/// title over the same bytes would make it add a second headline.
 pub fn title_for_save(
     edit: &TextEdit,
     source: &[BlockItem],
@@ -107,11 +116,14 @@ pub fn title_for_save(
     let shown = doc_edit_title(edit);
     let after = blocks.iter().find(|b| title_line_in(&b.block_type, &b.content, &shown).is_some());
     match (before, after) {
+        // The same bytes can show differently: `2*3*4` is italics under the title
+        // `234` and plain text under the title `2*3*4`.
         (Some((old, line)), Some(new))
             if !title.is_empty()
                 && old.block_type == new.block_type
                 && old.content == new.content
-                && is_headline(&old.block_type, line, title) =>
+                && is_headline(&old.block_type, line, title)
+                && shown == shown_headline(&old.block_type, line, title) =>
         {
             saved.to_string()
         }
@@ -493,7 +505,7 @@ fn edit_to_blocks(edit: &TextEdit, stored: bool) -> Vec<NewBlockInput> {
 /// Preserve the original storage of untouched paragraphs. Rune renders different
 /// Markdown spellings identically and groups consecutive code rows into one run.
 /// Editing a different paragraph must not normalize those rows or lose language tags.
-pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInput> {
+pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem], saved_title: &str) -> Vec<NewBlockInput> {
     let mut blocks = doc_edit_to_blocks(edit);
     if source.iter().any(|b| b.block_type == "code") {
         let runs: Vec<&[BlockItem]> = source
@@ -566,7 +578,17 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
             !title.is_empty() && blocks[i].content.split('\n').next().is_some_and(|l| l.trim() == title)
         });
 
-    fn preserve(old: &BlockItem, new: &mut NewBlockInput, literal: bool) -> bool {
+    // The stored headline was shown as typed too, when it equals the title it had.
+    let saved_title = saved_title.trim();
+    let was_literal = source
+        .iter()
+        .position(|b| title_line(b, saved_title).is_some())
+        .filter(|&i| {
+            !saved_title.is_empty()
+                && source[i].content.split('\n').next().is_some_and(|l| l.trim() == saved_title)
+        });
+
+    fn preserve(old: &BlockItem, new: &mut NewBlockInput, was_literal: bool, literal: bool) -> bool {
         if old.block_type != new.block_type || old.indent != new.indent || old.checked != new.checked {
             return false;
         }
@@ -588,7 +610,8 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
         for (n, line) in old.content.split('\n').enumerate() {
             let Some(other) = edited.next() else { return false };
             let typed = if literal && n == 0 { (other.to_string(), Vec::new()) } else { read(other) };
-            if line != other && read(line) != typed {
+            let shown = if was_literal && n == 0 { (line.to_string(), Vec::new()) } else { read(line) };
+            if line != other && shown != typed {
                 return false;
             }
         }
@@ -598,17 +621,18 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
         new.content.clone_from(&old.content);
         true
     }
-    let count = blocks.len();
-    if count == source.len() {
+    let (count, saved) = (blocks.len(), source.len());
+    if count == saved {
         for (i, (old, new)) in source.iter().zip(&mut blocks).enumerate() {
-            preserve(old, new, literal == Some(i));
+            preserve(old, new, was_literal == Some(i), literal == Some(i));
         }
     } else {
         for (i, (old, new)) in source.iter().zip(&mut blocks).enumerate() {
-            if !preserve(old, new, literal == Some(i)) { break; }
+            if !preserve(old, new, was_literal == Some(i), literal == Some(i)) { break; }
         }
         for (i, (old, new)) in source.iter().rev().zip(blocks.iter_mut().rev()).enumerate() {
-            if !preserve(old, new, literal == Some(count - 1 - i)) { break; }
+            let (was, is) = (was_literal == Some(saved - 1 - i), literal == Some(count - 1 - i));
+            if !preserve(old, new, was, is) { break; }
         }
     }
     blocks

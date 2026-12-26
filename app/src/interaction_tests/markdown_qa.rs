@@ -360,3 +360,44 @@ fn a_pairing_link_opens_whatever_the_case_of_its_scheme() {
     let pending = state.pending_pair.as_ref().expect("the link opened a review");
     assert_eq!((pending.server_url.as_str(), pending.auth_token.as_str()), ("https://one.example", "abc"));
 }
+
+/// Found in review: the same stored bytes show differently under different titles, so
+/// neither the old bytes nor the old title may be kept when what is shown changed.
+#[test]
+fn replacing_a_literal_headline_with_its_formatted_look_alike_is_saved() {
+    for (stored, typed) in [("**Plan**", "Plan"), ("*word*", "word"), (r"\*a\*", "*a*")] {
+        let mut state = AppState::new_empty_for_test();
+        let blocks = vec![NewBlockInput::typed("h1", stored), NewBlockInput::paragraph("Body")];
+        let note = state.core.create_note(stored, "note", Some(blocks), false).unwrap();
+        state.refresh_lists();
+        state.select_note(&note.id);
+        let mut rt = real_app_with(state, DESKTOP);
+        assert_eq!(doc_lines(&rt), [stored, "Body"], "a headline equal to its title is shown as typed");
+        focus_doc(&mut rt, 0);
+        rt.update(|s, _| s.doc_edit.set_selection(0, stored.len()));
+        type_text(&mut rt, typed);
+        rt.update(|s, _| s.flush_pending_edits());
+        let note = rt.state.active_note.as_ref().unwrap();
+        assert_eq!((note.title.as_str(), note.blocks[0].content.as_str()), (typed, typed));
+        assert_eq!(reopened(&rt), [typed, "Body"]);
+    }
+}
+
+/// The reverse: italics stored as `2*3*4` under the title `234`, retyped as plain text.
+#[test]
+fn retyping_a_formatted_headline_as_the_same_characters_is_saved() {
+    let mut state = AppState::new_empty_for_test();
+    let blocks = vec![NewBlockInput::typed("h1", "2*3*4"), NewBlockInput::paragraph("Body")];
+    let note = state.core.create_note("234", "note", Some(blocks), false).unwrap();
+    state.refresh_lists();
+    state.select_note(&note.id);
+    let mut rt = real_app_with(state, DESKTOP);
+    assert_eq!(doc_lines(&rt), ["234", "Body"]);
+    focus_doc(&mut rt, 0);
+    rt.update(|s, _| s.doc_edit.set_selection(0, 3));
+    type_text(&mut rt, "2*3*4");
+    rt.update(|s, _| s.flush_pending_edits());
+    let note = rt.state.active_note.as_ref().unwrap();
+    assert_eq!((note.title.as_str(), note.blocks[0].content.as_str()), ("2*3*4", "2*3*4"));
+    assert_eq!(reopened(&rt), ["2*3*4", "Body"]);
+}

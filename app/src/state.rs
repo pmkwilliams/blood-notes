@@ -1416,8 +1416,8 @@ impl AppState {
         let mut note = self.active_note.take()?;
         if note.kind == "note" {
             let derived = crate::doc::doc_edit_title(&self.doc_edit);
+            let blocks = crate::doc::blocks_for_save(&self.doc_edit, &note.blocks, &note.title);
             note.title = derived;
-            let blocks = crate::doc::blocks_for_save(&self.doc_edit, &note.blocks);
             note.blocks = blocks
                 .into_iter()
                 .enumerate()
@@ -4084,7 +4084,7 @@ impl AppState {
         let markdown = if note.kind == "note" {
             crate::doc::note_markdown(
                 &crate::doc::doc_edit_title(&self.doc_edit),
-                &crate::doc::blocks_for_save(&self.doc_edit, &note.blocks),
+                &crate::doc::blocks_for_save(&self.doc_edit, &note.blocks, &note.title),
             )
         } else if self.detached_deleted_note || self.has_unsaved_edits() {
             render_note_markdown(note)
@@ -4886,8 +4886,8 @@ impl AppState {
         }
         let source = self.pending_docs.get(&note.id)
             .map_or(note.blocks.as_slice(), |p| &p.base_blocks);
-        let blocks = crate::doc::blocks_for_save(&self.doc_edit, source);
         let saved_title = self.pending_docs.get(&note.id).map_or(&note.title, |p| &p.base_title);
+        let blocks = crate::doc::blocks_for_save(&self.doc_edit, source, saved_title);
         let title = crate::doc::title_for_save(&self.doc_edit, source, &blocks, saved_title);
         let same_block = |a_bt: &str, a_c: &str, a_ck: bool, a_in: i64, b: &NewBlockInput| {
             a_bt == b.block_type && a_c == b.content && a_ck == b.checked && a_in == b.indent

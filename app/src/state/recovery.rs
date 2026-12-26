@@ -466,8 +466,7 @@ impl AppState {
         };
         // A second window on the same database writes the same file. Hold the folder
         // while reading and replacing it, so neither window works from a stale copy.
-        // Where the lock file can't be made, nothing can be written beside it either,
-        // and reading needs no lock.
+        // Reading needs no lock. Without one, nothing is written below.
         let lock = fs::OpenOptions::new()
             .create(true)
             .truncate(false)
@@ -550,7 +549,12 @@ impl AppState {
             extra: self.recovery.last_written.extra.clone(),
         };
         if data != self.recovery.last_written {
-            if let Err(e) = replace_file(&path, &data) {
+            // Without the lock, another window may have written since this one read.
+            let written = match &lock {
+                Some(_) => replace_file(&path, &data),
+                None => Err(io::Error::other("the lock file can't be opened")),
+            };
+            if let Err(e) = written {
                 // What this window held at its last good checkpoint still stands, so
                 // the next try sees the same changes to write.
                 eprintln!("[blood-notes] couldn't save recovery drafts: {e}");
@@ -771,7 +775,7 @@ impl AppState {
                     let edit = crate::doc::note_to_doc_edit(&note);
                     crate::doc::note_markdown(
                         &note.title,
-                        &crate::doc::blocks_for_save(&edit, &note.blocks),
+                        &crate::doc::blocks_for_save(&edit, &note.blocks, &note.title),
                     )
                 } else {
                     render_note_markdown(&note)
