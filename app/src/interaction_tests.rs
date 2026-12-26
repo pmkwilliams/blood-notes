@@ -21,6 +21,7 @@ mod find;
 mod history;
 mod list_entry;
 mod list_focus;
+mod markdown_qa;
 mod navigation;
 mod shared_drafts;
 

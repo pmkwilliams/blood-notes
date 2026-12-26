@@ -57,6 +57,23 @@ pub fn keep_selection(old: &TextEdit, fresh: &mut TextEdit) {
     fresh.set_selection(map(old.anchor), map(old.focus));
 }
 
+/// Whether a block can be the note's headline: it shows some text. A code span holding
+/// only a space does not.
+fn has_title_text(block: &BlockItem) -> bool {
+    block.block_type != "divider"
+        && !block.content.trim().is_empty()
+        && (block.block_type == "code" || !parse_inline_marks(&block.content).0.trim().is_empty())
+}
+
+/// Whether two lines differ only in Markdown punctuation. Each version reads unusual
+/// runs of `*`, `_` and backslashes its own way, and saves the title as it read the
+/// headline. The headline is still that title, not a second one.
+fn same_words(a: &str, b: &str) -> bool {
+    let words = |s: &str| s.chars().filter(|&c| !inline_syntax(c)).collect::<String>();
+    let (a, b) = (words(a), words(b));
+    !a.trim().is_empty() && a.trim() == b.trim()
+}
+
 /// Builds a single continuous rich `TextEdit` from a Blood `NoteDetail`.
 pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
     let mut lines: Vec<String> = Vec::new();
@@ -88,11 +105,7 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
     // Preserve a legacy v0.1.0 separate title if it isn't already the first non-empty block.
     if !note.title.trim().is_empty() {
         let title_trimmed = note.title.trim();
-        let mut candidates = note
-            .blocks
-            .iter()
-            .filter(|b| b.block_type != "divider" && !b.content.trim().is_empty())
-            .peekable();
+        let mut candidates = note.blocks.iter().filter(|b| has_title_text(b)).peekable();
         // Two devices can independently create a first paragraph at the same
         // position. The ID tie-breaker may put the saved headline second.
         // That headline is already in the document, not a separate legacy title.
@@ -105,6 +118,7 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
                 let plain_t = plain.trim();
                 plain_t == title_trimmed
                     || first_line == title_trimmed
+                    || same_words(first_line, title_trimmed)
                     || (b.block_type == "todo"
                         && (format!("[ ] {plain_t}") == title_trimmed
                             || format!("[x] {plain_t}") == title_trimmed
@@ -130,7 +144,7 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
     let literal_title = note
         .blocks
         .iter()
-        .find(|b| b.block_type != "divider" && !b.content.trim().is_empty())
+        .find(|b| has_title_text(b))
         .filter(|b| {
             let title = note.title.trim();
             !title.is_empty() && b.content.split('\n').next().is_some_and(|l| l.trim() == title)
@@ -499,9 +513,11 @@ fn split_code_run(run: &[BlockItem], content: &str) -> Vec<NewBlockInput> {
         let lead = *group.get_or_insert(block);
         let to = if i + 1 == run.len() {
             new.len()
-        } else if in_place || end <= prefix {
+        } else if in_place || (end <= prefix && end < tail) {
             end
         } else if end >= tail {
+            // Lines added exactly at a boundary continue the block above, as Return at
+            // the end of its last line does on screen.
             end + new.len() - old.len()
         } else {
             continue;
@@ -825,8 +841,8 @@ fn delimiter_len(s: &str, delimiter: u8) -> usize {
 // Keep underscores in tags such as #project_name, #work_ and #part-_two.
 fn inside_tag(before: &str) -> bool {
     let prefix = before
-        .trim_end_matches(|c: char| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'));
-    prefix.ends_with('#') && before[prefix.len()..].starts_with(|c: char| c.is_ascii_alphabetic())
+        .trim_end_matches(|c: char| c.is_alphanumeric() || matches!(c, '-' | '_'));
+    prefix.ends_with('#') && before[prefix.len()..].starts_with(char::is_alphabetic)
 }
 
 /// A code span ends at a backtick run of exactly the same length as its opener.
@@ -1214,6 +1230,7 @@ pub fn serialize_inline_marks(
                         && !prev_alnum
                         && !next_alnum
                         && !full_text[a..next_end_byte].contains('#')
+                        && !inside_tag(&full_text[line_start..a])
                     {
                         "_"
                     } else {

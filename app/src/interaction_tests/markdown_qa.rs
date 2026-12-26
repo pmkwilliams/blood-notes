@@ -1,0 +1,203 @@
+//! Found by release QA for v0.1.15 in the note editor and its Markdown storage.
+
+use super::*;
+use crate::bridge::NoteDetail;
+use crate::doc::{
+    doc_edit_title, doc_edit_to_blocks, note_to_doc_edit, parse_inline_marks, pending_doc_to_edit,
+    rich_doc_edit, serialize_inline_marks,
+};
+use rune::MarkRange;
+
+fn stored_note(title: &str, blocks: &[(&str, &str)]) -> NoteDetail {
+    NoteDetail {
+        id: "n".into(),
+        title: title.into(),
+        kind: "note".into(),
+        pinned: false,
+        trashed: false,
+        created_at: 0,
+        updated_at: 0,
+        hlc: String::new(),
+        preview: String::new(),
+        todo_done: 0,
+        todo_total: 0,
+        tags: Vec::new(),
+        blocks: blocks
+            .iter()
+            .enumerate()
+            .map(|(i, (kind, content))| BlockItem {
+                id: format!("b{i}"),
+                note_id: "n".into(),
+                position: format!("a{i}"),
+                block_type: kind.to_string(),
+                content: content.to_string(),
+                checked: false,
+                indent: 0,
+                deleted: false,
+                hlc: String::new(),
+                updated_at: 0,
+                props_json: String::new(),
+            })
+            .collect(),
+    }
+}
+
+fn headings(note: &NoteDetail) -> Vec<String> {
+    let edit = note_to_doc_edit(note);
+    edit.paragraphs()
+        .into_iter()
+        .filter(|p| p.block == Block::Heading(1))
+        .map(|p| edit.text[p.range].to_string())
+        .collect()
+}
+
+/// v0.1.14 recognises the first block as the note's headline only when the stored first
+/// line, or its own reading of it, equals the note title. A headline with no formatting is
+/// therefore stored exactly as the title.
+#[test]
+fn a_headline_with_literal_markup_is_stored_in_a_form_v0_1_14_still_matches() {
+    for typed in ["2*3*4", "*word*", "run `make test` now", "__init__.py notes"] {
+        let mut rt = doc_app(&[("h1", "")]);
+        focus_doc(&mut rt, 0);
+        type_text(&mut rt, typed);
+        rt.update(|s, _| s.flush_pending_edits());
+        let note = rt.state.active_note.as_ref().unwrap();
+        assert_eq!(doc_lines(&rt), [typed]);
+        assert_eq!(
+            note.blocks[0].content, note.title,
+            "v0.1.14 will show two headlines for a note titled {typed:?}"
+        );
+    }
+}
+
+/// Notes exactly as v0.1.14 left them after typing the headline, reopening and editing the
+/// body once: the title is v0.1.14's reading of the first line.
+#[test]
+fn notes_last_saved_by_v0_1_14_open_with_one_headline() {
+    for (title, first_line) in [
+        ("rm *.o */.tmp", "rm *.o **/*.tmp"),
+        (r"\not italic\", r"\*not italic\*"),
+        (r"copy C:\src\.rs D:\out\.bak", r"copy C:\src\*.rs D:\out\*.bak"),
+        (r"x \\ y \\z", r"x \\ y \\*z*"),
+    ] {
+        let note = stored_note(title, &[("h1", first_line), ("paragraph", "body")]);
+        assert_eq!(headings(&note).len(), 1, "{first_line:?} opened as {:?}", headings(&note));
+    }
+}
+
+/// A first line holding only inline-code whitespace has no visible text, so it is not the
+/// headline.
+#[test]
+fn an_inline_code_space_on_the_first_line_does_not_duplicate_the_headline() {
+    let edit = rich_doc_edit(
+        " \nReal title",
+        vec![MarkRange::new(0..1, Mark::Code)],
+        vec![Block::Paragraph, Block::Paragraph],
+    );
+    let blocks = doc_edit_to_blocks(&edit);
+    let reopened = pending_doc_to_edit(&doc_edit_title(&edit), &blocks);
+    assert_eq!(reopened.text, edit.text);
+}
+
+/// Italic text straight after a tag that ends in `-` or `_`, inside bold.
+#[test]
+fn italic_after_a_tag_inside_bold_round_trips() {
+    for (text, cut) in [("#work-x", 6), ("#snake_tag__é", 12)] {
+        let marks = [
+            MarkRange::new(0..text.len(), Mark::Bold),
+            MarkRange::new(cut..text.len(), Mark::Italic),
+        ];
+        let md = serialize_inline_marks(text, 0, text.len(), &marks);
+        let (plain, _) = parse_inline_marks(&md);
+        assert_eq!(plain, text, "stored as {md:?}");
+    }
+}
+
+fn two_code_blocks() -> Rt {
+    let mut state = AppState::new_empty_for_test();
+    let code = |lang: &str, text: &str| NewBlockInput {
+        props_json: format!(r#"{{"lang":"{lang}"}}"#),
+        ..NewBlockInput::typed("code", text)
+    };
+    let blocks = vec![
+        NewBlockInput::typed("h1", "Code"),
+        code("rust", "fn a() {}\nfn b() {}"),
+        code("sql", "SELECT 1;\nSELECT 2;"),
+    ];
+    let note = state.core.create_note("", "note", Some(blocks), false).unwrap();
+    state.refresh_lists();
+    state.select_note(&note.id);
+    real_app_with(state, DESKTOP)
+}
+
+fn code_blocks(rt: &Rt) -> Vec<(String, String)> {
+    blocks(rt)
+        .iter()
+        .filter(|b| b.block_type == "code")
+        .map(|b| (code_language(&b.props_json), b.content.clone()))
+        .collect()
+}
+
+#[test]
+fn editing_both_adjacent_code_blocks_before_one_save_keeps_them_apart() {
+    let mut rt = two_code_blocks();
+    let at = rt.state.doc_edit.text.find("fn a").unwrap();
+    focus_doc(&mut rt, at);
+    type_text(&mut rt, "pub ");
+    let at = rt.state.doc_edit.text.find("SELECT 2").unwrap();
+    focus_doc(&mut rt, at);
+    type_text(&mut rt, "-- ");
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(
+        code_blocks(&rt),
+        [
+            ("rust".to_string(), "pub fn a() {}\nfn b() {}".to_string()),
+            ("sql".to_string(), "SELECT 1;\n-- SELECT 2;".to_string()),
+        ]
+    );
+}
+
+/// Return at the end of the first code block continues that block, on screen and when saved.
+#[test]
+fn a_line_added_at_the_end_of_a_code_block_stays_in_that_block() {
+    let mut rt = two_code_blocks();
+    let at = rt.state.doc_edit.text.find("fn b() {}").unwrap() + "fn b() {}".len();
+    focus_doc(&mut rt, at);
+    press(&mut rt, Key::Enter);
+    type_text(&mut rt, "fn c() {}");
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(
+        code_blocks(&rt),
+        [
+            ("rust".to_string(), "fn a() {}\nfn b() {}\nfn c() {}".to_string()),
+            ("sql".to_string(), "SELECT 1;\nSELECT 2;".to_string()),
+        ]
+    );
+}
+
+/// The core accepts non-ASCII letters in tags, so escaping must too.
+#[test]
+fn escaping_leaves_non_ascii_tags_intact() {
+    let text = "_a_ #café_";
+    let md = serialize_inline_marks(text, 0, text.len(), &[]);
+    assert!(md.ends_with("#café_"), "stored as {md:?}");
+}
+
+/// Typed backticks and tildes stay text, so code and strikethrough have shortcuts.
+#[test]
+fn code_and_strikethrough_have_shortcuts() {
+    let mut rt = doc_app(&[("h1", "Title"), ("paragraph", "run make now gone")]);
+    let select = |rt: &mut Rt, word: &str| {
+        let at = rt.state.doc_edit.text.find(word).unwrap();
+        focus_doc(rt, at);
+        rt.update(|s, _| s.doc_edit.set_selection(at, at + word.len()));
+        settle(rt);
+    };
+    select(&mut rt, "make");
+    command(&mut rt, 'e', false);
+    select(&mut rt, "gone");
+    command(&mut rt, 'x', true);
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(blocks(&rt)[1].content, "run `make` now ~~gone~~");
+    assert_eq!(doc_lines(&rt), ["Title", "run make now gone"]);
+}

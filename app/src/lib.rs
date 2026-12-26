@@ -705,6 +705,13 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
             tx.motion_curve(ui::sidebar_motion());
             s.toggle_sidebar();
         }
+        // Typed backticks and tildes stay text, so these are how code and strikethrough start.
+        ('e', false) if tx.focused() == Some("note-doc-input") => {
+            s.toggle_doc_mark(rune::Mark::Code, tx);
+        }
+        ('x', true) if tx.focused() == Some("note-doc-input") => {
+            s.toggle_doc_mark(rune::Mark::Strike, tx);
+        }
         ('b', false) if !tx.text_focused() => {
             tx.motion_curve(ui::sidebar_motion());
             s.toggle_sidebar();

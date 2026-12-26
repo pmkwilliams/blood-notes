@@ -5118,11 +5118,15 @@ impl AppState {
     }
 
     pub fn toggle_doc_bold(&mut self, tx: &mut Tx) {
+        self.toggle_doc_mark(rune::Mark::Bold, tx);
+    }
+
+    pub fn toggle_doc_mark(&mut self, mark: rune::Mark, tx: &mut Tx) {
         if !self.active_is_editable() || self.active_is_list() {
             return;
         }
         self.slash_menu = None;
-        self.doc_edit.toggle_mark(rune::Mark::Bold);
+        self.doc_edit.toggle_mark(mark);
         self.on_doc_changed(tx);
         tx.focus_when_shown("note-doc-input", false);
     }
