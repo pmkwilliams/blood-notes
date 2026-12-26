@@ -60,10 +60,14 @@ pub fn parse_pairing_uri(uri: &str) -> Result<PairingConfig, String> {
         };
         let key = decode_uri_component(k)?;
         let val = decode_uri_component(v)?;
-        match key.as_str() {
-            "url" => url = Some(val.trim().to_string()),
-            "token" => token = Some(val.trim().to_string()),
-            _ => {}
+        // A link that names two servers or two tokens doesn't say which one it means.
+        let slot = match key.as_str() {
+            "url" => &mut url,
+            "token" => &mut token,
+            _ => continue,
+        };
+        if slot.replace(val.trim().to_string()).is_some() {
+            return Err(format!("pairing URI repeats the '{key}' parameter"));
         }
     }
 
@@ -629,6 +633,17 @@ pub fn is_sync_available_frame(frame: &str) -> bool {
 #[cfg(all(test, not(target_arch = "wasm32")))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_pairing_link_that_repeats_a_parameter_is_refused() {
+        let good = "bloodnotes://pair?url=https%3A%2F%2Fone.example&token=t";
+        assert_eq!(parse_pairing_uri(good).unwrap().server_url, "https://one.example");
+        for extra in ["&url=https%3A%2F%2Ftwo.example", "&token=other"] {
+            let err = parse_pairing_uri(&format!("{good}{extra}")).unwrap_err();
+            assert!(err.contains("repeats"), "{err}");
+        }
+        assert!(parse_pairing_uri(&format!("{good}&note=ignored")).is_ok());
+    }
     use crate::bridge::{InMemoryCore, SyncOp};
     use std::io::{BufRead, BufReader, Read, Write};
     use std::net::{TcpListener, TcpStream};

@@ -523,3 +523,57 @@ fn list_conflicts_preserve_pending_typing_and_the_complete_paste() {
         std::fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn editing_inside_adjacent_code_blocks_keeps_both_blocks_and_their_languages() {
+    let mut rt = doc_note(&[
+        ("h1", "Build"),
+        ("code", "fn a() {}\nfn b() {}"),
+        ("code", "SELECT 1;"),
+        ("paragraph", "End"),
+    ]);
+    for (index, lang) in [(1, "rust"), (2, "sql")] {
+        let mut code = crate::bridge::block_to_upsert_params(&blocks(&rt)[index]);
+        code.props_json = Some(format!(r#"{{"lang":"{lang}"}}"#));
+        rt.state.core.upsert_block(&code).unwrap();
+    }
+    rt.update(|s, _| s.reload_active_note_preserve_edits());
+    let ids: Vec<_> = blocks(&rt).iter().map(|b| b.id.clone()).collect();
+    let at = rt.state.doc_edit.text.find("fn a").unwrap() + 4;
+    focus_doc(&mut rt, at);
+    type_text(&mut rt, "a");
+    rt.update(|s, _| s.flush_pending_edits());
+    let saved = blocks(&rt);
+    assert_eq!(saved.iter().map(|b| b.id.clone()).collect::<Vec<_>>(), ids);
+    assert_eq!(saved[1].content, "fn aa() {}\nfn b() {}");
+    assert!(saved[1].props_json.contains("rust"), "{}", saved[1].props_json);
+    assert_eq!(saved[2].content, "SELECT 1;");
+    assert!(saved[2].props_json.contains("sql"), "{}", saved[2].props_json);
+    assert!(rt.state.recovery.drafts.is_empty());
+}
+
+#[test]
+fn deleting_one_of_two_identical_paragraphs_never_combines_with_a_remote_delete() {
+    let mut rt = doc_note(&[
+        ("h1", "Packing"),
+        ("paragraph", "Socks"),
+        ("paragraph", "Socks"),
+        ("paragraph", "Hat"),
+    ]);
+    let twins: Vec<_> = blocks(&rt)[1..3].iter().map(|b| b.id.clone()).collect();
+    // This device removes one of the two lines.
+    let line = rt.state.doc_edit.line_range(1);
+    rt.update(|s, tx| {
+        s.doc_edit.set_selection(line.start, line.end + 1);
+        s.doc_edit.insert("");
+        s.on_doc_changed(tx);
+    });
+    assert_eq!(doc_lines(&rt), ["Packing", "Socks", "Hat"]);
+    // Another device removes the other before this save lands.
+    rt.state.core.delete_block(&twins[0]).unwrap();
+    rt.update(|s, _| s.flush_pending_edits());
+    let left: Vec<_> = blocks(&rt).iter().map(|b| b.content.clone()).collect();
+    assert_eq!(left, ["Packing", "Socks", "Hat"], "one line has to survive");
+    assert_eq!(blocks(&rt)[1].id, twins[1]);
+    assert_eq!(rt.state.recovery.drafts.len(), 1);
+}

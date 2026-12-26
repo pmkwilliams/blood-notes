@@ -329,24 +329,44 @@ pub fn doc_edit_to_blocks(edit: &TextEdit) -> Vec<NewBlockInput> {
 pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInput> {
     let mut blocks = doc_edit_to_blocks(edit);
     if source.iter().any(|b| b.block_type == "code") {
-        let mut runs = source.chunk_by(|a, b| a.block_type == b.block_type)
-            .filter(|run| run[0].block_type == "code");
-        let mut expanded = Vec::with_capacity(blocks.len());
-        for mut b in blocks {
-            if b.block_type == "code" && let Some(run) = runs.next() {
-                if run.len() == 1 && run[0].content == b.content {
-                    b.props_json.clone_from(&run[0].props_json);
-                } else if run.len() > 1
-                    && run.iter().map(|old| old.content.as_str()).collect::<Vec<_>>().join("\n") == b.content
-                {
-                    expanded.extend(run.iter().map(|old| NewBlockInput {
-                        props_json: old.props_json.clone(),
-                        ..NewBlockInput::typed("code", old.content.clone())
-                    }));
-                    continue;
-                }
+        let runs: Vec<&[BlockItem]> = source
+            .chunk_by(|a, b| a.block_type == b.block_type)
+            .filter(|run| run[0].block_type == "code")
+            .collect();
+        let saved: Vec<String> = runs
+            .iter()
+            .map(|run| run.iter().map(|b| b.content.as_str()).collect::<Vec<_>>().join("\n"))
+            .collect();
+        let code: Vec<usize> = (0..blocks.len()).filter(|&i| blocks[i].block_type == "code").collect();
+        let mut owner: Vec<Option<usize>> = vec![None; code.len()];
+        // Untouched runs claim their rows first, so a new or edited block cannot take them.
+        let mut next = 0;
+        for (slot, &i) in code.iter().enumerate() {
+            if let Some(run) = (next..runs.len()).find(|&r| saved[r] == blocks[i].content) {
+                owner[slot] = Some(run);
+                next = run + 1;
             }
-            expanded.push(b);
+        }
+        // An edited run still begins or ends with a line it was saved with.
+        let edge = |old: &str, new: &str| {
+            old.split('\n').next() == new.split('\n').next()
+                || old.rsplit('\n').next() == new.rsplit('\n').next()
+        };
+        for slot in 0..code.len() {
+            if owner[slot].is_some() {
+                continue;
+            }
+            let lo = owner[..slot].iter().rev().flatten().next().map_or(0, |r| r + 1);
+            let hi = owner[slot + 1..].iter().flatten().next().copied().unwrap_or(runs.len());
+            owner[slot] = (lo..hi).find(|&r| edge(&saved[r], &blocks[code[slot]].content));
+        }
+        let mut owner = owner.into_iter();
+        let mut expanded = Vec::with_capacity(blocks.len());
+        for b in blocks {
+            match (b.block_type == "code").then(|| owner.next().flatten()).flatten() {
+                Some(run) => expanded.extend(split_code_run(runs[run], &b.content)),
+                None => expanded.push(b),
+            }
         }
         blocks = expanded;
     }
@@ -387,6 +407,48 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
         }
     }
     blocks
+}
+
+/// The editor shows neighboring code blocks as one run. Give each saved block its own
+/// lines back, with its language. A boundary survives unless the edit spans it, and then
+/// the blocks on both sides stay together under the first one.
+fn split_code_run(run: &[BlockItem], content: &str) -> Vec<NewBlockInput> {
+    let old: Vec<&str> = run.iter().flat_map(|b| b.content.split('\n')).collect();
+    let new: Vec<&str> = content.split('\n').collect();
+    let prefix = old.iter().zip(&new).take_while(|(a, b)| a == b).count();
+    let suffix = old[prefix..]
+        .iter()
+        .rev()
+        .zip(new[prefix..].iter().rev())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let tail = old.len() - suffix;
+    let mut out = Vec::with_capacity(run.len());
+    let (mut end, mut from) = (0, 0);
+    let mut group: Option<&BlockItem> = None;
+    for (i, block) in run.iter().enumerate() {
+        end += block.content.split('\n').count();
+        let lead = *group.get_or_insert(block);
+        let to = if i + 1 == run.len() {
+            new.len()
+        } else if end <= prefix {
+            end
+        } else if end >= tail {
+            end + new.len() - old.len()
+        } else {
+            continue;
+        };
+        group = None;
+        // Every line of these blocks was deleted.
+        if to > from {
+            out.push(NewBlockInput {
+                props_json: lead.props_json.clone(),
+                ..NewBlockInput::typed("code", new[from..to].join("\n"))
+            });
+        }
+        from = to;
+    }
+    out
 }
 
 /// Derives the note's plain-text sidebar title from the first non-empty editable line.
@@ -582,6 +644,22 @@ pub fn sync_doc_to_core(
                 ..old.clone()
             }));
         }
+    }
+
+    // Identical neighbors make the choice of which paragraph changed arbitrary. If one
+    // of them was changed or deleted elsewhere in the meantime, the two edits together
+    // could remove more than either meant to, so the whole look-alike run has to be as
+    // it was.
+    let alike = |a: &BlockItem, b: &BlockItem| {
+        a.block_type == b.block_type
+            && a.content == b.content
+            && a.checked == b.checked
+            && a.indent == b.indent
+    };
+    if let (Some(first), Some(last)) = (before.first(), before.last()) {
+        let above = base_blocks[..prefix].iter().rev().take_while(|b| alike(b, first));
+        let below = base_blocks[prefix + before.len()..].iter().take_while(|b| alike(b, last));
+        plan.guards.extend(above.chain(below).map(|b| BlockGuard::Unchanged(b.clone())));
     }
 
     let insert_at = prefix + before.len();
@@ -1053,6 +1131,77 @@ pub fn serialize_inline_marks(
 mod tests {
     use super::*;
     use crate::bridge::InMemoryCore;
+
+    fn code_run(blocks: &[(&str, &str)]) -> Vec<BlockItem> {
+        blocks
+            .iter()
+            .enumerate()
+            .map(|(i, (lang, content))| BlockItem {
+                id: format!("code-{i}"),
+                note_id: "n".into(),
+                position: format!("a{i}"),
+                block_type: "code".into(),
+                content: content.to_string(),
+                checked: false,
+                indent: 0,
+                deleted: false,
+                hlc: String::new(),
+                updated_at: 0,
+                props_json: format!(r#"{{"lang":"{lang}"}}"#),
+            })
+            .collect()
+    }
+
+    fn split(run: &[BlockItem], content: &str) -> Vec<(String, String)> {
+        split_code_run(run, content)
+            .into_iter()
+            .map(|b| {
+                let props: serde_json::Value = serde_json::from_str(&b.props_json).unwrap();
+                (props["lang"].as_str().unwrap().to_owned(), b.content)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn edits_inside_adjacent_code_blocks_keep_their_boundaries_and_languages() {
+        let run = code_run(&[("rust", "fn a() {}\nfn b() {}"), ("sql", "SELECT 1;"), ("sh", "ls")]);
+        let pair = |lang: &str, text: &str| (lang.to_owned(), text.to_owned());
+        // Untouched.
+        assert_eq!(
+            split(&run, "fn a() {}\nfn b() {}\nSELECT 1;\nls"),
+            [pair("rust", "fn a() {}\nfn b() {}"), pair("sql", "SELECT 1;"), pair("sh", "ls")]
+        );
+        // One character in the first block.
+        assert_eq!(
+            split(&run, "fn aa() {}\nfn b() {}\nSELECT 1;\nls"),
+            [pair("rust", "fn aa() {}\nfn b() {}"), pair("sql", "SELECT 1;"), pair("sh", "ls")]
+        );
+        // A line added to, and one removed from, the first block.
+        assert_eq!(
+            split(&run, "fn a() {}\nfn c() {}\nfn b() {}\nSELECT 1;\nls"),
+            [pair("rust", "fn a() {}\nfn c() {}\nfn b() {}"), pair("sql", "SELECT 1;"), pair("sh", "ls")]
+        );
+        assert_eq!(
+            split(&run, "fn b() {}\nSELECT 1;\nls"),
+            [pair("rust", "fn b() {}"), pair("sql", "SELECT 1;"), pair("sh", "ls")]
+        );
+        // The middle block edited, then deleted outright.
+        assert_eq!(
+            split(&run, "fn a() {}\nfn b() {}\nSELECT 2;\nls"),
+            [pair("rust", "fn a() {}\nfn b() {}"), pair("sql", "SELECT 2;"), pair("sh", "ls")]
+        );
+        assert_eq!(
+            split(&run, "fn a() {}\nfn b() {}\nls"),
+            [pair("rust", "fn a() {}\nfn b() {}"), pair("sh", "ls")]
+        );
+        // An edit across a boundary joins only the blocks it touched.
+        assert_eq!(
+            split(&run, "fn a() {}\nfn b() SELECT 1;\nls"),
+            [pair("rust", "fn a() {}\nfn b() SELECT 1;"), pair("sh", "ls")]
+        );
+        // Everything replaced.
+        assert_eq!(split(&run, "echo"), [pair("rust", "echo")]);
+    }
 
     #[test]
     fn inline_marks_round_trip_cleanly() {
