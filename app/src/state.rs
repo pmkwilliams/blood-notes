@@ -1507,9 +1507,10 @@ impl AppState {
         }
     }
 
-    /// Before another note takes the deleted one's place. Text only this screen had is saved as
-    /// a copy first; a note with none is let go, as deleting it meant to. Returns `false` when
-    /// the copy couldn't be saved, so the note has to stay.
+    /// Before another note takes the deleted one's place. Text only this screen had is set
+    /// aside as a draft on this device; a note with none is let go, as deleting it meant to.
+    /// Only `Restore copy`, here or in the draft's review, makes a note that syncs again.
+    /// Returns `false` when the note has to stay up.
     fn leave_detached(&mut self) -> bool {
         let Some(id) = self.active_note.as_ref().map(|n| n.id.clone()) else {
             return true;
@@ -1520,8 +1521,8 @@ impl AppState {
         let unsaved = self.pending_for(&id) || !self.quick_add_edit.text.trim().is_empty();
         if !unsaved {
             self.take_detached();
-        } else if self.copy_detached().is_some() {
-            self.show_toast("Kept a copy of the deleted note");
+        } else if self.keep_detached_draft() {
+            self.show_toast("Kept your unsaved text as a draft");
             self.refresh_lists();
         }
         !self.detached_deleted_note

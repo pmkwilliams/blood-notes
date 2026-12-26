@@ -234,6 +234,45 @@ impl AppState {
         }
     }
 
+    /// Another device deleted the open note for good while this one still had unsaved text.
+    /// What is on screen becomes a draft that stays on this device until it is reviewed.
+    pub(super) fn keep_detached_draft(&mut self) -> bool {
+        self.quick_add_edit.finish_composition();
+        let Some(note) = self.take_detached() else {
+            return false;
+        };
+        let mut blocks: Vec<NewBlockInput> = note
+            .blocks
+            .iter()
+            .map(|b| NewBlockInput {
+                block_type: b.block_type.clone(),
+                content: b.content.clone(),
+                checked: b.checked,
+                indent: b.indent,
+                props_json: b.props_json.clone(),
+            })
+            .collect();
+        // An item typed but not added yet comes along.
+        let typed = std::mem::take(&mut self.quick_add_edit).text.clone();
+        self.quick_add_drafts.remove(&note.id);
+        blocks.extend(quick_add_items(&typed).into_iter().map(|item| NewBlockInput {
+            checked: item.checked,
+            indent: item.indent,
+            ..NewBlockInput::typed("todo", item.content)
+        }));
+        let draft = Draft {
+            source: note.id,
+            kind: note.kind,
+            title: note.title,
+            blocks,
+        };
+        if !self.recovery.drafts.contains(&draft) {
+            self.recovery.drafts.push(draft);
+        }
+        self.checkpoint_drafts();
+        true
+    }
+
     /// There is no longer an editable list to receive these items. Keep the
     /// submitted lines in Review without touching the other device's version.
     pub(super) fn retain_quick_add(&mut self, id: &str) {

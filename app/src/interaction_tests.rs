@@ -3764,21 +3764,37 @@ fn leaving_a_deleted_note_never_loses_unsaved_text() {
     assert_eq!(rt.state.active_note.as_ref().unwrap().title, "Other");
     assert_eq!(count(&rt), 1);
 
-    // Opening another note, or quitting, saves a copy.
-    let copy_of = |rt: &Rt| {
+    // Opening another note, or quitting, keeps the text as a draft on this device. Nothing
+    // that could sync comes back until the draft is restored on purpose.
+    let draft_of = |rt: &Rt| {
         let notes = rt.state.core.list_notes(&Default::default()).unwrap();
-        notes.into_iter().find(|n| n.title == "Test edited").unwrap().id
+        assert!(notes.iter().all(|n| n.title != "Test edited"), "{notes:?}");
+        assert_eq!(rt.state.recovery.drafts.len(), 1);
+        rt.state.recovery.drafts[0].markdown()
     };
     let mut rt = unsaved_note(DESKTOP);
     purge_elsewhere(&mut rt);
     let other = rt.state.notes[0].id.clone();
     click(&mut rt, &format!("note-item-{other}"));
     assert_eq!(rt.state.active_note.as_ref().unwrap().id, other);
-    assert_whole(&rt, &copy_of(&rt));
+    assert_eq!(count(&rt), 1);
+    for text in ["# Test edited", "Hello world", "fn main() {}"] {
+        assert!(draft_of(&rt).contains(text), "{text} missing from the draft");
+    }
+    rt.update(|s, tx| {
+        s.review_draft(0, tx);
+        s.restore_reviewed_draft();
+    });
+    settle(&mut rt);
+    assert!(rt.state.recovery.drafts.is_empty());
+    let copy = rt.state.active_note.as_ref().unwrap().id.clone();
+    assert_whole(&rt, &copy);
+
     let mut rt = unsaved_note(DESKTOP);
     purge_elsewhere(&mut rt);
     rt.update(|s, _| s.finish_session());
-    assert_whole(&rt, &copy_of(&rt));
+    assert_eq!(count(&rt), 1);
+    assert!(draft_of(&rt).contains("Hello world"));
 
     // With nothing unsaved, deleted means deleted.
     let mut rt = note_with(&[("paragraph", "Saved")], "note");
