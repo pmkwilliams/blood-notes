@@ -201,3 +201,55 @@ fn code_and_strikethrough_have_shortcuts() {
     assert_eq!(blocks(&rt)[1].content, "run `make` now ~~gone~~");
     assert_eq!(doc_lines(&rt), ["Title", "run make now gone"]);
 }
+
+fn reopened(rt: &Rt) -> Vec<String> {
+    let edit = note_to_doc_edit(rt.state.active_note.as_ref().unwrap());
+    edit.text.split('\n').map(str::to_string).collect()
+}
+
+/// Found in review: `*word*` and `_word_` read as the same italics, so the save kept
+/// the old spelling under the new title.
+#[test]
+fn changing_only_the_punctuation_of_a_literal_headline_is_saved() {
+    let mut rt = doc_app(&[("h1", ""), ("paragraph", "Body")]);
+    focus_doc(&mut rt, 0);
+    type_text(&mut rt, "*word*");
+    rt.update(|s, _| s.flush_pending_edits());
+    rt.update(|s, _| s.doc_edit.set_selection(0, 6));
+    type_text(&mut rt, "_word_");
+    rt.update(|s, _| s.flush_pending_edits());
+    let note = rt.state.active_note.as_ref().unwrap();
+    assert_eq!((note.title.as_str(), note.blocks[0].content.as_str()), ("_word_", "_word_"));
+    assert_eq!(reopened(&rt), ["_word_", "Body"]);
+    assert!(note_to_doc_edit(note).marks().is_empty());
+}
+
+/// Found in review: an old-style separate title is kept when the first paragraph only
+/// resembles it.
+#[test]
+fn a_separate_title_that_only_resembles_the_first_paragraph_is_kept() {
+    for (title, first) in [("foo_bar", "foobar"), (r"C:\temp", "C:temp"), ("Plan", "*Plan"), ("Plan_", "Plan")] {
+        let note = stored_note(title, &[("paragraph", first), ("paragraph", "Body")]);
+        let edit = note_to_doc_edit(&note);
+        assert_eq!(edit.text, format!("{title}\n{first}\nBody"));
+    }
+}
+
+/// Found in review: backtick, space, backtick typed as the headline is text, not an
+/// empty code span.
+#[test]
+fn a_headline_typed_as_backticks_around_a_space_stays_as_typed() {
+    let mut rt = doc_app(&[("h1", ""), ("paragraph", "Body")]);
+    focus_doc(&mut rt, 0);
+    type_text(&mut rt, "` `");
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(rt.state.active_note.as_ref().unwrap().title, "` `");
+    assert_eq!(reopened(&rt), ["` `", "Body"]);
+}
+
+/// An inline-code space, a soft break and then the title, all in the first block.
+#[test]
+fn a_title_after_a_soft_break_and_an_inline_code_space_is_not_duplicated() {
+    let note = stored_note("Real title", &[("paragraph", "` `\nReal title"), ("paragraph", "Body")]);
+    assert_eq!(note_to_doc_edit(&note).text, " \nReal title\nBody");
+}

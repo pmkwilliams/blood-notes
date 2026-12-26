@@ -116,11 +116,13 @@ fn a_failed_save_in_one_window_leaves_no_drafts_of_saved_text_in_either() {
         type_text(&mut b, "x");
         b.update(|s, _| s.checkpoint_drafts());
     }
-    // If the first window died now, the next launch would offer its text.
+    // A window opened now leaves that text to the window that still has it.
     let mut next = AppState::with_core(core.clone(), true);
     next.attach_recovery(path.clone());
-    let offered: Vec<_> = next.recovery.drafts.iter().map(|d| d.markdown()).collect();
-    assert_eq!(offered, ["Hello world"]);
+    assert!(next.recovery.drafts.is_empty(), "{:?}", next.recovery.drafts);
+    next.checkpoint_drafts();
+    assert_eq!(file(&path)["unsaved"].as_object().unwrap().len(), 1, "{}", file(&path));
+    drop(next);
 
     core.failing.lock().unwrap().clear();
     a.update(|s, _| s.retry_save());
@@ -183,4 +185,90 @@ fn an_edit_elsewhere_keeps_bold_markers_in_an_untouched_heading() {
         assert_eq!(blocks(&rt)[1].content, "Body!");
         assert_eq!(blocks(&rt)[0].content, "Trip **plan**", "{kind}");
     }
+}
+
+/// Found in review: a window opened while another still holds unsaved text must not
+/// take that text over, or discarding the draft there would delete the only backup.
+#[test]
+fn text_a_window_could_not_save_is_offered_once_that_window_is_gone() {
+    let (mut a, mut b, core, path, _) = two_windows("left-behind", 0, 2);
+    *core.failing.lock().unwrap() = vec!["upsert_block", "update_note_meta"];
+    focus_doc(&mut a, 5);
+    type_text(&mut a, " world");
+    a.update(|s, _| s.flush_pending_edits());
+    b.update(|s, _| s.checkpoint_drafts());
+    assert_eq!(file(&path)["unsaved"].as_object().unwrap().len(), 1, "{}", file(&path));
+
+    // The first window is closed without saving, or dies.
+    drop(a);
+    let mut next = AppState::with_core(core, true);
+    next.attach_recovery(path.clone());
+    let offered: Vec<_> = next.recovery.drafts.iter().map(|d| d.markdown()).collect();
+    assert_eq!(offered, ["Hello world"]);
+    next.checkpoint_drafts();
+    assert!(file(&path).get("unsaved").is_none(), "{}", file(&path));
+    assert_eq!(file(&path)["drafts"].as_array().unwrap().len(), 1);
+}
+
+/// Found in review: the second window looks at the file before it types, and its own
+/// text then replaced the first window's without keeping it.
+#[test]
+fn a_window_that_looked_before_typing_still_keeps_the_other_windows_item() {
+    let (mut a, mut b, core, path, [_, list, _]) = two_windows("same-list", 1, 1);
+    click(&mut a, "quick-add-input");
+    type_text(&mut a, "Tea");
+    a.update(|s, _| s.checkpoint_drafts());
+    b.update(|s, _| s.checkpoint_drafts());
+    click(&mut b, "quick-add-input");
+    type_text(&mut b, "Jam");
+    b.update(|s, _| s.checkpoint_drafts());
+    a.update(|s, _| s.checkpoint_drafts());
+    for rt in [&mut a, &mut b] {
+        rt.update(|s, tx| assert_eq!(s.request_quit(tx), rune::QuitResponse::Quit));
+        rt.update(|s, _| s.finish_session());
+    }
+    drop((a, b));
+    let mut next = AppState::with_core(core, true);
+    next.attach_recovery(path.clone());
+    next.select_note(&list);
+    let kept = format!(
+        "{}\n{}",
+        next.quick_add_edit.text,
+        next.recovery.drafts.iter().map(|d| d.markdown()).collect::<Vec<_>>().join("\n")
+    );
+    assert!(kept.contains("Tea") && kept.contains("Jam"), "{kept:?} {}", file(&path));
+}
+
+#[test]
+fn a_file_holding_only_a_newer_versions_data_is_not_deleted() {
+    let (mut rt, _core) = failing_note(&["First"]);
+    let path = path("future-only");
+    std::fs::write(&path, r#"{"drafts":[],"quick_add":{"gone":"Tea"},"attachments":{"a":1}}"#).unwrap();
+    rt.update(|s, _| s.attach_recovery(path.clone()));
+    rt.update(|s, _| {
+        s.quick_add_drafts.clear();
+        s.recovery.drafts.clear();
+        s.checkpoint_drafts();
+    });
+    assert!(path.exists(), "the file was deleted with a newer version's data in it");
+    assert_eq!(file(&path)["attachments"]["a"], 1, "{}", file(&path));
+    assert!(file(&path)["quick_add"].as_object().unwrap().is_empty());
+    assert!(file(&path)["drafts"].as_array().unwrap().is_empty());
+}
+
+#[test]
+fn a_file_that_cannot_be_read_at_all_is_left_alone() {
+    let (mut rt, _core) = failing_note(&["First"]);
+    let path = path("no-read");
+    std::fs::write(&path, r#"{"drafts":[],"quick_add":{"gone":"Tea"}}"#).unwrap();
+    rt.update(|s, _| s.attach_recovery(path.clone()));
+    // Reading a folder fails, and not because nothing is there.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    rt.update(|s, _| {
+        s.quick_add_drafts.clear();
+        s.checkpoint_drafts();
+    });
+    assert!(rt.state.recovery.unreadable);
+    assert!(path.is_dir());
 }

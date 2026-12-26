@@ -1350,6 +1350,8 @@ impl AppState {
         self.flush_pending_edits();
         let detached_saved = self.leave_detached();
         self.checkpoint_drafts();
+        // Unsaved text still in the drafts file is now left behind for the next launch.
+        self.recovery.end_session();
         if !detached_saved || self.has_unsaved_edits() || self.recovery.write_failed {
             return false;
         }

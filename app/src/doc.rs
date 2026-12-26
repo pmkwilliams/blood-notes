@@ -57,21 +57,88 @@ pub fn keep_selection(old: &TextEdit, fresh: &mut TextEdit) {
     fresh.set_selection(map(old.anchor), map(old.focus));
 }
 
-/// Whether a block can be the note's headline: it shows some text. A code span holding
-/// only a space does not.
-fn has_title_text(block: &BlockItem) -> bool {
-    block.block_type != "divider"
-        && !block.content.trim().is_empty()
-        && (block.block_type == "code" || !parse_inline_marks(&block.content).0.trim().is_empty())
+/// The first line of `block` that shows text, which is where a title comes from. A
+/// code span holding only a space shows none, unless those characters are the title
+/// as typed.
+fn title_line<'a>(block: &'a BlockItem, title: &str) -> Option<&'a str> {
+    if block.block_type == "divider" {
+        return None;
+    }
+    block.content.split('\n').map(str::trim).find(|line| {
+        !line.is_empty()
+            && (block.block_type == "code"
+                || *line == title
+                || !parse_inline_marks(line).0.trim().is_empty())
+    })
 }
 
-/// Whether two lines differ only in Markdown punctuation. Each version reads unusual
-/// runs of `*`, `_` and backslashes its own way, and saves the title as it read the
-/// headline. The headline is still that title, not a second one.
-fn same_words(a: &str, b: &str) -> bool {
-    let words = |s: &str| s.chars().filter(|&c| !inline_syntax(c)).collect::<String>();
-    let (a, b) = (words(a), words(b));
-    !a.trim().is_empty() && a.trim() == b.trim()
+/// The text v0.1.14 showed for a line of inline Markdown. It paired delimiters by its
+/// own rules and saved the title as it read the headline, so a note it saved last
+/// still has that headline, not a second one.
+fn v0_1_14_text(src: &str) -> String {
+    let valid = |inner: &str| {
+        !inner.is_empty()
+            && !inner.starts_with(char::is_whitespace)
+            && !inner.ends_with(char::is_whitespace)
+    };
+    let mut out = String::with_capacity(src.len());
+    let mut i = 0;
+    'line: while i < src.len() {
+        let rest = &src[i..];
+        if let Some(code) = rest.strip_prefix('`')
+            && let Some(end) = code.find('`')
+            && end > 0
+        {
+            out.push_str(&code[..end]);
+            i += end + 2;
+            continue;
+        }
+        for delimiter in ["***", "**", "~~"] {
+            if let Some(body) = rest.strip_prefix(delimiter)
+                && let Some(end) = body.find(delimiter)
+                && valid(&body[..end])
+            {
+                out.push_str(&v0_1_14_text(&body[..end]));
+                i += end + 2 * delimiter.len();
+                continue 'line;
+            }
+        }
+        // Only read after an ASCII delimiter, where byte 1 starts a character.
+        let body = if rest.starts_with(['*', '_']) { &rest[1..] } else { "" };
+        let close = match rest.as_bytes()[0] {
+            b'*' if body.bytes().next().is_some_and(|b| b != b'*') => {
+                // The first single `*` outside a `**` pair.
+                let (b, mut at, mut paired) = (body.as_bytes(), 0, false);
+                loop {
+                    match b.get(at) {
+                        None => break None,
+                        Some(b'*') if b.get(at + 1) == Some(&b'*') => {
+                            paired = !paired;
+                            at += 2;
+                        }
+                        Some(b'*') if !paired => break Some(at),
+                        Some(_) => at += 1,
+                    }
+                }
+            }
+            b'_' if !out.ends_with(|c: char| c.is_ascii_alphanumeric()) => {
+                let b = body.as_bytes();
+                (0..b.len()).find(|&at| {
+                    b[at] == b'_' && !b.get(at + 1).is_some_and(u8::is_ascii_alphanumeric)
+                })
+            }
+            _ => None,
+        };
+        if let Some(end) = close.filter(|&end| valid(&body[..end])) {
+            out.push_str(&v0_1_14_text(&body[..end]));
+            i += end + 2;
+            continue;
+        }
+        let ch = rest.chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// Builds a single continuous rich `TextEdit` from a Blood `NoteDetail`.
@@ -105,20 +172,23 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
     // Preserve a legacy v0.1.0 separate title if it isn't already the first non-empty block.
     if !note.title.trim().is_empty() {
         let title_trimmed = note.title.trim();
-        let mut candidates = note.blocks.iter().filter(|b| has_title_text(b)).peekable();
+        let mut candidates = note
+            .blocks
+            .iter()
+            .filter_map(|b| Some((b, title_line(b, title_trimmed)?)))
+            .peekable();
         // Two devices can independently create a first paragraph at the same
         // position. The ID tie-breaker may put the saved headline second.
         // That headline is already in the document, not a separate legacy title.
-        let first_key = candidates.peek().copied().map(|b| b.position.as_str());
+        let first_key = candidates.peek().map(|(b, _)| b.position.as_str());
         let first_matches = candidates
-            .take_while(|b| Some(b.position.as_str()) == first_key)
-            .any(|b| {
-                let first_line = b.content.trim_start().lines().next().unwrap_or("").trim();
+            .take_while(|(b, _)| Some(b.position.as_str()) == first_key)
+            .any(|(b, first_line)| {
                 let (plain, _) = parse_inline_marks(first_line);
                 let plain_t = plain.trim();
                 plain_t == title_trimmed
                     || first_line == title_trimmed
-                    || same_words(first_line, title_trimmed)
+                    || v0_1_14_text(first_line).trim() == title_trimmed
                     || (b.block_type == "todo"
                         && (format!("[ ] {plain_t}") == title_trimmed
                             || format!("[x] {plain_t}") == title_trimmed
@@ -144,7 +214,7 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
     let literal_title = note
         .blocks
         .iter()
-        .find(|b| has_title_text(b))
+        .find(|b| title_line(b, note.title.trim()).is_some())
         .filter(|b| {
             let title = note.title.trim();
             !title.is_empty() && b.content.split('\n').next().is_some_and(|l| l.trim() == title)
@@ -443,7 +513,17 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
         blocks = expanded;
     }
 
-    fn preserve(old: &BlockItem, new: &mut NewBlockInput) -> bool {
+    // A headline with no formatting is stored as typed and read back as typed, so its
+    // punctuation is text. An edit that only changes that punctuation is still an edit.
+    let title = doc_edit_title(edit);
+    let literal = blocks
+        .iter()
+        .position(|b| b.block_type != "divider" && !b.content.trim().is_empty())
+        .filter(|&i| {
+            !title.is_empty() && blocks[i].content.split('\n').next().is_some_and(|l| l.trim() == title)
+        });
+
+    fn preserve(old: &BlockItem, new: &mut NewBlockInput, literal: bool) -> bool {
         if old.block_type != new.block_type || old.indent != new.indent || old.checked != new.checked {
             return false;
         }
@@ -462,9 +542,10 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
             (text, marks)
         };
         let mut edited = new.content.split('\n');
-        for line in old.content.split('\n') {
+        for (n, line) in old.content.split('\n').enumerate() {
             let Some(other) = edited.next() else { return false };
-            if line != other && read(line) != read(other) {
+            let typed = if literal && n == 0 { (other.to_string(), Vec::new()) } else { read(other) };
+            if line != other && read(line) != typed {
                 return false;
             }
         }
@@ -474,16 +555,17 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
         new.content.clone_from(&old.content);
         true
     }
-    if blocks.len() == source.len() {
-        for (old, new) in source.iter().zip(&mut blocks) {
-            preserve(old, new);
+    let count = blocks.len();
+    if count == source.len() {
+        for (i, (old, new)) in source.iter().zip(&mut blocks).enumerate() {
+            preserve(old, new, literal == Some(i));
         }
     } else {
-        for (old, new) in source.iter().zip(&mut blocks) {
-            if !preserve(old, new) { break; }
+        for (i, (old, new)) in source.iter().zip(&mut blocks).enumerate() {
+            if !preserve(old, new, literal == Some(i)) { break; }
         }
-        for (old, new) in source.iter().rev().zip(blocks.iter_mut().rev()) {
-            if !preserve(old, new) { break; }
+        for (i, (old, new)) in source.iter().rev().zip(blocks.iter_mut().rev()).enumerate() {
+            if !preserve(old, new, literal == Some(count - 1 - i)) { break; }
         }
     }
     blocks

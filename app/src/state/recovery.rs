@@ -56,6 +56,8 @@ pub(crate) struct Recovery {
     window: String,
     /// Unsaved text other windows left behind, turned into drafts at launch.
     claimed: BTreeMap<String, Vec<Draft>>,
+    /// Held while this window's unsaved text is in the file. See [`window_lock`].
+    alive: Option<fs::File>,
     pub drafts: Vec<Draft>,
     pub review: Option<usize>,
     pub confirm_discard: bool,
@@ -87,14 +89,46 @@ impl Recovery {
         self.pending_exit = None;
     }
 
+    /// Stop holding this window's unsaved text as a running window's. If the session
+    /// goes on after all, the next checkpoint holds it again.
+    pub fn end_session(&mut self) {
+        self.alive = None;
+    }
+
     pub fn backed_up(&self) -> bool {
         self.path.is_some() && !self.write_failed && !self.unreadable
     }
 }
 
+/// A window holds a lock on this file while its unsaved text is in the drafts file.
+/// The lock ends with the process however it ends, so a later launch can tell text a
+/// window left behind from text a running window still owns.
+fn window_lock(path: &Path, window: &str) -> Option<PathBuf> {
+    let plain = !window.is_empty() && window.chars().all(|c| c.is_ascii_alphanumeric() || c == '-');
+    plain.then(|| path.with_extension(format!("{window}.lock")))
+}
+
+fn window_alive(path: &Path, window: &str) -> bool {
+    let Some(lock) = window_lock(path, window) else {
+        return false;
+    };
+    let Ok(file) = fs::File::open(&lock) else {
+        return false;
+    };
+    if matches!(file.try_lock(), Err(fs::TryLockError::WouldBlock)) {
+        return true;
+    }
+    let _ = fs::remove_file(lock);
+    false
+}
+
 // Replace in the same directory. Never truncate a known-good file on a short write.
 fn replace_file(path: &Path, data: &LocalFile) -> io::Result<()> {
-    if data.drafts.is_empty() && data.quick_add.is_empty() && data.unsaved.is_empty() {
+    if data.drafts.is_empty()
+        && data.quick_add.is_empty()
+        && data.unsaved.is_empty()
+        && data.extra.is_empty()
+    {
         return match fs::remove_file(path) {
             Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
             result => result,
@@ -184,12 +218,19 @@ impl AppState {
             self.quick_add_edit.set_caret(end);
         }
         self.recovery.drafts = data.drafts.clone();
-        for draft in data.unsaved.values().flatten() {
+        // A running window's unsaved text is still that window's.
+        let left_behind: BTreeMap<String, Vec<Draft>> = data
+            .unsaved
+            .iter()
+            .filter(|(window, _)| !window_alive(&path, window))
+            .map(|(window, drafts)| (window.clone(), drafts.clone()))
+            .collect();
+        for draft in left_behind.values().flatten() {
             if !self.recovery.drafts.contains(draft) {
                 self.recovery.drafts.push(draft.clone());
             }
         }
-        self.recovery.claimed = data.unsaved.clone();
+        self.recovery.claimed = left_behind;
         self.recovery.own_quick_add = self.local_quick_add();
         self.recovery.last_written = data;
         if !self.quick_add_drafts.is_empty() {
@@ -420,29 +461,32 @@ impl AppState {
         };
         // A second window on the same database writes the same file. Hold the folder
         // while reading and replacing it, so neither window works from a stale copy.
-        let _lock = path.parent().and_then(|dir| fs::File::open(dir).ok()).filter(|dir| {
-            (0..50).any(|_| {
-                dir.try_lock().is_ok() || {
+        // Where a folder can't be opened or locked at all, there is nothing to wait for.
+        let lock = path.parent().and_then(|dir| fs::File::open(dir).ok());
+        if let Some(dir) = &lock {
+            let held = (0..100).any(|_| match dir.try_lock() {
+                Err(fs::TryLockError::WouldBlock) => {
                     std::thread::sleep(std::time::Duration::from_millis(2));
                     false
                 }
-            })
-        });
-        let quick_add = match fs::read(&path).map(|b| serde_json::from_slice::<LocalFile>(&b)) {
-            Ok(Ok(disk)) => self.merge_recovery_file(disk),
-            Ok(Err(e)) => {
-                // Whatever is in the file now, it isn't ours to replace.
-                eprintln!("[blood-notes] couldn't read recovery drafts: {e}");
-                self.recovery.unreadable = true;
+                _ => true,
+            });
+            if !held {
+                // Another window is still writing. Writing now could replace its changes.
+                eprintln!("[blood-notes] couldn't save recovery drafts: the file is in use");
+                self.recovery.write_failed = true;
                 return;
             }
+        }
+        let quick_add = match fs::read(&path).map(|b| serde_json::from_slice::<LocalFile>(&b)) {
+            Ok(Ok(disk)) => self.merge_recovery_file(disk),
             // Nothing to learn from a missing file. Write what this window has.
-            Err(e) => {
-                if e.kind() == io::ErrorKind::NotFound {
-                    self.recovery.last_written = LocalFile::default();
-                }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                self.recovery.last_written = LocalFile::default();
                 self.local_quick_add()
             }
+            Ok(Err(e)) => return self.leave_draft_file(&e),
+            Err(e) => return self.leave_draft_file(&e),
         };
         self.recovery.own_quick_add = self.local_quick_add();
         if self.recovery.window.is_empty() {
@@ -465,6 +509,23 @@ impl AppState {
                 unsaved.insert(self.recovery.window.clone(), mine);
             }
         }
+        if !unsaved.contains_key(&self.recovery.window) {
+            if self.recovery.alive.take().is_some()
+                && let Some(lock) = window_lock(&path, &self.recovery.window)
+            {
+                let _ = fs::remove_file(lock);
+            }
+        } else if self.recovery.alive.is_none()
+            && let Some(lock) = window_lock(&path, &self.recovery.window)
+        {
+            self.recovery.alive = fs::OpenOptions::new()
+                .create(true)
+                .truncate(false)
+                .write(true)
+                .open(lock)
+                .ok()
+                .inspect(|file| drop(file.try_lock()));
+        }
         let data = LocalFile {
             drafts: self.recovery.drafts.clone(),
             quick_add,
@@ -485,6 +546,12 @@ impl AppState {
                 self.recovery.write_failed = true;
             }
         }
+    }
+
+    /// Whatever is in the file now, it isn't ours to replace.
+    fn leave_draft_file(&mut self, error: &dyn std::fmt::Display) {
+        eprintln!("[blood-notes] couldn't read recovery drafts: {error}");
+        self.recovery.unreadable = true;
     }
 
     /// Take in what another window saved since this one last looked, and return the
@@ -530,7 +597,10 @@ impl AppState {
                 }
                 continue;
             }
-            if they_changed
+            // This window's text grew from what it held at its last checkpoint. The open
+            // list's field never takes in the file's version, so that is not always what
+            // the file last held.
+            if theirs.as_ref() != self.recovery.own_quick_add.get(&id)
                 && let Some(text) = theirs
                 && Some(&text) != ours
             {
