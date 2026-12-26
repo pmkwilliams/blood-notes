@@ -366,12 +366,13 @@ impl AppState {
     /// they become reviewable drafts, with no automatic writes to the original.
     pub(crate) fn checkpoint_drafts(&mut self) {
         self.quick_add_deadline = None;
-        let Some(path) = self.recovery.path.as_ref() else {
-            return;
-        };
         if self.recovery.unreadable {
             return;
         }
+        self.adopt_foreign_drafts();
+        let Some(path) = self.recovery.path.as_ref() else {
+            return;
+        };
         let mut data = LocalFile {
             drafts: self.recovery.drafts.clone(),
             quick_add: self.quick_add_drafts.clone(),
@@ -405,6 +406,38 @@ impl AppState {
             Err(e) => {
                 eprintln!("[blood-notes] couldn't save recovery drafts: {e}");
                 self.recovery.write_failed = true;
+            }
+        }
+    }
+
+    /// A second window on the same database writes the same file. Take in what it added
+    /// since this one last wrote, so replacing the file doesn't drop its drafts.
+    fn adopt_foreign_drafts(&mut self) {
+        let Some(path) = self.recovery.path.as_ref() else {
+            return;
+        };
+        let Ok(bytes) = fs::read(path) else {
+            return;
+        };
+        let Ok(disk) = serde_json::from_slice::<LocalFile>(&bytes) else {
+            return;
+        };
+        let known = std::mem::replace(&mut self.recovery.last_written, disk);
+        if known == self.recovery.last_written {
+            return;
+        }
+        for draft in &self.recovery.last_written.drafts {
+            if !known.drafts.contains(draft) && !self.recovery.drafts.contains(draft) {
+                self.recovery.drafts.push(draft.clone());
+            }
+        }
+        let open = self.active_note.as_ref().map(|n| n.id.as_str());
+        for (id, text) in &self.recovery.last_written.quick_add {
+            if !known.quick_add.contains_key(id)
+                && !self.quick_add_drafts.contains_key(id)
+                && open != Some(id.as_str())
+            {
+                self.quick_add_drafts.insert(id.clone(), text.clone());
             }
         }
     }

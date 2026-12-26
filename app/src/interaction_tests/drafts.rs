@@ -577,3 +577,36 @@ fn deleting_one_of_two_identical_paragraphs_never_combines_with_a_remote_delete(
     assert_eq!(blocks(&rt)[1].id, twins[1]);
     assert_eq!(rt.state.recovery.drafts.len(), 1);
 }
+
+#[test]
+fn a_second_window_does_not_overwrite_the_first_windows_drafts() {
+    let path = recovery_path("two-windows");
+    let (mut first, _) = failing_note(&["First"]);
+    let (mut second, _) = failing_list(&["Milk"]);
+    first.update(|s, _| s.attach_recovery(path.clone()));
+    second.update(|s, _| s.attach_recovery(path.clone()));
+
+    // The first window sets a conflicting edit aside.
+    focus_doc(&mut first, 5);
+    type_text(&mut first, "!");
+    remote_text(&first, 0, "Other");
+    first.update(|s, _| s.flush_pending_edits());
+    assert_eq!(first.state.recovery.drafts.len(), 1);
+    let kept = first.state.recovery.drafts[0].markdown();
+
+    // The second window, which never saw that draft, saves an unfinished item.
+    click(&mut second, "quick-add-input");
+    type_text(&mut second, "Bread");
+    second.update(|s, _| s.checkpoint_drafts());
+    let seen: Vec<_> = second.state.recovery.drafts.iter().map(|d| d.markdown()).collect();
+    assert_eq!(seen, [kept.clone()]);
+
+    // Both are in the file the next launch reads.
+    let file: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
+    assert_eq!(file["drafts"].as_array().unwrap().len(), 1, "{file}");
+    assert_eq!(file["drafts"][0]["blocks"][0]["content"], "First!");
+    let items: Vec<_> = file["quick_add"].as_object().unwrap().values().collect();
+    assert_eq!(items, ["Bread"]);
+    let _ = std::fs::remove_file(path);
+}
