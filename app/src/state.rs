@@ -4082,7 +4082,10 @@ impl AppState {
         };
         // Copying is the way out when saving fails, so it must have what only the screen has.
         let markdown = if note.kind == "note" {
-            crate::doc::blocks_to_markdown(&crate::doc::blocks_for_save(&self.doc_edit, &note.blocks))
+            crate::doc::note_markdown(
+                &crate::doc::doc_edit_title(&self.doc_edit),
+                &crate::doc::blocks_for_save(&self.doc_edit, &note.blocks),
+            )
         } else if self.detached_deleted_note || self.has_unsaved_edits() {
             render_note_markdown(note)
         } else {

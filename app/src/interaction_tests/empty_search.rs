@@ -86,3 +86,21 @@ fn empty_search_rechecks_for_arrivals_and_keeps_the_query_when_creation_fails() 
     settle(&mut rt);
     assert!(rt.find("search-create").is_none());
 }
+
+#[test]
+fn a_note_created_from_a_search_keeps_the_query_as_typed() {
+    let mut rt = real_app("note-arch", DESKTOP);
+    let cmd = Mods {
+        cmd: true,
+        ..Mods::NONE
+    };
+    command(&mut rt, 'k', false);
+    type_text(&mut rt, "*zebra* notes_");
+    press_mods(&mut rt, Key::Enter, cmd);
+    assert_eq!(doc_lines(&rt), ["*zebra* notes_", ""]);
+    assert!(rt.state.doc_edit.marks().is_empty());
+    type_text(&mut rt, "Stripes");
+    rt.update(|s, _| s.flush_pending_edits());
+    assert_eq!(contents(&rt), ["*zebra* notes_", "Stripes"]);
+    assert_eq!(rt.state.active_note.as_ref().unwrap().title, "*zebra* notes_");
+}

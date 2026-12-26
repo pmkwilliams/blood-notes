@@ -124,6 +124,19 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
         }
     }
 
+    // A headline with no formatting is stored exactly as typed, which is also what
+    // v0.1.14 wrote and what it needs to recognize the headline as the title. Its
+    // punctuation is text, not Markdown.
+    let literal_title = note
+        .blocks
+        .iter()
+        .find(|b| b.block_type != "divider" && !b.content.trim().is_empty())
+        .filter(|b| {
+            let title = note.title.trim();
+            !title.is_empty() && b.content.split('\n').next().is_some_and(|l| l.trim() == title)
+        })
+        .map(|b| b.id.as_str());
+
     for b in &note.blocks {
         match b.block_type.as_str() {
             "divider" => {
@@ -161,7 +174,11 @@ pub fn note_to_doc_edit(note: &NoteDetail) -> TextEdit {
                     _ => Block::Paragraph,
                 };
                 for (line, sub) in b.content.split('\n').enumerate() {
-                    let (mut plain, mut m) = parse_inline_marks(sub);
+                    let (mut plain, mut m) = if line == 0 && literal_title == Some(b.id.as_str()) {
+                        (sub.to_string(), Vec::new())
+                    } else {
+                        parse_inline_marks(sub)
+                    };
                     if line > 0 {
                         soft_breaks.push(lines.len() as u32);
                     } else if kind == "todo" {
@@ -244,10 +261,33 @@ pub fn task_marker(line: &str) -> Option<bool> {
 /// Converts the rich document back into Blood rows. Soft breaks stay inside their
 /// original block, and contiguous code lines share one verbatim code block.
 pub fn doc_edit_to_blocks(edit: &TextEdit) -> Vec<NewBlockInput> {
+    edit_to_blocks(edit, true)
+}
+
+/// `stored` is false for Markdown that leaves the app, where every line is escaped.
+fn edit_to_blocks(edit: &TextEdit, stored: bool) -> Vec<NewBlockInput> {
     let paragraphs = edit.paragraphs();
     let marks = edit.marks();
     let mut out: Vec<NewBlockInput> = Vec::new();
     let mut i = 0;
+    // The line `doc_edit_title` takes the title from.
+    let title_line = paragraphs.iter().position(|p| {
+        p.block != Block::Rule
+            && !doc_title_text(&edit.text[p.range.clone()], p.block, p.soft_break).is_empty()
+    });
+    // An unformatted headline is saved as typed, so it always equals the title. See
+    // `note_to_doc_edit`. Escaping it would make v0.1.14 add a second headline.
+    let inline = |index: usize, start: usize, end: usize| {
+        let formatted = marks.iter().any(|m| {
+            m.start.max(start) < m.end.min(end)
+                && matches!(m.mark, Mark::Bold | Mark::Italic | Mark::Strike | Mark::Code)
+        });
+        if stored && title_line == Some(index) && !paragraphs[index].soft_break && !formatted {
+            edit.text[start..end].to_string()
+        } else {
+            serialize_inline_marks(&edit.text, start, end, marks)
+        }
+    };
 
     while i < paragraphs.len() {
         let p = &paragraphs[i];
@@ -282,11 +322,11 @@ pub fn doc_edit_to_blocks(edit: &TextEdit) -> Vec<NewBlockInput> {
                     2 => "h2",
                     _ => "h3",
                 };
-                let content = serialize_inline_marks(&edit.text, p.range.start, p.range.end, marks);
+                let content = inline(i, p.range.start, p.range.end);
                 out.push(NewBlockInput::typed(bt, content));
             }
             Block::Quote => {
-                let content = serialize_inline_marks(&edit.text, p.range.start, p.range.end, marks);
+                let content = inline(i, p.range.start, p.range.end);
                 out.push(NewBlockInput::typed("quote", content));
             }
             Block::Bullet(lvl) => {
@@ -296,14 +336,14 @@ pub fn doc_edit_to_blocks(edit: &TextEdit) -> Vec<NewBlockInput> {
                 let start = p.range.start + if task.is_some() { 4 } else { 0 };
                 out.push(NewBlockInput {
                     block_type: if task.is_some() { "todo" } else { "bullet" }.into(),
-                    content: serialize_inline_marks(&edit.text, start, p.range.end, marks),
+                    content: inline(i, start, p.range.end),
                     checked: task.unwrap_or(false),
                     indent: lvl as i64,
                     props_json: String::new(),
                 });
             }
             Block::Numbered(lvl) => {
-                let content = serialize_inline_marks(&edit.text, p.range.start, p.range.end, marks);
+                let content = inline(i, p.range.start, p.range.end);
                 out.push(NewBlockInput {
                     block_type: "numbered".to_string(),
                     content,
@@ -313,7 +353,7 @@ pub fn doc_edit_to_blocks(edit: &TextEdit) -> Vec<NewBlockInput> {
                 });
             }
             Block::Paragraph => {
-                let content = serialize_inline_marks(&edit.text, p.range.start, p.range.end, marks);
+                let content = inline(i, p.range.start, p.range.end);
                 out.push(NewBlockInput::paragraph(content));
             }
         }
@@ -359,6 +399,24 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem]) -> Vec<NewBlockInp
             let lo = owner[..slot].iter().rev().flatten().next().map_or(0, |r| r + 1);
             let hi = owner[slot + 1..].iter().flatten().next().copied().unwrap_or(runs.len());
             owner[slot] = (lo..hi).find(|&r| edge(&saved[r], &blocks[code[slot]].content));
+        }
+        // Rewritten from end to end, a run is still the one saved in that place when the
+        // runs and blocks left between two settled neighbors pair off one to one.
+        let mut slot = 0;
+        while slot < code.len() {
+            if owner[slot].is_some() {
+                slot += 1;
+                continue;
+            }
+            let lo = owner[..slot].iter().rev().flatten().next().map_or(0, |r| r + 1);
+            let open = owner[slot..].iter().take_while(|o| o.is_none()).count();
+            let hi = owner[slot + open..].iter().flatten().next().copied().unwrap_or(runs.len());
+            if hi.saturating_sub(lo) == open {
+                for (n, o) in owner[slot..slot + open].iter_mut().enumerate() {
+                    *o = Some(lo + n);
+                }
+            }
+            slot += open;
         }
         let mut owner = owner.into_iter();
         let mut expanded = Vec::with_capacity(blocks.len());
@@ -423,6 +481,8 @@ fn split_code_run(run: &[BlockItem], content: &str) -> Vec<NewBlockInput> {
         .take_while(|(a, b)| a == b)
         .count();
     let tail = old.len() - suffix;
+    // Lines changed in place leave every boundary where it was.
+    let in_place = old.len() == new.len();
     let mut out = Vec::with_capacity(run.len());
     let (mut end, mut from) = (0, 0);
     let mut group: Option<&BlockItem> = None;
@@ -431,7 +491,7 @@ fn split_code_run(run: &[BlockItem], content: &str) -> Vec<NewBlockInput> {
         let lead = *group.get_or_insert(block);
         let to = if i + 1 == run.len() {
             new.len()
-        } else if end <= prefix {
+        } else if in_place || end <= prefix {
             end
         } else if end >= tail {
             end + new.len() - old.len()
@@ -457,21 +517,22 @@ pub fn doc_edit_title(edit: &TextEdit) -> String {
         if p.block == Block::Rule {
             continue;
         }
-        let line = &edit.text[p.range];
-        let line = if !p.soft_break
-            && matches!(p.block, Block::Bullet(_))
-            && task_marker(line).is_some()
-        {
-            &line[4..]
-        } else {
-            line
-        }
-        .trim();
+        let line = doc_title_text(&edit.text[p.range.clone()], p.block, p.soft_break);
         if !line.is_empty() {
             return line.to_string();
         }
     }
     String::new()
+}
+
+/// A line's text as a title: without a task marker or surrounding space.
+fn doc_title_text(line: &str, block: Block, soft_break: bool) -> &str {
+    if !soft_break && matches!(block, Block::Bullet(_)) && task_marker(line).is_some() {
+        &line[4..]
+    } else {
+        line
+    }
+    .trim()
 }
 
 /// Derives the note's sidebar preview from the first non-empty line after the title line.
@@ -497,7 +558,35 @@ pub fn doc_edit_preview(edit: &TextEdit) -> String {
 /// Exports the current rich document cleanly to Markdown (used for Copy Markdown when unsaved
 /// or detached).
 pub fn doc_edit_to_markdown(edit: &TextEdit) -> String {
-    blocks_to_markdown(&doc_edit_to_blocks(edit))
+    blocks_to_markdown(&edit_to_blocks(edit, false))
+}
+
+/// Markdown for outside the app from stored blocks. A plain headline is stored as typed
+/// (see `note_to_doc_edit`), so its punctuation is escaped here.
+pub fn note_markdown(title: &str, blocks: &[NewBlockInput]) -> String {
+    let mut blocks = blocks.to_vec();
+    let title = title.trim();
+    if let Some(first) = blocks
+        .iter_mut()
+        .find(|b| b.block_type != "divider" && !b.content.trim().is_empty())
+        && first.block_type != "code"
+        && !title.is_empty()
+    {
+        let (line, rest) = match first.content.split_once('\n') {
+            Some((line, rest)) => (line, Some(rest)),
+            None => (first.content.as_str(), None),
+        };
+        if line.trim() == title && line.contains(inline_syntax) && parse_inline_marks(line).0 != line {
+            let mut escaped = String::with_capacity(first.content.len() + 4);
+            push_literal(&mut escaped, line, false);
+            if let Some(rest) = rest {
+                escaped.push('\n');
+                escaped.push_str(rest);
+            }
+            first.content = escaped;
+        }
+    }
+    blocks_to_markdown(&blocks)
 }
 
 pub fn blocks_to_markdown(blocks: &[NewBlockInput]) -> String {
@@ -661,6 +750,19 @@ pub fn sync_doc_to_core(
         let below = base_blocks[prefix + before.len()..].iter().take_while(|b| alike(b, last));
         plan.guards.extend(above.chain(below).map(|b| BlockGuard::Unchanged(b.clone())));
     }
+    // The same holds inside the range: a paragraph that stays in place there may be the
+    // twin of one this edit replaces or deletes.
+    let stays = |index: usize, old: &BlockItem| after.get(index).is_some_and(|want| same(old, want));
+    let twins: Vec<BlockGuard> = before
+        .iter()
+        .enumerate()
+        .filter(|&(index, old)| {
+            stays(index, old)
+                && before.iter().enumerate().any(|(i, other)| !stays(i, other) && alike(other, old))
+        })
+        .map(|(_, old)| BlockGuard::Unchanged(old.clone()))
+        .collect();
+    plan.guards.extend(twins);
 
     let insert_at = prefix + before.len();
     let next = base_blocks.get(insert_at).map(|b| b.position.as_str());
@@ -1448,11 +1550,13 @@ mod tests {
         let mut edit = empty_doc_edit();
         edit.insert("2*3*4 and **raw**\n_é_ `a_b` ~~gone~~ #blood_tag_v2");
         let blocks = doc_edit_to_blocks(&edit);
-        assert_eq!(blocks[0].content, r"2\*3\*4 and \*\*raw\*\*");
+        // The headline is stored as typed, equal to the title. See `note_to_doc_edit`.
+        assert_eq!(blocks[0].content, "2*3*4 and **raw**");
+        assert_eq!(blocks[0].content, doc_edit_title(&edit));
         assert_eq!(blocks[1].content, r"\_é\_ \`a_b\` \~\~gone\~\~ #blood_tag_v2");
         assert_eq!(
             doc_edit_to_markdown(&edit),
-            format!("# {}\n{}", blocks[0].content, blocks[1].content)
+            format!("# {}\n{}", r"2\*3\*4 and \*\*raw\*\*", blocks[1].content)
         );
         let reopened = pending_doc_to_edit(&doc_edit_title(&edit), &blocks);
         assert_eq!(reopened.text, edit.text);

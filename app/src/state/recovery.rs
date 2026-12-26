@@ -17,8 +17,11 @@ impl Draft {
     pub fn markdown(&self) -> String {
         // A rich note already includes its headline in the stored blocks. Use
         // them directly so separate code fences and their languages stay intact.
+        if self.kind == "note" {
+            return crate::doc::note_markdown(&self.title, &self.blocks);
+        }
         let body = crate::doc::blocks_to_markdown(&self.blocks);
-        if self.kind == "note" || self.title.trim().is_empty() {
+        if self.title.trim().is_empty() {
             body
         } else {
             format!("# {}\n\n{body}", self.title)
@@ -36,6 +39,9 @@ struct LocalFile {
 pub(crate) struct Recovery {
     path: Option<PathBuf>,
     last_written: LocalFile,
+    /// The unfinished list items this window held at its last checkpoint. A difference
+    /// from them is this window's own change. The file can also hold another window's.
+    own_quick_add: HashMap<String, String>,
     pub drafts: Vec<Draft>,
     pub review: Option<usize>,
     pub confirm_discard: bool,
@@ -164,6 +170,7 @@ impl AppState {
             self.quick_add_edit.set_caret(end);
         }
         self.recovery.drafts = data.drafts.clone();
+        self.recovery.own_quick_add = self.local_quick_add();
         self.recovery.last_written = data;
         if !self.quick_add_drafts.is_empty() {
             self.refresh_lists();
@@ -362,6 +369,21 @@ impl AppState {
         }
     }
 
+    /// Unfinished list items as this window has them, the open list's field included.
+    fn local_quick_add(&self) -> HashMap<String, String> {
+        let mut items = self.quick_add_drafts.clone();
+        if let Some(note) = &self.active_note
+            && note.kind == "list"
+        {
+            if self.quick_add_edit.text.trim().is_empty() {
+                items.remove(&note.id);
+            } else {
+                items.insert(note.id.clone(), self.quick_add_edit.text.clone());
+            }
+        }
+        items
+    }
+
     /// Failed saves go into the emergency file until Retry succeeds. On relaunch,
     /// they become reviewable drafts, with no automatic writes to the original.
     pub(crate) fn checkpoint_drafts(&mut self) {
@@ -369,24 +391,40 @@ impl AppState {
         if self.recovery.unreadable {
             return;
         }
-        self.adopt_foreign_drafts();
-        let Some(path) = self.recovery.path.as_ref() else {
+        let Some(path) = self.recovery.path.clone() else {
             return;
         };
+        // A second window on the same database writes the same file. Hold the folder
+        // while reading and replacing it, so neither window works from a stale copy.
+        let _lock = path.parent().and_then(|dir| fs::File::open(dir).ok()).filter(|dir| {
+            (0..50).any(|_| {
+                dir.try_lock().is_ok() || {
+                    std::thread::sleep(std::time::Duration::from_millis(2));
+                    false
+                }
+            })
+        });
+        let quick_add = match fs::read(&path).map(|b| serde_json::from_slice::<LocalFile>(&b)) {
+            Ok(Ok(disk)) => self.merge_recovery_file(disk),
+            Ok(Err(e)) => {
+                // Whatever is in the file now, it isn't ours to replace.
+                eprintln!("[blood-notes] couldn't read recovery drafts: {e}");
+                self.recovery.unreadable = true;
+                return;
+            }
+            // Nothing to learn from a missing file. Write what this window has.
+            Err(e) => {
+                if e.kind() == io::ErrorKind::NotFound {
+                    self.recovery.last_written = LocalFile::default();
+                }
+                self.local_quick_add()
+            }
+        };
+        self.recovery.own_quick_add = self.local_quick_add();
         let mut data = LocalFile {
             drafts: self.recovery.drafts.clone(),
-            quick_add: self.quick_add_drafts.clone(),
+            quick_add,
         };
-        if let Some(note) = &self.active_note
-            && note.kind == "list"
-        {
-            if self.quick_add_edit.text.trim().is_empty() {
-                data.quick_add.remove(&note.id);
-            } else {
-                data.quick_add
-                    .insert(note.id.clone(), self.quick_add_edit.text.clone());
-            }
-        }
         if self.save_error.is_some() || self.detached_deleted_note {
             for draft in self.pending_drafts() {
                 if !data.drafts.contains(&draft) {
@@ -398,7 +436,7 @@ impl AppState {
             self.recovery.write_failed = false;
             return;
         }
-        match replace_file(path, &data) {
+        match replace_file(&path, &data) {
             Ok(()) => {
                 self.recovery.last_written = data;
                 self.recovery.write_failed = false;
@@ -410,36 +448,68 @@ impl AppState {
         }
     }
 
-    /// A second window on the same database writes the same file. Take in what it added
-    /// since this one last wrote, so replacing the file doesn't drop its drafts.
-    fn adopt_foreign_drafts(&mut self) {
-        let Some(path) = self.recovery.path.as_ref() else {
-            return;
-        };
-        let Ok(bytes) = fs::read(path) else {
-            return;
-        };
-        let Ok(disk) = serde_json::from_slice::<LocalFile>(&bytes) else {
-            return;
-        };
+    /// Take in what another window saved since this one last looked, and return the
+    /// unfinished list items to write. Nothing another window saved is dropped unless
+    /// this window changed the same thing, and then the other version goes to Review.
+    fn merge_recovery_file(&mut self, disk: LocalFile) -> HashMap<String, String> {
         let known = std::mem::replace(&mut self.recovery.last_written, disk);
-        if known == self.recovery.last_written {
-            return;
-        }
-        for draft in &self.recovery.last_written.drafts {
-            if !known.drafts.contains(draft) && !self.recovery.drafts.contains(draft) {
-                self.recovery.drafts.push(draft.clone());
+        let disk = &self.recovery.last_written;
+        let adopted: Vec<Draft> = disk
+            .drafts
+            .iter()
+            .filter(|d| !known.drafts.contains(d) && !self.recovery.drafts.contains(d))
+            .cloned()
+            .collect();
+        self.recovery.drafts.extend(adopted);
+
+        let mine = self.local_quick_add();
+        let open = self
+            .active_note
+            .as_ref()
+            .filter(|n| n.kind == "list")
+            .map(|n| n.id.clone());
+        let mut merged = disk.quick_add.clone();
+        let ids: BTreeSet<String> = mine
+            .keys()
+            .chain(self.recovery.own_quick_add.keys())
+            .chain(disk.quick_add.keys())
+            .chain(known.quick_add.keys())
+            .cloned()
+            .collect();
+        let mut superseded = Vec::new();
+        for id in ids {
+            let ours = mine.get(&id);
+            let theirs = merged.get(&id).cloned();
+            let they_changed = theirs.as_ref() != known.quick_add.get(&id);
+            if ours == self.recovery.own_quick_add.get(&id) {
+                // Untouched here, so the file's version stands.
+                if they_changed && open.as_ref() != Some(&id) {
+                    match theirs {
+                        Some(text) => self.quick_add_drafts.insert(id, text),
+                        None => self.quick_add_drafts.remove(&id),
+                    };
+                }
+                continue;
             }
-        }
-        let open = self.active_note.as_ref().map(|n| n.id.as_str());
-        for (id, text) in &self.recovery.last_written.quick_add {
-            if !known.quick_add.contains_key(id)
-                && !self.quick_add_drafts.contains_key(id)
-                && open != Some(id.as_str())
+            if they_changed
+                && let Some(text) = theirs
+                && Some(&text) != ours
             {
-                self.quick_add_drafts.insert(id.clone(), text.clone());
+                superseded.push((id.clone(), text));
             }
+            match ours {
+                Some(text) => merged.insert(id, text.clone()),
+                None => merged.remove(&id),
+            };
         }
+        for (id, text) in superseded {
+            let title = self
+                .core
+                .get_note(&id)
+                .map_or_else(|_| "Recovered items".to_string(), |n| n.title);
+            self.keep_items(&id, title, &text);
+        }
+        merged
     }
 
     pub(crate) fn review_draft(&mut self, index: usize, tx: &mut Tx) {
@@ -569,10 +639,10 @@ impl AppState {
                 };
                 let mut md = if note.kind == "note" {
                     let edit = crate::doc::note_to_doc_edit(&note);
-                    crate::doc::blocks_to_markdown(&crate::doc::blocks_for_save(
-                        &edit,
-                        &note.blocks,
-                    ))
+                    crate::doc::note_markdown(
+                        &note.title,
+                        &crate::doc::blocks_for_save(&edit, &note.blocks),
+                    )
                 } else {
                     render_note_markdown(&note)
                 };

@@ -610,3 +610,210 @@ fn a_second_window_does_not_overwrite_the_first_windows_drafts() {
     assert_eq!(items, ["Bread"]);
     let _ = std::fs::remove_file(path);
 }
+
+#[test]
+fn a_kept_twin_inside_a_larger_edit_never_combines_with_a_remote_delete() {
+    let mut rt = doc_note(&[
+        ("h1", "Packing"),
+        ("paragraph", "Shirt"),
+        ("paragraph", "Socks"),
+        ("paragraph", "Socks"),
+        ("paragraph", "Hat"),
+    ]);
+    let twins: Vec<_> = blocks(&rt)[2..4].iter().map(|b| b.id.clone()).collect();
+    // This device rewrites the lines around the pair and one of the pair, and drops the last.
+    for (line, text) in [(4, None), (3, Some("Scarf")), (1, Some("Coat"))] {
+        let range = rt.state.doc_edit.line_range(line);
+        rt.update(|s, tx| {
+            match text {
+                Some(text) => {
+                    s.doc_edit.set_selection(range.start, range.end);
+                    s.doc_edit.insert(text);
+                }
+                None => {
+                    s.doc_edit.set_selection(range.start - 1, range.end);
+                    s.doc_edit.insert("");
+                }
+            }
+            s.on_doc_changed(tx);
+        });
+    }
+    assert_eq!(doc_lines(&rt), ["Packing", "Coat", "Socks", "Scarf"]);
+    // Another device removes the one this device kept before the save lands.
+    rt.state.core.delete_block(&twins[0]).unwrap();
+    rt.update(|s, _| s.flush_pending_edits());
+    let left: Vec<_> = blocks(&rt).iter().map(|b| b.content.clone()).collect();
+    assert!(left.contains(&"Socks".to_string()), "one line has to survive: {left:?}");
+    assert_eq!(rt.state.recovery.drafts.len(), 1);
+}
+
+#[test]
+fn rewriting_a_line_in_each_adjacent_code_block_keeps_both_blocks_and_languages() {
+    let mut rt = doc_note(&[
+        ("h1", "Build"),
+        ("code", "let a = 1;"),
+        ("code", "SELECT 1;"),
+        ("paragraph", "End"),
+    ]);
+    for (index, lang) in [(1, "rust"), (2, "sql")] {
+        let mut code = crate::bridge::block_to_upsert_params(&blocks(&rt)[index]);
+        code.props_json = Some(format!(r#"{{"lang":"{lang}"}}"#));
+        rt.state.core.upsert_block(&code).unwrap();
+    }
+    rt.update(|s, _| s.reload_active_note_preserve_edits());
+    let ids: Vec<_> = blocks(&rt).iter().map(|b| b.id.clone()).collect();
+    // Both lines change before the save, so neither block keeps a line it was saved with.
+    for (line, text) in [(2, "SELECT 2;"), (1, "let b = 2;")] {
+        let range = rt.state.doc_edit.line_range(line);
+        rt.update(|s, tx| {
+            s.doc_edit.set_selection(range.start, range.end);
+            s.doc_edit.insert(text);
+            s.on_doc_changed(tx);
+        });
+    }
+    rt.update(|s, _| s.flush_pending_edits());
+    let saved = blocks(&rt);
+    assert_eq!(saved.iter().map(|b| b.id.clone()).collect::<Vec<_>>(), ids);
+    assert_eq!(saved[1].content, "let b = 2;");
+    assert!(saved[1].props_json.contains("rust"), "{}", saved[1].props_json);
+    assert_eq!(saved[2].content, "SELECT 2;");
+    assert!(saved[2].props_json.contains("sql"), "{}", saved[2].props_json);
+    assert!(rt.state.recovery.drafts.is_empty());
+}
+
+fn saved_quick_add(path: &std::path::Path) -> Vec<String> {
+    let Ok(bytes) = std::fs::read(path) else {
+        return Vec::new();
+    };
+    let file: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let mut items: Vec<String> = file["quick_add"]
+        .as_object()
+        .unwrap()
+        .values()
+        .map(|v| v.as_str().unwrap().to_string())
+        .collect();
+    items.sort();
+    items
+}
+
+#[test]
+fn a_window_that_typed_nothing_keeps_another_windows_unfinished_item() {
+    let path = recovery_path("quiet-window");
+    let mut first = demo("list-market", DESKTOP);
+    let mut second = demo("list-market", DESKTOP);
+    first.update(|s, _| s.attach_recovery(path.clone()));
+    second.update(|s, _| s.attach_recovery(path.clone()));
+
+    click(&mut first, "quick-add-input");
+    type_text(&mut first, "Buy medicine");
+    first.update(|s, _| s.checkpoint_drafts());
+    assert_eq!(saved_quick_add(&path), ["Buy medicine"]);
+
+    // The second window has the same list open with an empty field, and quits.
+    second.update(|s, tx| {
+        assert!(s.can_end_session(tx));
+        s.finish_session();
+    });
+    assert_eq!(saved_quick_add(&path), ["Buy medicine"]);
+    assert_eq!(second.state.quick_add_edit.text, "");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_window_on_another_note_keeps_a_newer_unfinished_item() {
+    let path = recovery_path("stale-window");
+    let mut seed = demo("list-market", DESKTOP);
+    seed.update(|s, _| s.attach_recovery(path.clone()));
+    click(&mut seed, "quick-add-input");
+    type_text(&mut seed, "Rice");
+    seed.update(|s, _| s.select_note("list-release"));
+    settle(&mut seed);
+    click(&mut seed, "quick-add-input");
+    type_text(&mut seed, "Tag");
+    seed.update(|s, _| s.checkpoint_drafts());
+    assert_eq!(saved_quick_add(&path), ["Rice", "Tag"]);
+
+    let mut elsewhere = demo("note-arch", DESKTOP);
+    let mut list = demo("list-market", DESKTOP);
+    elsewhere.update(|s, _| s.attach_recovery(path.clone()));
+    list.update(|s, _| s.attach_recovery(path.clone()));
+    assert_eq!(list.state.quick_add_edit.text, "Rice");
+    click(&mut list, "quick-add-input");
+    list.update(|s, _| s.quick_add_edit.set_caret(4));
+    type_text(&mut list, " and beans");
+    list.update(|s, _| s.checkpoint_drafts());
+
+    // The other window loaded "Rice" at launch and never touched it.
+    elsewhere.update(|s, tx| s.save_before_leaving(tx));
+    assert_eq!(saved_quick_add(&path), ["Rice and beans", "Tag"]);
+    assert_eq!(
+        elsewhere.state.quick_add_drafts.get("list-market").map(String::as_str),
+        Some("Rice and beans")
+    );
+
+    // Once the item is added there, it is gone here too.
+    press(&mut list, Key::Enter);
+    list.update(|s, _| s.checkpoint_drafts());
+    elsewhere.update(|s, _| s.checkpoint_drafts());
+    assert_eq!(saved_quick_add(&path), ["Tag"]);
+    assert!(!elsewhere.state.quick_add_drafts.contains_key("list-market"));
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn two_windows_typing_different_items_into_one_list_keep_both() {
+    let path = recovery_path("both-typed");
+    let mut first = demo("list-market", DESKTOP);
+    let mut second = demo("list-market", DESKTOP);
+    first.update(|s, _| s.attach_recovery(path.clone()));
+    second.update(|s, _| s.attach_recovery(path.clone()));
+    click(&mut first, "quick-add-input");
+    type_text(&mut first, "Milk");
+    first.update(|s, _| s.checkpoint_drafts());
+    click(&mut second, "quick-add-input");
+    type_text(&mut second, "Eggs");
+    second.update(|s, _| s.checkpoint_drafts());
+
+    assert_eq!(saved_quick_add(&path), ["Eggs"]);
+    assert_eq!(second.state.quick_add_edit.text, "Eggs");
+    let kept: Vec<_> = second.state.recovery.drafts.iter().map(|d| d.markdown()).collect();
+    assert_eq!(kept.len(), 1, "{kept:?}");
+    assert!(kept[0].contains("Milk"), "{kept:?}");
+    let _ = std::fs::remove_file(path);
+}
+
+#[test]
+fn a_headline_with_literal_markdown_characters_is_stored_as_typed() {
+    let mut rt = doc_note(&[("h1", "Plan"), ("paragraph", "Body")]);
+    let range = rt.state.doc_edit.line_range(0);
+    rt.update(|s, tx| {
+        s.doc_edit.set_selection(range.start, range.end);
+        s.doc_edit.insert("*word* and ~/config");
+        s.on_doc_changed(tx);
+        s.flush_pending_edits();
+    });
+    let note = rt.state.active_note.clone().unwrap();
+    // v0.1.14 on another device takes the first block for the title only when the two
+    // are equal. Otherwise it adds a second headline and saves it.
+    assert_eq!(note.title, "*word* and ~/config");
+    assert_eq!(note.blocks[0].content, note.title);
+    let reopened = crate::doc::note_to_doc_edit(&note);
+    assert_eq!(reopened.text, "*word* and ~/config\nBody");
+    assert!(reopened.marks().is_empty(), "{:?}", reopened.marks());
+    // Copied out of the app, the same headline is escaped like any other line.
+    rt.update(|s, tx| s.export_active_markdown(tx));
+    let copied = rt.take_copy_request().unwrap();
+    assert!(copied.contains("# \\*word\\* and ~/config\nBody"));
+
+    // The body still escapes, and an edit there leaves the headline alone.
+    let end = rt.state.doc_edit.text.len();
+    rt.update(|s, tx| {
+        s.doc_edit.set_caret(end);
+        s.doc_edit.insert(" *lit*");
+        s.on_doc_changed(tx);
+        s.flush_pending_edits();
+    });
+    assert_eq!(contents(&rt), ["*word* and ~/config", r"Body \*lit\*"]);
+    assert_eq!(rt.state.active_note.as_ref().unwrap().title, "*word* and ~/config");
+    assert_eq!(doc_lines(&rt), ["*word* and ~/config", "Body *lit*"]);
+}
