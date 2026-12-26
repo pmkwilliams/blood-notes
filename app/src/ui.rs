@@ -92,6 +92,9 @@ pub fn sidebar_toggle_button(s: &AppState, t: Palette) -> El {
 
     let mut btn = el()
         .key("sidebar-toggle")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.5, t.accent_warm_ink)
         .label(label)
         .help(label)
         .expanded(open)
@@ -315,6 +318,10 @@ fn text_button<M>(
     };
     let button = el()
         .key(key.to_string())
+        .label(label.clone())
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.5, t.accent_warm_ink)
         .h(if mobile { TOUCH_TARGET } else { 28.0 })
         .px(if mobile { 8.0 } else { 9.0 })
         .center()
@@ -407,6 +414,9 @@ pub fn chrome_button<M>(
     let button = el()
         .key(key)
         .label(label)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.5, t.accent_warm_ink)
         .size(size, size)
         .center()
         .shrink_by(0.0)
@@ -436,6 +446,7 @@ pub fn chrome_button<M>(
 pub fn sync_dot(s: &AppState, t: Palette) -> El {
     let dot = el().size(6.0, 6.0).shrink_by(0.0).radius(radius::PILL);
     match &s.sync_status {
+        _ if s.save_error.is_some() => dot.fill(t.error_text),
         _ if s.is_temporary_session => dot.border(1.25, t.ink_subtle),
         SyncStatus::Unconfigured => dot.border(1.25, t.ink_subtle),
         SyncStatus::Syncing => dot.fill(t.accent_red).box_shadow(Shadow {
@@ -446,6 +457,7 @@ pub fn sync_dot(s: &AppState, t: Palette) -> El {
             color: t.accent_red_soft,
             inset: false,
         }),
+        SyncStatus::Synced { last_sync_ms: 0, .. } => dot.border(1.25, t.ink_subtle),
         SyncStatus::Synced { .. } => dot.fill(t.accent_warm),
         SyncStatus::Offline { .. } => dot.border(1.25, t.ink_subtle),
         SyncStatus::AuthError => dot.fill(t.error_text),

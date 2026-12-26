@@ -13,6 +13,13 @@ use rune::{
 };
 use std::sync::{Arc, Mutex};
 
+mod doc_commands;
+mod drafts;
+mod find;
+mod history;
+mod list_entry;
+mod navigation;
+
 type Rt = Runtime<AppState>;
 
 const FRAME: f64 = 1.0 / 60.0;
@@ -316,7 +323,7 @@ fn an_empty_palette_query_shows_notes_tags_and_every_command() {
         }
         n
     };
-    assert_eq!(count(&rt), [4, 3, 14]);
+    assert_eq!(count(&rt), [4, 3, 15]);
     let scroll = element(&rt, "palette-scroll").rect;
     // Notes, tags and the first commands fit; the arrow keys scroll to the rest.
     for i in 0..11 {
@@ -1426,7 +1433,7 @@ fn headers_and_titles_line_up() {
 
 #[test]
 fn pairing_uri_stays_masked_and_needs_both_fields() {
-    let mut rt = demo("note-arch", DESKTOP);
+    let mut rt = real_app("note-arch", DESKTOP);
     rt.update(|s, _| {
         s.open_sync_modal();
         s.sync_url_edit = TextEdit::new("https://sync.example.com");
@@ -1442,13 +1449,48 @@ fn pairing_uri_stays_masked_and_needs_both_fields() {
     let leaks = |rt: &Rt| {
         rt.elements()
             .iter()
-            .any(|e| e.text.as_deref().is_some_and(|t| t.contains("secret-token")))
+            .any(|e| e.text.as_deref().is_some_and(|t| {
+                t.contains("secret-token") || t.contains("new-token")
+            }))
     };
     assert!(!leaks(&rt));
+    // A complete draft is still unconfirmed and must not be shared.
+    assert!(element(&rt, "btn-copy-pairing-uri").disabled);
     click(&mut rt, "btn-copy-pairing-uri");
-    assert!(rt.take_copy_request().is_some());
-    click(&mut rt, "btn-reveal-token");
-    assert!(leaks(&rt));
+    assert!(rt.take_copy_request().is_none());
+    assert!(rt.find("btn-reveal-token").is_none());
+    click(&mut rt, "sync-pair-input");
+    rt.paste(LINK);
+    settle(&mut rt);
+    for dismiss in ["Escape", "Close", "Back", "Shortcut"] {
+        match dismiss {
+            "Escape" => press(&mut rt, Key::Escape),
+            "Close" => click(&mut rt, "sync-modal-close"),
+            "Back" => assert!(rt.back_gesture(BackGestureEvent::Committed)),
+            _ => command(&mut rt, ',', false),
+        }
+        assert!(!rt.state.sync_modal_open, "{dismiss}");
+        command(&mut rt, ',', false);
+        assert!(rt.state.sync_modal_open);
+        assert_eq!(rt.state.sync_url_edit.text, "https://sync.example.com");
+        assert_eq!(rt.state.sync_token_edit.text, "secret-token");
+        assert_eq!(rt.state.sync_pair_edit.text, LINK);
+        assert!(!leaks(&rt), "{dismiss}");
+    }
+    click(&mut rt, "btn-sync-discard");
+    assert!(!rt.state.sync_draft_dirty());
+    assert_eq!(rt.state.sync_url_edit.text, rt.state.sync_config.server_url);
+    let saved = rt.state.pairing_uri().expect("saved pair");
+    click(&mut rt, "btn-copy-pairing-uri");
+    assert_eq!(&*rt.take_copy_request().unwrap(), saved);
+    assert!(!leaks(&rt));
+    click(&mut rt, "btn-sync-disconnect");
+    assert!(element(&rt, "pair-confirm-warning").text.unwrap().contains("Local notes"));
+    click(&mut rt, "btn-pair-cancel");
+    assert!(!rt.state.sync_config.server_url.is_empty());
+    click(&mut rt, "btn-sync-disconnect");
+    click(&mut rt, "btn-pair-confirm");
+    assert!(rt.state.core.sync_get_config().unwrap().auth_token.is_empty());
 }
 
 #[test]
@@ -1461,6 +1503,63 @@ fn sync_modal_fits_above_the_keyboard() {
     assert!(dialog[1] >= 0.0 && dialog[1] + dialog[3] <= MOBILE.1 - 420.0, "{dialog:?}");
     let save = element(&rt, "btn-sync-save").rect;
     assert!(save[1] + save[3] <= dialog[1] + dialog[3]);
+
+    // On a narrow phone, validation gets its own full-width line above the actions.
+    let mut rt = real_app_with(AppState::new_empty_for_test(), (320.0, 640.0));
+    rt.update(|s, _| s.open_sync_modal());
+    settle(&mut rt);
+    click(&mut rt, "sync-url-input");
+    rt.paste("ftp://bad");
+    rt.set_keyboard_inset(300.0);
+    finish_animations(&mut rt);
+    press(&mut rt, Key::Enter);
+    let error = element(&rt, "sync-form-error");
+    let save = element(&rt, "btn-sync-save").rect;
+    assert_eq!(error.text.as_deref(), rt.state.sync_form_error.as_deref());
+    assert!(error.rect[2] >= 240.0 && error.rect[3] >= 24.0, "{:?}", error.rect);
+    assert!(error.rect[1] + error.rect[3] <= save[1] && save[1] + save[3] <= 340.0,
+        "error {:?}, save {save:?}, dialog {:?}", error.rect, element(&rt, "sync-modal-dialog").rect);
+
+    // Pasting into an existing URL must neither expose the link nor overwrite the draft.
+    rt.update(|s, _| {
+        s.sync_url_edit = TextEdit::new("https://draft.example");
+        s.sync_token_edit = TextEdit::new("draft-token");
+    });
+    settle(&mut rt);
+    rt.paste(LINK);
+    settle(&mut rt);
+    assert_eq!(rt.state.sync_pair_edit.text, LINK);
+    assert_eq!(focused(&rt), "sync-pair-input");
+    assert!(!rt.elements().iter().any(|e| {
+        e.text.as_deref().is_some_and(|text| text.contains("new-token"))
+    }));
+    press(&mut rt, Key::Enter);
+    assert_eq!(element(&rt, "pair-confirm-server").text.as_deref(), Some("https://new.example.com:8443"));
+    let confirm = element(&rt, "btn-pair-confirm").rect;
+    assert!(confirm[0] + confirm[2] <= 320.0 && confirm[1] + confirm[3] <= 340.0);
+    press(&mut rt, Key::Escape);
+    assert!(rt.state.sync_modal_open && rt.state.pending_pair.is_none());
+    assert_eq!(rt.state.sync_pair_edit.text, LINK);
+    assert_eq!(rt.state.sync_url_edit.text, "https://draft.example");
+    assert_eq!(rt.state.sync_token_edit.text, "draft-token");
+    assert_eq!(rt.state.core.sync_get_config().unwrap().server_url, "");
+
+    // With less height than the fixed header and footer, scroll the whole dialog.
+    rt.set_keyboard_inset(510.0);
+    finish_animations(&mut rt);
+    let dialog = element(&rt, "sync-modal-dialog").rect;
+    assert!(dialog[1] >= 0.0 && dialog[1] + dialog[3] <= 130.0, "{dialog:?}");
+    for (scroll, action) in [
+        ("sync-modal-scroll", "btn-sync-save"),
+        ("pair-review-scroll", "btn-pair-confirm"),
+    ] {
+        assert!(rt.scroll_max_f64(scroll).unwrap().1 > 0.0);
+        wheel(&mut rt, scroll, -1000.0);
+        let button = element(&rt, action).rect;
+        assert!(button[1] >= dialog[1] && button[1] + button[3] <= 130.0, "{button:?}");
+        click(&mut rt, action);
+    }
+    assert_eq!(rt.state.sync_config.server_url, "https://new.example.com:8443");
 }
 
 #[test]
@@ -1880,9 +1979,14 @@ fn a_pairing_prompt_names_the_real_host() {
         prompt(&mut state, "https://a.example/path"),
         ("Pair with a.example?".to_string(), "Pair")
     );
-    // What comes before an `@` is only a user name.
+    // A user name can look like a trusted host. Don't accept embedded credentials.
+    state.handle_open_url(&crate::sync_worker::format_pairing_uri(
+        "https://sync.good.com@evil.example/", "t",
+    ));
+    assert!(state.pending_pair.is_none());
+    assert!(state.sync_form_error.is_some());
     assert_eq!(
-        prompt(&mut state, "https://sync.good.com@evil.example/").0,
+        prompt(&mut state, "https://evil.example/").0,
         "Pair with evil.example?"
     );
     state.confirm_pending_pair();
@@ -1893,15 +1997,39 @@ fn a_pairing_prompt_names_the_real_host() {
 }
 
 #[test]
-fn save_and_sync_now_use_a_pasted_pairing_uri_and_enter_saves() {
-    for button in ["btn-sync-save", "btn-sync-now"] {
+fn save_and_sync_now_use_a_pasted_pairing_uri_and_enter_reviews() {
+    for button in ["btn-apply-pairing-uri", "btn-sync-save", "btn-sync-now", "Enter"] {
         let mut rt = runtime(AppState::new_empty_for_test(), DESKTOP);
         rt.update(|s, _| s.open_sync_modal());
         settle(&mut rt);
         click(&mut rt, "sync-pair-input");
         rt.paste(LINK);
         settle(&mut rt);
-        click(&mut rt, button);
+        assert!(!rt.elements().iter().any(|e| {
+            e.text.as_deref().is_some_and(|text| text.contains("new-token"))
+        }));
+        if button == "Enter" {
+            press(&mut rt, Key::Enter);
+        } else {
+            click(&mut rt, button);
+        }
+        assert_eq!(rt.state.core.sync_get_config().unwrap().server_url, "", "{button}");
+        assert_eq!(rt.state.sync_status, SyncStatus::Unconfigured);
+        assert!(on_screen(&rt, "https://new.example.com:8443"));
+        assert!(element(&rt, "pair-confirm-warning").text.unwrap().contains("upload"));
+        if button == "Enter" {
+            assert_ne!(focused(&rt), "btn-pair-confirm");
+            for _ in 0..4 {
+                press(&mut rt, Key::Tab);
+                if focused(&rt) == "btn-pair-confirm" {
+                    break;
+                }
+            }
+            assert_eq!(focused(&rt), "btn-pair-confirm");
+            press(&mut rt, Key::Enter);
+        } else {
+            click(&mut rt, "btn-pair-confirm");
+        }
         let saved = rt.state.core.sync_get_config().unwrap();
         assert_eq!(saved.server_url, "https://new.example.com:8443", "{button}");
         assert_eq!(saved.auth_token, "new-token", "{button}");
@@ -1918,8 +2046,18 @@ fn save_and_sync_now_use_a_pasted_pairing_uri_and_enter_saves() {
         click(&mut rt, field);
         assert_eq!(focused(&rt), field);
         press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.core.sync_get_config().unwrap().server_url, "", "{field}");
+        assert!(on_screen(&rt, "https://typed.example.com"));
+        assert!(!on_screen(&rt, "typed"));
+        click(&mut rt, "btn-pair-confirm");
         let saved = rt.state.core.sync_get_config().unwrap();
         assert_eq!(saved.server_url, "https://typed.example.com", "{field}");
+        rt.update(|s, _| s.sync_token_edit = TextEdit::new("other-token"));
+        settle(&mut rt);
+        click(&mut rt, field);
+        press(&mut rt, Key::Enter);
+        assert_eq!(rt.state.core.sync_get_config().unwrap(), saved);
+        assert!(on_screen(&rt, "Replace the saved token for typed.example.com?"));
     }
 }
 
@@ -1964,6 +2102,10 @@ fn a_temporary_session_is_empty_says_so_and_never_claims_to_sync() {
     settle(&mut rt);
     assert_eq!(rt.state.sync_status, SyncStatus::Unconfigured);
     assert_eq!(rt.state.core.sync_get_config().unwrap().server_url, "");
+    assert!(on_screen(&rt, "Temporary session. Sync is off. Copy your work before restarting Blood Notes."));
+    for key in ["btn-sync-save", "btn-sync-now", "btn-apply-pairing-uri", "btn-pair-confirm"] {
+        assert!(rt.find(key).is_none());
+    }
     rt.update(|s, _| s.sync_status = SyncStatus::Synced { last_sync_ms: 1, server_seq: 1 });
     settle(&mut rt);
     let shown: Vec<_> = rt.elements().into_iter().filter_map(|e| e.text).collect();
@@ -3632,10 +3774,10 @@ fn mobile_search_quotes_the_match_and_goes_to_it_without_a_keyboard() {
             finish_animations(&mut rt);
             assert_eq!(rt.state.mobile_pane, MobilePane::Editor);
             assert_eq!(rt.state.active_note.as_ref().unwrap().id, *note);
+            assert!(offset(&rt, &scroll_key(&rt)).abs() > 300.0);
+            find::assert_visible_match(&rt);
             if let Some(row_key) = row {
                 assert_in_view(&rt, row_key);
-            } else {
-                assert!(rt.find("note-doc-input").is_some());
             }
             assert_eq!(focused(&rt), "", "no field has the keyboard up");
             click(&mut rt, "mobile-back-btn");
@@ -4347,6 +4489,8 @@ fn macos_titlebar_inset_clears_sidebar_header_and_editor_toolbar() {
     //    clear the 76pt macOS traffic lights too.
     let mut narrow = runtime(AppState::new_demo(), MOBILE);
     narrow.set_titlebar_inset(76.0);
+    finish_animations(&mut narrow);
+    click(&mut narrow, "note-item-note-arch");
     finish_animations(&mut narrow);
     let back_btn = element(&narrow, "mobile-back-btn").rect;
     assert!(

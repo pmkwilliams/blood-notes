@@ -24,6 +24,7 @@ pub fn editor_view(
     mobile: bool,
     titlebar_inset: f32,
 ) -> El {
+    let matches = s.find_matches();
     let base_style = ty::body(mobile);
     let rich_style = RichStyle {
         code_fg: Some(t.accent_warm_ink),
@@ -34,6 +35,17 @@ pub fn editor_view(
         marker: Some(t.stone),
     };
     let code_style = CodeBlockStyle::new().padding(14.0, 12.0).spacing(8.0);
+    // Completion is presentation only. Keep the author's rich marks and Markdown intact.
+    let mut checked = false;
+    let completed = s.doc_edit.paragraphs().into_iter().filter_map(|p| {
+        let r = p.range;
+        if !p.soft_break {
+            checked = matches!(p.block, Block::Bullet(_))
+                && crate::doc::task_marker(&s.doc_edit.text[r.clone()]) == Some(true);
+        }
+        let body = if p.soft_break { r.start } else { r.start + 4 };
+        (checked && body < r.end).then_some((body, r.end, Some(t.ink_muted)))
+    });
     let mut doc_field = text_input(&s.doc_edit, base_style)
         .key("note-doc-input")
         .label("Note document")
@@ -43,6 +55,7 @@ pub fn editor_view(
         .color(t.ink)
         .caret(t.accent_red, t.selection_bg)
         .rich_style(rich_style)
+        .strikes(completed)
         .code_block_style(code_style)
         .placeholder("Type / for menu...", t.ink_subtle)
         .read_only(note.trashed);
@@ -51,12 +64,17 @@ pub fn editor_view(
         doc_field = doc_field
             .on_edit(|s: &mut AppState| &mut s.doc_edit)
             .on_input_change(|s: &mut AppState, tx| s.on_doc_changed(tx))
+            .on_input_selection(|s: &mut AppState, _| s.dismiss_stale_doc_slash())
+            .on_input_press(|s: &mut AppState, press, tx| {
+                press.mods() == rune::Mods::NONE
+                    && press.glyph_offset().is_some_and(|byte| s.toggle_doc_task(Some(byte), tx))
+            })
             .on_input_key(handle_doc_key)
             .on_focus_change(|s: &mut AppState, focused, _| s.on_doc_focus(focused));
     }
 
     let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
-    let mut inner = page_column(mobile, focus_mode).child(doc_field);
+    let mut inner = page_column(mobile, focus_mode).child(matches.paint(doc_field, "", t));
 
     // Quiet borderless `#tag` pills live unobtrusively below the prose when the note has tags.
     if !note.tags.is_empty() {
@@ -73,7 +91,9 @@ pub fn editor_view(
         mobile,
         titlebar_inset,
     );
-    if mobile && !note.trashed {
+    if s.find.open {
+        pane.child(crate::find::bar(s, &matches, t, mobile))
+    } else if mobile && !note.trashed {
         pane.children(mobile_note_dock(s, t))
     } else {
         pane
@@ -81,9 +101,14 @@ pub fn editor_view(
 }
 
 fn handle_doc_key(s: &mut AppState, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
-    if s.slash_menu
-        .as_ref()
-        .is_some_and(|m| m.block_id == "note-doc-input")
+    s.dismiss_stale_doc_slash();
+    if ev.key == Key::Enter && ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
+        return s.toggle_doc_task(None, tx);
+    }
+    if ev.mods == rune::Mods::NONE
+        && s.slash_menu
+            .as_ref()
+            .is_some_and(|m| m.block_id == "note-doc-input")
     {
         match &ev.key {
             Key::Escape => {
@@ -103,10 +128,10 @@ fn handle_doc_key(s: &mut AppState, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {
                 let selected = s.slash_menu.as_ref().map_or(0, |m| m.selected);
                 if let Some(cmd) = items.get(selected).or_else(|| items.first()) {
                     s.apply_doc_slash_command(cmd.block_type, tx);
-                } else {
-                    s.slash_menu = None;
+                    return true;
                 }
-                return true;
+                s.slash_menu = None;
+                return false;
             }
             _ => {}
         }
@@ -139,7 +164,6 @@ fn mobile_note_dock(s: &AppState, t: Palette) -> Option<El> {
     let active_blk = s.doc_edit.active_block();
     let is_heading = active_blk.is_heading();
     let is_bold = !is_heading && s.doc_edit.has_mark(&Mark::Bold);
-    let is_bullet = matches!(active_blk, Block::Bullet(_));
     let in_list = s.doc_edit.selection_in_list();
     let slash_open = s
         .slash_menu
@@ -164,9 +188,18 @@ fn mobile_note_dock(s: &AppState, t: Palette) -> Option<El> {
             .cursor(Cursor::Pointer)
     };
 
-    let mut left = row()
-        .gap(0.0)
+    // Seven targets fit at 320pt. Lists exchange the block shortcuts for indentation.
+    // Heading and bullet remain available from the slash menu.
+    let dock = row()
+        .key("note-edit-dock")
+        .w_full()
+        .h(48.0)
+        .shrink_by(0.0)
+        .px(4.0)
+        .justify_between()
         .center_y()
+        .fill(t.surface)
+        .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
         .child(
             dock_btn("btn-mob-slash", "Block menu", slash_open)
                 .preserve_focus_on_press(true)
@@ -174,16 +207,6 @@ fn mobile_note_dock(s: &AppState, t: Palette) -> Option<El> {
                 .child(
                     icon(&icons::SLASH_BOX, 20.0)
                         .color(if slash_open { t.ink } else { t.ink_muted }),
-                ),
-        )
-        .child(
-            dock_btn("btn-mob-heading", "Toggle headline", is_heading)
-                .preserve_focus_on_press(true)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_doc_heading(tx))
-                .child(
-                    text("H")
-                        .font(ty::toolbar(true))
-                        .color(if is_heading { t.ink } else { t.ink_muted }),
                 ),
         )
         .child(
@@ -195,30 +218,9 @@ fn mobile_note_dock(s: &AppState, t: Palette) -> Option<El> {
                         .font(ty::toolbar(true))
                         .color(if is_bold { t.ink } else { t.ink_muted }),
                 ),
-        )
-        .child(
-            dock_btn("btn-mob-bullet", "Toggle bullet list", is_bullet)
-                .preserve_focus_on_press(true)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_doc_bullet(tx))
-                .child(
-                    icon(&icons::BULLET_LIST, 20.0)
-                        .color(if is_bullet { t.ink } else { t.ink_muted }),
-                ),
-        )
-        .child(
-            dock_btn("btn-mob-undo", "Undo", false)
-                .preserve_focus_on_press(true)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.doc_undo(tx))
-                .child(icon(&icons::UNDO, 19.0).color(t.ink_muted)),
-        )
-        .child(
-            dock_btn("btn-mob-redo", "Redo", false)
-                .preserve_focus_on_press(true)
-                .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.doc_redo(tx))
-                .child(icon(&icons::REDO, 19.0).color(t.ink_muted)),
         );
-    if in_list {
-        left = left
+    let dock = if in_list {
+        dock
             .child(
                 dock_btn("btn-mob-outdent", "Outdent", false)
                     .preserve_focus_on_press(true)
@@ -230,21 +232,40 @@ fn mobile_note_dock(s: &AppState, t: Palette) -> Option<El> {
                     .preserve_focus_on_press(true)
                     .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.doc_indent_list(1, tx))
                     .child(icon(&icons::CHEVRON_RIGHT, 18.0).color(t.ink_muted)),
-            );
-    }
-
+            )
+    } else {
+        dock
+            .child(
+                dock_btn("btn-mob-heading", "Toggle headline", is_heading)
+                    .preserve_focus_on_press(true)
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_doc_heading(tx))
+                    .child(
+                        text("H")
+                            .font(ty::toolbar(true))
+                            .color(if is_heading { t.ink } else { t.ink_muted }),
+                    ),
+            )
+            .child(
+                dock_btn("btn-mob-bullet", "Toggle bullet list", false)
+                    .preserve_focus_on_press(true)
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.toggle_doc_bullet(tx))
+                    .child(icon(&icons::BULLET_LIST, 20.0).color(t.ink_muted)),
+            )
+    };
     Some(
-        row()
-            .key("note-edit-dock")
-            .w_full()
-            .h(48.0)
-            .shrink_by(0.0)
-            .px(4.0)
-            .justify_between()
-            .center_y()
-            .fill(t.surface)
-            .border_sides([1.0, 0.0, 0.0, 0.0], t.border)
-            .child(left)
+        dock
+            .child(
+                dock_btn("btn-mob-undo", "Undo", false)
+                    .preserve_focus_on_press(true)
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.doc_undo(tx))
+                    .child(icon(&icons::UNDO, 19.0).color(t.ink_muted)),
+            )
+            .child(
+                dock_btn("btn-mob-redo", "Redo", false)
+                    .preserve_focus_on_press(true)
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.doc_redo(tx))
+                    .child(icon(&icons::REDO, 19.0).color(t.ink_muted)),
+            )
             .child(
                 dock_btn("btn-mob-hide-kb", "Done editing", false)
                     .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.dismiss_mobile_keyboard(tx))
@@ -317,6 +338,18 @@ pub fn page(
                 .child(trash_banner(s, t, mobile)),
         );
     }
+    // Trash already has a fixed header. On an editable page the first lines
+    // scroll behind the floating window controls, so fade them before overlap.
+    let (inner, reveal_margin, fade) = if note.trashed {
+        (inner.pt(18.0), 24.0, ScrollFade::strength(24.0).blur(4.0))
+    } else {
+        let clearance = if mobile { 56.0 } else { 46.0 };
+        let fade = ScrollFade::strength(clearance + 12.0)
+            .stops(&[(0.53, 0.02), (0.74, 0.18), (0.9, 0.86)])
+            .blur(7.0)
+            .with_end(ScrollFade::strength(34.0).blur(5.0));
+        (inner, clearance, fade)
+    };
     let mut content = col()
         .key(format!("{scroll_key}-{}-{}", note.id, s.opened))
         .w_full()
@@ -340,8 +373,8 @@ pub fn page(
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
-            .scroll_margin(space::S3)
-            .scroll_fade(ScrollFade::strength(48.0).blur(7.0))
+            .scroll_margin(reveal_margin)
+            .scroll_fade(fade)
             .grow(1.0)
             .min_h(0.0),
     );
@@ -511,7 +544,10 @@ fn trash_banner(s: &AppState, t: Palette, mobile: bool) -> El {
                     true,
                     t,
                     mobile,
-                    |s: &mut AppState| s.confirm_purge_active = true,
+                    |s: &mut AppState, tx: &mut rune::Tx| {
+                        s.confirm_purge_active = true;
+                        tx.focus_when_shown("btn-purge-note-cancel", true);
+                    },
                 )),
         )
     };
@@ -567,6 +603,9 @@ fn pin_button(note: &NoteDetail, t: Palette, mobile: bool) -> El {
     let btn = el()
         .key("btn-toggle-pin")
         .label(label)
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.5, t.accent_warm_ink)
         .size(size, size)
         .shrink_by(0.0)
         .center()
@@ -596,6 +635,9 @@ fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
     let mut more = el()
         .key("btn-overflow-menu")
         .label("More actions")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.5, t.accent_warm_ink)
         .size(size, size)
         .shrink_by(0.0)
         .center()
@@ -612,7 +654,12 @@ fn more_button(s: &AppState, t: Palette, mobile: bool) -> El {
         .press_motion(press_down(), press_up())
         .cursor(Cursor::Pointer)
         .expanded(s.overflow_open)
-        .on_press(|s: &mut AppState| s.overflow_open = !s.overflow_open)
+        .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+            s.overflow_open = !s.overflow_open;
+            if s.overflow_open && tx.focus_visible() {
+                tx.focus_when_shown("btn-find", true);
+            }
+        })
         .child(
             icon(&icons::MORE_HORIZONTAL, if mobile { 22.0 } else { 20.0 })
                 .color(t.ink_muted)
@@ -645,7 +692,7 @@ pub fn back_button(t: Palette, has_titlebar_inset: bool) -> El {
 }
 
 /// `···` overflow menu for both desktop and mobile. Mounted at the root, anchored under
-/// `btn-overflow-menu`. A trashed note can only be copied; its banner has the rest.
+/// `btn-overflow-menu`. Find and Copy also work in Trash.
 pub fn overflow_menu(note: &NoteDetail, t: Palette, mobile: bool) -> El {
     let item = |button: El| button.w_full().justify_start().px(space::S3);
     let copy = item(ghost_button(
@@ -666,7 +713,15 @@ pub fn overflow_menu(note: &NoteDetail, t: Palette, mobile: bool) -> El {
             Side::Bottom,
             Align::End,
             if mobile { 2.0 } else { space::S1 },
-        );
+        )
+        .child(item(ghost_button(
+            "btn-find",
+            if note.kind == "list" { "Find in list" } else { "Find in note" },
+            false,
+            t,
+            mobile,
+            |s: &mut AppState, tx: &mut rune::Tx| s.open_find(tx),
+        )));
     if note.trashed {
         return menu.child(copy);
     }
@@ -687,9 +742,9 @@ pub fn overflow_menu(note: &NoteDetail, t: Palette, mobile: bool) -> El {
     menu.child(item(ghost_button(
         "btn-convert-kind",
         if note.kind == "list" {
-            "To Note"
+            "Convert to Note"
         } else {
-            "To List"
+            "Convert to List"
         },
         false,
         t,
@@ -701,8 +756,15 @@ pub fn overflow_menu(note: &NoteDetail, t: Palette, mobile: bool) -> El {
     .child(item(trash))
 }
 
-pub fn note_title_input(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool) -> El {
+pub(crate) fn note_title_input(
+    s: &AppState,
+    note: &NoteDetail,
+    matches: &crate::find::Matches,
+    t: Palette,
+    mobile: bool,
+) -> El {
     let style = if mobile { ty::TITLE_MOBILE } else { ty::TITLE };
+    let shown = crate::todo_list::return_text(&s.title_edit);
     let mut input = text_input(&s.title_edit, style)
         .key("note-title-input")
         .label("Note title")
@@ -712,7 +774,15 @@ pub fn note_title_input(s: &AppState, note: &NoteDetail, t: Palette, mobile: boo
         .w_full()
         .read_only(note.trashed)
         .on_edit(|s: &mut AppState| &mut s.title_edit)
-        .on_input_change(|s: &mut AppState, tx| s.on_title_changed(tx))
+        .on_input_change(move |s: &mut AppState, tx| {
+            let submit = crate::todo_list::take_ime_return(&mut s.title_edit, &shown, tx);
+            if !submit || s.active_note.as_ref().is_some_and(|n| n.title != s.title_edit.text) {
+                s.on_title_changed(tx);
+            }
+            if submit && s.active_is_editable() {
+                s.focus_body_from_title(tx);
+            }
+        })
         .on_focus_change(|s: &mut AppState, focused, _| {
             s.title_focused = focused;
             if !focused {
@@ -732,10 +802,10 @@ pub fn note_title_input(s: &AppState, note: &NoteDetail, t: Palette, mobile: boo
             }
             into_body
         });
-    if !s.title_focused {
+    if !s.title_focused && !matches.contains("") {
         input = conceal_shown_tags(input, &s.title_edit.text, &note.tags);
     }
-    unbounded(input, style)
+    unbounded(matches.paint(input, "", t), style)
 }
 
 /// Hides trailing `#tags` the header pills already show, while their field is at rest.
@@ -863,11 +933,12 @@ pub fn meta_tags_row(note: &NoteDetail, now_ms: i64, t: Palette, mobile: bool) -
             // Keep the completion count and miniature track indivisible so the track never
             // orphans onto a new line on narrow mobile viewports (e.g. 360pt).
             let status = row()
+                .pl(space::S1)
                 .gap(8.0)
                 .center_y()
                 .shrink_by(0.0)
                 .child(
-                    text(format!("· {done} of {total} done"))
+                    text(format!("{done} of {total} done"))
                         .font(ty::SMALL)
                         .font_features([(*b"tnum", 1)])
                         .color(t.ink_subtle),
@@ -881,8 +952,9 @@ pub fn meta_tags_row(note: &NoteDetail, now_ms: i64, t: Palette, mobile: bool) -
 
 /// A block's text field, shared by both views. `on_key` runs before the field sees a key.
 /// At rest it hides trailing `#tags` the header pills already show; focus brings them back.
-pub fn block_input(
+pub(crate) fn block_input(
     s: &AppState,
+    matches: &crate::find::Matches,
     note: &NoteDetail,
     blk: &BlockItem,
     style: TextStyle,
@@ -924,13 +996,13 @@ pub fn block_input(
         input = input.return_inserts_newline(true);
     }
     let focused = s.focused_block_id.as_deref() == Some(&blk.id);
-    if !focused && blk.block_type != "code" {
+    if !focused && blk.block_type != "code" && !matches.contains(&blk.id) {
         input = conceal_shown_tags(input, &edit.text, &note.tags);
     }
     if done && !edit.text.is_empty() {
         input = input.strike(0, edit.text.len(), Some(t.strike_color()));
     }
-    input
+    matches.paint(input, &blk.id, t)
 }
 
 /// The checkbox glyph itself; callers wrap it in a `.hover_group().press_group()` hit target.

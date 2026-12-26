@@ -16,8 +16,8 @@ pub struct SyncPatch {
     pub last_server_seq: Option<i64> = .None
 }
 
-/// Change the sync settings. Moving to another server starts over: everything is pulled from its
-/// beginning and everything here is queued again, since it has seen none of it.
+/// A different token can select a different database even at the same URL. Start over on
+/// every destination change, including disconnects, even if the caller sent the old cursor.
 pub fn Store.sync_set_config(mut s: Store, patch: SyncPatch) -> SyncConfig needs { StoreHost } fails { StoreError } {
     if patch.device_id is .Some(d) && d.is_empty() { fail invalid("device_id can't be empty") }
     write(mut s, |mut s: Store| {
@@ -27,12 +27,12 @@ pub fn Store.sync_set_config(mut s: Store, patch: SyncPatch) -> SyncConfig needs
         let device = patch.device_id.clone() ?? old.device_id.clone()
         run(mut s, "UPDATE sync_state SET server_url = ?, auth_token = ?, device_id = ?", [text(url), text(token), text(device)])?
         s.device_id = device
-        let moved = !old.server_url.is_empty() && !url.is_empty() && url != old.server_url
-        if moved {
+        if url != old.server_url || token != old.auth_token {
             s.last_seq = 0
             queue_everything(mut s)?
+        } else if patch.last_server_seq is .Some(n) {
+            s.last_seq = std.num.max(n, 0)
         }
-        if patch.last_server_seq is .Some(n) { s.last_seq = std.num.max(n, 0) }
     })?
     s.sync_get_config()?
 }
@@ -50,9 +50,20 @@ priv fn queue_everything(mut s: Store) needs { StoreHost } fails { StoreError } 
 }
 
 priv fn op_at(rows: bsqlite.RowSet, i: u64) -> SyncOp {
+    let kind = text_at(rows, i, 4)
+    let payload = text_at(rows, i, 6)
+    // Older clients and unsent operations can carry a deleted paragraph's text.
+    // Send only the deletion metadata, including when re-pairing with a new server.
+    if kind == "block" {
+        if (try std.json.decode<Block>(payload)).ok() is .Some(b) && b.deleted {
+            b.content = ""
+            b.props_json = "{}"
+            payload = std.json.encode(b)
+        }
+    }
     SyncOp {
         seq: int_at(rows, i, 0), op_id: text_at(rows, i, 1), device_id: text_at(rows, i, 2), hlc: text_at(rows, i, 3)
-        entity_type: text_at(rows, i, 4), entity_id: text_at(rows, i, 5), payload_json: text_at(rows, i, 6)
+        entity_type: kind, entity_id: text_at(rows, i, 5), payload_json: payload
     }
 }
 

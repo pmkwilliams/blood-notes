@@ -17,7 +17,7 @@ use crate::ui::{
     press_down, press_up, selection_tick, sync_dot,
 };
 use rune::{
-    Align, Color, Current, Cursor, El, Key, KeyEvent, ScrollSpec, Side, col, el, icon, row, text,
+    Align, Color, Current, Cursor, El, InputMode, ScrollSpec, Side, col, el, icon, row, text,
     text_input,
 };
 
@@ -72,6 +72,9 @@ pub fn sidebar_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32)
 /// or `#tag ▾`).
 fn view_menu_label(s: &AppState) -> String {
     if let Some(tag) = &s.selected_tag {
+        if s.filter_mode == FilterMode::Lists {
+            return format!("Lists · #{tag}");
+        }
         return format!("#{tag}");
     }
     match s.filter_mode {
@@ -89,6 +92,10 @@ fn view_menu_trigger(s: &AppState, t: Palette, mobile: bool) -> El {
     let trigger_h = if mobile { TOUCH_TARGET } else { 30.0 };
     let mut btn = row()
         .key("btn-view-menu")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.5, t.accent_warm_ink)
+        .min_w(0.0)
         .label(format!("Switch view ({label})"))
         .h(trigger_h)
         .px(if mobile { 6.0 } else { 8.0 })
@@ -279,6 +286,8 @@ fn mobile_search_bar(s: &AppState, t: Palette) -> El {
             .child(
                 text_input(&s.mobile_search_edit, ty::body(true))
                     .key("mobile-search-input")
+                    .single_line()
+                    .input_mode(InputMode::Search)
                     .label("Search notes and tags")
                     .align_y(Align::Center)
                     .placeholder("Search notes & #tags...", t.ink_subtle)
@@ -289,14 +298,11 @@ fn mobile_search_bar(s: &AppState, t: Palette) -> El {
                     .h(TOUCH_TARGET)
                     .pl(12.0)
                     .on_edit(|s: &mut AppState| &mut s.mobile_search_edit)
-                    .on_input_change(|s: &mut AppState, _| s.refresh_lists())
-                    .on_input_key(|s: &mut AppState, ev: &KeyEvent, tx| {
-                        let open = ev.key == Key::Enter;
-                        if open {
-                            s.open_top_match(tx);
-                        }
-                        open
-                    }),
+                    .on_input_change(|s: &mut AppState, tx| {
+                        s.refresh_search_results();
+                        tx.scroll_to_y("note-list-scroll", 0.0);
+                    })
+                    .on_submit(|s: &mut AppState, tx| s.open_top_match(tx)),
             )
             .child(
                 el().key("mobile-search-clear")
@@ -450,7 +456,7 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
         list = list.child(item);
     }
 
-    if !s.tags.is_empty() {
+    if !s.filter_tags.is_empty() {
         let mut tags_hdr = row()
             .w_full()
             .h(if mobile { 36.0 } else { 28.0 })
@@ -474,7 +480,7 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
         }
         list = list.child(tags_hdr);
 
-        for (i, tc) in s.tags.iter().enumerate() {
+        for (i, tc) in s.filter_tags.iter().enumerate() {
             let idx = 3 + i;
             let tag = tc.tag.clone();
             let active = s.selected_tag.as_deref() == Some(tag.as_str());
@@ -567,12 +573,17 @@ pub fn tag_popover(s: &AppState, t: Palette, mobile: bool) -> El {
 fn note_list_scroll(s: &AppState, t: Palette, mobile: bool) -> El {
     let active_id = s.active_note.as_ref().map(|n| n.id.as_str());
     let in_trash = s.filter_mode == FilterMode::Trash;
-    // Trash is one flat list; elsewhere pinned notes lead.
+    let searching = !s.search_query().is_empty();
+    // Keep search results in relevance order, including pinned notes.
     let (pinned, regular): (Vec<&NoteSummary>, Vec<&NoteSummary>) =
-        s.notes.iter().partition(|n| n.pinned && !in_trash);
+        s.notes.iter().partition(|n| n.pinned && !in_trash && !searching);
 
     let mut list = col()
         .key("note-list-scroll")
+        .role("list")
+        .label("Notes")
+        .focus_group()
+        .no_focus_follows()
         .w_full()
         .px(if mobile { 0.0 } else { gutter(false) })
         .pt(if mobile { 4.0 } else { 6.0 })
@@ -599,7 +610,11 @@ fn note_list_scroll(s: &AppState, t: Palette, mobile: bool) -> El {
         list = rows(list.child(section_label("Pinned", t, mobile)), &pinned);
     }
     if !regular.is_empty() {
-        if !in_trash {
+        if searching {
+            let count = regular.len();
+            let label = if count == 1 { "1 result".into() } else { format!("{count} results") };
+            list = list.child(section_label(&label, t, mobile));
+        } else if !in_trash {
             let mut label = section_label(
                 match s.filter_mode {
                     FilterMode::Lists => "Lists",
@@ -643,7 +658,7 @@ fn empty_state(s: &AppState, t: Palette, mobile: bool) -> El {
             FilterMode::Trash => ("Trash is empty".to_string(), "Deleted notes land here first"),
             FilterMode::Lists if mobile => ("No lists yet".to_string(), "Tap the checklist below to start one"),
             FilterMode::Lists => ("No lists yet".to_string(), "Press ⌘⇧L to start one"),
-            FilterMode::All if mobile => ("No notes yet".to_string(), "Tap the pen below to start writing"),
+            FilterMode::All if mobile => ("No notes yet".to_string(), "Tap + to create a note"),
             FilterMode::All => ("No notes yet".to_string(), "Press ⌘N to start writing"),
         }
     };
@@ -654,8 +669,8 @@ fn empty_state(s: &AppState, t: Palette, mobile: bool) -> El {
         .py(36.0)
         .items_center()
         .gap(4.0)
-        .child(text(title).font(ty::SMALL_MEDIUM).color(t.ink_muted))
-        .child(text(hint).font(ty::SMALL).color(t.ink_subtle))
+        .child(text(title).font(ty::SMALL_MEDIUM).color(t.ink_muted).max_w_full().truncate())
+        .child(text(hint).font(ty::SMALL).color(t.ink_subtle).max_w_full().wrap())
 }
 
 /// How much is in Trash, with `Empty Trash`, which turns into an inline confirmation in place.
@@ -687,7 +702,7 @@ fn trash_header(s: &AppState, t: Palette, mobile: bool) -> El {
                         t,
                         mobile,
                         |s: &mut AppState| s.confirm_purge_all_trash(),
-                    ))
+                    ).focus_group_item(false))
                     .child(ghost_button(
                         "btn-purge-cancel",
                         "Cancel",
@@ -695,7 +710,7 @@ fn trash_header(s: &AppState, t: Palette, mobile: bool) -> El {
                         t,
                         mobile,
                         |s: &mut AppState| s.confirm_empty_trash = false,
-                    )),
+                    ).focus_group_item(false)),
             );
     } else {
         header = header
@@ -711,8 +726,11 @@ fn trash_header(s: &AppState, t: Palette, mobile: bool) -> El {
                 true,
                 t,
                 mobile,
-                |s: &mut AppState| s.request_empty_trash(),
-            ));
+                |s: &mut AppState, tx: &mut rune::Tx| {
+                    s.request_empty_trash();
+                    tx.focus_when_shown("btn-purge-cancel", true);
+                },
+            ).focus_group_item(false));
     }
     header
 }
@@ -801,6 +819,14 @@ fn note_row(
 
     let card = el()
         .key(format!("note-item-{}", note.id))
+        // After autosave a row can jump from the bottom to the top. Moving
+        // overlapping hit targets can open the wrong note on a quick second tap.
+        .frame_motion(rune::Anim::INSTANT)
+        .label(format!("{title}, {age}"))
+        .focusable(true)
+        .focus_selected(selected)
+        .focus_ring(1.5, -1.5, t.accent_warm_ink)
+        .press_on_return()
         .w_full()
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_listed_note(&id, tx));
@@ -830,6 +856,7 @@ fn note_row(
         return card.px(gutter(true)).press_fill(t.surface).child(lines);
     }
 
+    let card = if selected { card.current(Current::True) } else { card };
     let top = row()
         .w_full()
         .gap(8.0)
@@ -873,12 +900,13 @@ fn note_row(
 fn sync_button(s: &AppState, t: Palette, mobile: bool) -> El {
     let mut set_up = false;
     let label = match &s.sync_status {
-        _ if s.is_temporary_session => "Not saved",
+        _ if s.is_temporary_session || s.save_error.is_some() => "Not saved",
         SyncStatus::Unconfigured => {
             set_up = true;
             "Set up sync"
         }
         SyncStatus::Syncing => "Syncing...",
+        SyncStatus::Synced { last_sync_ms: 0, .. } => "Sync configured",
         SyncStatus::Synced { .. } => "Synced",
         SyncStatus::Offline { .. } => "Offline",
         // Unlike being offline, this won't pass by itself.
@@ -887,6 +915,9 @@ fn sync_button(s: &AppState, t: Palette, mobile: bool) -> El {
     let h = if mobile { TOUCH_TARGET } else { 28.0 };
     let button = row()
         .key("footer-sync-btn")
+        .label(format!("{label}. Sync settings"))
+        .focusable(true)
+        .press_on_return()
         .h(h)
         .min_w(h)
         .px(inset(mobile))
@@ -1043,6 +1074,9 @@ fn mobile_bottom_bar(s: &AppState, t: Palette) -> El {
                 .child(
                     el().key("btn-new-note")
                         .label("New note")
+                        .focusable(true)
+                        .press_on_return()
+                        .focus_ring(2.0, 2.0, t.accent_warm_ink)
                         .size(54.0, 54.0)
                         .center()
                         .radius(radius::PILL)

@@ -1,5 +1,7 @@
 //! Application state and all user interaction handlers for Blood Notes.
 
+mod recovery;
+
 use crate::bridge::{
     AtomicBlockPlan, BaselineMerge, BlockGuard, BlockItem, CasOutcome, CoreClient, ExpectedText,
     InMemoryCore, KindBlockDelta, ListNotesParams, NewBlockInput, NoteDetail, NoteSummary,
@@ -14,7 +16,7 @@ use crate::updater::{self, CURRENT_VERSION, UpdateStatus, UpdateWorker};
 use rune::prefs::Prefs;
 use rune::{InputCause, TextEdit, Tx, WakeKey};
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -30,6 +32,9 @@ const SAVE_RETRY: Duration = Duration::from_secs(2);
 
 /// Steps `⌘Z` can take back, typing included.
 pub const MAX_UNDO_STEPS: usize = 64;
+
+/// Rune bounds each editor's own history. Keep only a few inactive editors on mobile and desktop.
+pub(crate) const MAX_RECENT_DOCS: usize = 4;
 
 /// Seconds a toast stays up before it dismisses itself.
 pub const TOAST_SECS: f64 = 2.5;
@@ -124,6 +129,12 @@ pub enum PaletteEntry {
         label: &'static str,
         shortcut: &'static str,
     },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ExitAction {
+    Quit,
+    Restart,
 }
 
 /// A text field of the open note.
@@ -358,6 +369,8 @@ enum Undone {
 pub struct WindowFacts {
     /// The single-pane layout is showing.
     pub mobile: bool,
+    /// Two panes, but no room for five controls alongside an indented list item.
+    pub compact_editor: bool,
     pub system_dark: bool,
 }
 
@@ -372,6 +385,7 @@ pub struct Toast {
 
 #[derive(Clone, Debug)]
 struct PendingTitleEdit {
+    was_list: bool,
     title: String,
     /// Note HLC in the core when this debounced edit started.
     base_hlc: String,
@@ -382,6 +396,7 @@ struct PendingTitleEdit {
 
 #[derive(Clone, Debug)]
 struct PendingBlockEdit {
+    was_list: bool,
     /// The block as it was when typing started (preserved across subsequent keystrokes).
     block: BlockItem,
     /// Block HLC in the core when this debounced edit started.
@@ -416,6 +431,7 @@ pub struct AppState {
     pub is_temporary_session: bool,
     /// Why typed text isn't saved yet. The text stays queued and is retried.
     pub save_error: Option<String>,
+    pub(crate) recovery: recovery::Recovery,
 
     /// The chosen theme; unused while `follow_system_theme` is on. Read `is_dark` instead.
     pub dark: bool,
@@ -461,6 +477,10 @@ pub struct AppState {
     // TextEdit models owned by state
     /// Single continuous rich-text document for Note mode (`kind == "note"`).
     pub doc_edit: TextEdit,
+    /// A snapshot without undo history. Polling should not re-encode an idle document.
+    observed_doc: Option<TextEdit>,
+    /// Oldest first. The full saved snapshot guards against replaying edits over a newer revision.
+    recent_docs: Vec<(NoteDetail, TextEdit)>,
     /// Whether the single-document Note editor has keyboard focus.
     pub doc_focused: bool,
     pub title_edit: TextEdit,
@@ -471,12 +491,16 @@ pub struct AppState {
     pub focused_block_id: Option<String>,
     /// Block whose slash menu was dismissed with Escape; it stays shut until the `/` is gone.
     slash_dismissed: Option<String>,
+    /// Byte range of the typed slash command, or the selection when opened from the dock.
+    doc_slash_trigger: (usize, usize),
+    pub(crate) find: crate::find::Find,
     pub mobile_search_edit: TextEdit,
     /// The mobile search field is showing while still empty; a query keeps it up by itself.
     pub mobile_search_open: bool,
     pub quick_add_edit: TextEdit,
     /// Items typed but not added yet, by note, for the notes that aren't open.
     pub quick_add_drafts: HashMap<String, String>,
+    quick_add_deadline: Option<Instant>,
 
     // Debounced text persistence queues; an entry leaves only once the core has saved it.
     pending_docs: HashMap<String, PendingDocEdit>,
@@ -501,6 +525,7 @@ pub struct AppState {
     pub all_count: usize,
     pub lists_count: usize,
     pub trash_count: usize,
+    trash_ids: BTreeSet<String>,
     pub confirm_empty_trash: bool,
     pub confirm_purge_active: bool,
     pub overflow_open: bool,
@@ -514,6 +539,7 @@ pub struct AppState {
     pub palette_index: usize,
     /// The one list the palette renders, navigates, clicks and submits.
     pub palette_entries: Vec<PaletteEntry>,
+    palette_mobile: bool,
 
     // Sync pairing modal
     pub sync_modal_open: bool,
@@ -521,12 +547,12 @@ pub struct AppState {
     pub sync_url_edit: TextEdit,
     pub sync_token_edit: TextEdit,
     pub sync_pair_edit: TextEdit,
-    pub sync_token_revealed: bool,
     pub sync_status: SyncStatus,
     /// What is wrong with the modal's fields. Separate from `sync_status`, which the worker owns.
     pub sync_form_error: Option<String>,
-    /// A pairing link the system opened. Nothing is saved until it is confirmed.
+    /// A snapshot of exactly what the confirmation names, separate from the form draft.
     pub pending_pair: Option<PairingConfig>,
+    pending_pair_action: SyncAction,
 
     // Undo history, transient feedback toast & reference clock
     /// Newest last. Toasts come and go without touching it.
@@ -565,6 +591,9 @@ impl AppState {
             let db = resolve_db_path();
             if db != ":memory:" {
                 state.attach_prefs(&Path::new(&db).with_file_name("prefs.json"));
+                if !startup.is_temporary {
+                    state.attach_recovery(format!("{db}.recovery.json").into());
+                }
             }
         }
         state
@@ -646,6 +675,7 @@ impl AppState {
             next_external_check_secs: 0.0,
             is_temporary_session: false,
             save_error: None,
+            recovery: Default::default(),
             dark,
             follow_system_theme: false,
             window: Cell::default(),
@@ -672,16 +702,21 @@ impl AppState {
             opened: 0,
             fresh_note_ids: Vec::new(),
             doc_edit: crate::doc::empty_doc_edit(),
+            observed_doc: None,
+            recent_docs: Vec::new(),
             doc_focused: false,
             title_edit: TextEdit::new(""),
             title_focused: false,
             block_edits: HashMap::new(),
             focused_block_id: None,
             slash_dismissed: None,
+            doc_slash_trigger: (0, 0),
+            find: Default::default(),
             mobile_search_edit: TextEdit::new(""),
             mobile_search_open: false,
             quick_add_edit: TextEdit::new(""),
             quick_add_drafts: HashMap::new(),
+            quick_add_deadline: None,
             pending_docs: HashMap::new(),
             pending_titles: HashMap::new(),
             pending_blocks: HashMap::new(),
@@ -694,6 +729,7 @@ impl AppState {
             all_count: 0,
             lists_count: 0,
             trash_count: 0,
+            trash_ids: BTreeSet::new(),
             confirm_empty_trash: false,
             confirm_purge_active: false,
             overflow_open: false,
@@ -702,15 +738,16 @@ impl AppState {
             palette_edit: TextEdit::new(""),
             palette_index: 0,
             palette_entries: Vec::new(),
+            palette_mobile: false,
             sync_modal_open: false,
             sync_config: SyncConfig::default(),
             sync_url_edit: TextEdit::new(""),
-            sync_token_edit: TextEdit::new(""),
-            sync_pair_edit: TextEdit::new(""),
-            sync_token_revealed: false,
+            sync_token_edit: TextEdit::new("").secure(),
+            sync_pair_edit: TextEdit::new("").secure(),
             sync_status: SyncStatus::Unconfigured,
             sync_form_error: None,
             pending_pair: None,
+            pending_pair_action: SyncAction::Save,
             undo_stack: Vec::new(),
             redo_stack: Vec::new(),
             active_typing: None,
@@ -725,7 +762,7 @@ impl AppState {
 
         if let Ok(cfg) = state.core.sync_get_config() {
             state.sync_url_edit = TextEdit::new(cfg.server_url.clone());
-            state.sync_token_edit = TextEdit::new(cfg.auth_token.clone());
+            state.sync_token_edit = TextEdit::new(cfg.auth_token.clone()).secure();
             state.sync_status = if cfg.server_url.trim().is_empty() || cfg.auth_token.trim().is_empty() {
                 SyncStatus::Unconfigured
             } else {
@@ -743,6 +780,9 @@ impl AppState {
         state.refresh_lists();
         if let Some(first_id) = state.notes.first().map(|n| n.id.clone()) {
             state.select_note(&first_id);
+            // Desktop shows the selection beside the library. On a phone, let the user
+            // choose what to open instead of dropping them into the first pinned note.
+            state.mobile_pane = MobilePane::List;
         }
         state
     }
@@ -767,6 +807,10 @@ impl AppState {
             changed = true;
         }
         changed |= self.poll_clock(tx);
+        if self.palette_open && self.palette_mobile != self.window.get().mobile {
+            self.on_palette_query_changed();
+            changed = true;
+        }
 
         // 0. Pick up formatting-only mutations in `doc_edit` (⌘B, ⌘I, Tab indent, Backspace
         // unformat) that change marks/blocks without firing Rune's text-only `on_input_change`.
@@ -803,7 +847,8 @@ impl AppState {
             .filter(|(_, p)| !self.is_detached(&p.block.note_id))
             .filter_map(|(id, p)| due(p.deadline).then(|| id.clone()))
             .collect();
-        if !due_docs.is_empty() || !due_titles.is_empty() || !due_blocks.is_empty() {
+        let quick_add_due = self.quick_add_deadline.is_some_and(due);
+        if quick_add_due || !due_docs.is_empty() || !due_titles.is_empty() || !due_blocks.is_empty() {
             for id in due_docs {
                 self.flush_pending_doc(&id);
             }
@@ -813,6 +858,7 @@ impl AppState {
             for id in due_blocks {
                 self.flush_pending_block(&id);
             }
+            self.checkpoint_drafts();
             if self.has_unsaved_edits() {
                 next_wait = Some(next_wait.map_or(SAVE_RETRY, |wait| wait.min(SAVE_RETRY)));
             }
@@ -833,7 +879,11 @@ impl AppState {
             if rev != self.last_sync_revision {
                 self.last_sync_revision = rev;
                 if let Ok(cfg) = self.core.sync_get_config() {
+                    let keep_draft = self.sync_draft_dirty();
                     self.sync_config = cfg;
+                    if !keep_draft {
+                        self.discard_sync_draft();
+                    }
                 }
                 self.last_external_stamp = self.core.external_change_stamp();
                 self.reload_active_note_tracking_remote_flips();
@@ -1138,39 +1188,12 @@ impl AppState {
         self.flush_pending_edits();
     }
 
-    /// Keeps a Note's stored `title` derived from its first non-empty line (UpNote-style
-    /// unified headline) so sidebar rows, search, sync, and MCP always match Block 0.
-    fn sync_derived_note_title(&mut self) {
-        if self.detached_deleted_note {
-            return;
-        }
-        let Some((note_id, derived)) = self.active_note.as_ref().and_then(|n| {
-            if n.kind != "note" || n.trashed || self.pending_docs.contains_key(&n.id) {
-                return None;
-            }
-            let derived = crate::doc::doc_edit_title(&self.doc_edit);
-            (derived != n.title).then(|| (n.id.clone(), derived))
-        }) else {
-            return;
-        };
-        if let Ok(summary) = self
-            .core
-            .update_note_meta(&note_id, Some(&derived), None, None, None)
-        {
-            if let Some(active) = self.active_note.as_mut().filter(|n| n.id == note_id) {
-                active.apply_summary(summary);
-                self.title_edit = TextEdit::new(active.title.clone());
-            }
-            self.last_external_stamp = self.core.external_change_stamp();
-            self.refresh_lists();
-        }
-    }
-
     /// After every write that landed: tells sync, and ends a save error once nothing waits.
     /// Does not overwrite `last_external_stamp` (which `reload_active_note_preserve_edits`
     /// captures *before* `get_note`) so concurrent out-of-process MCP writes are never swallowed.
     fn notify_local_change(&mut self) {
-        self.sync_derived_note_title();
+        // Document saves update their own title atomically. An unrelated change
+        // (e.g. pinning a note) must never rewrite the current headline.
         if !self.has_unsaved_edits() {
             self.save_error = None;
         }
@@ -1202,6 +1225,12 @@ impl AppState {
                 .any(|p| !self.is_detached(&p.block.note_id))
     }
 
+    fn pending_for(&self, id: &str) -> bool {
+        self.pending_docs.contains_key(id)
+            || self.pending_titles.contains_key(id)
+            || self.pending_blocks.values().any(|p| p.block.note_id == id)
+    }
+
     /// Whether `note_id` is the open note, and another device deleted it for good.
     fn is_detached(&self, note_id: &str) -> bool {
         self.detached_deleted_note && self.active_note.as_ref().is_some_and(|n| n.id == note_id)
@@ -1214,7 +1243,7 @@ impl AppState {
     }
 
     /// Like [`Self::flush_pending_edits`], returning `true` when any queued edit conflicted with
-    /// a newer remote/MCP edit and was discarded.
+    /// a newer remote/MCP edit and was set aside for recovery.
     fn flush_pending_edits_checked(&mut self) -> bool {
         self.commit_typing_run();
         self.queue_doc_if_dirty(None);
@@ -1231,6 +1260,7 @@ impl AppState {
         for id in blocks {
             conflicted |= self.flush_pending_block(&id);
         }
+        self.checkpoint_drafts();
         conflicted
     }
 
@@ -1261,16 +1291,9 @@ impl AppState {
     /// (e.g. Android APK or macOS DMG) in the system handler.
     pub fn apply_or_open_update(&mut self, tx: &mut Tx) {
         match self.update_status.clone() {
-            UpdateStatus::ReadyToInstall { staged_app, .. } => {
-                self.finish_session_core();
-                match updater::spawn_macos_bundle_swap(&staged_app, true) {
-                    Ok(()) => {
-                        self.update_swap_spawned = true;
-                        std::process::exit(0);
-                    }
-                    Err(err) => {
-                        self.show_toast(err);
-                    }
+            UpdateStatus::ReadyToInstall { .. } => {
+                if !self.review_before_exit(ExitAction::Restart, tx) {
+                    self.restart_after_review(tx);
                 }
             }
             UpdateStatus::Available { download_url, .. } => {
@@ -1282,20 +1305,41 @@ impl AppState {
         }
     }
 
-    fn finish_session_core(&mut self) {
+    fn restart_after_review(&mut self, tx: &mut Tx) {
+        let UpdateStatus::ReadyToInstall { staged_app, .. } = self.update_status.clone() else {
+            return;
+        };
+        if !self.can_end_session(tx) || !self.finish_session_core() {
+            self.show_toast("Save your changes before restarting");
+            return;
+        }
+        match updater::spawn_macos_bundle_swap(&staged_app, true) {
+            Ok(()) => {
+                self.update_swap_spawned = true;
+                std::process::exit(0);
+            }
+            Err(err) => self.show_toast(err),
+        }
+    }
+
+    fn finish_session_core(&mut self) -> bool {
         self.stash_draft();
         self.flush_pending_edits();
-        self.leave_detached();
+        let detached_saved = self.leave_detached();
+        self.checkpoint_drafts();
+        if !detached_saved || self.has_unsaved_edits() || self.recovery.write_failed {
+            return false;
+        }
         // Nothing can be undone after this, so nothing is kept for it.
         self.undo_stack.clear();
         self.toast = None;
         self.discard_untouched_notes(None);
+        true
     }
 
     /// Before the app quits.
     pub fn finish_session(&mut self) {
-        self.finish_session_core();
-        if !self.update_swap_spawned
+        if self.finish_session_core() && !self.update_swap_spawned
             && let UpdateStatus::ReadyToInstall { staged_app, .. } = &self.update_status
         {
             if updater::spawn_macos_bundle_swap(staged_app, false).is_ok() {
@@ -1312,6 +1356,7 @@ impl AppState {
 
     /// Drops the steps of a note that is gone.
     fn forget_steps(&mut self, id: &str) {
+        self.recent_docs.retain(|(note, _)| note.id != id);
         self.undo_stack.retain(|s| s.undo.note_id() != id);
         self.redo_stack.retain(|u| u.note_id() != id);
     }
@@ -1349,7 +1394,7 @@ impl AppState {
         if note.kind == "note" {
             let derived = crate::doc::doc_edit_title(&self.doc_edit);
             note.title = derived;
-            let blocks = crate::doc::doc_edit_to_blocks(&self.doc_edit);
+            let blocks = crate::doc::blocks_for_save(&self.doc_edit, &note.blocks);
             note.blocks = blocks
                 .into_iter()
                 .enumerate()
@@ -1449,10 +1494,7 @@ impl AppState {
         if !self.is_detached(&id) {
             return true;
         }
-        let unsaved = self.pending_docs.contains_key(&id)
-            || self.pending_titles.contains_key(&id)
-            || self.pending_blocks.values().any(|p| p.block.note_id == id)
-            || !self.quick_add_edit.text.trim().is_empty();
+        let unsaved = self.pending_for(&id) || !self.quick_add_edit.text.trim().is_empty();
         if !unsaved {
             self.take_detached();
         } else if self.copy_detached().is_some() {
@@ -1463,7 +1505,7 @@ impl AppState {
     }
 
     /// Flushes a queued single-document Note edit atomically into Blood Core.
-    /// Returns `true` when the edit conflicted with a newer remote/MCP edit and was discarded.
+    /// Returns `true` when the edit conflicted and was set aside for recovery.
     fn flush_pending_doc(&mut self, note_id: &str) -> bool {
         let Some(pending) = self.pending_docs.get(note_id).cloned() else {
             return false;
@@ -1492,6 +1534,7 @@ impl AppState {
                     // inserted remote block, kind conversion, or Trash) appeared in `detail`.
                     let matches_saved = detail.kind == "note"
                         && !detail.trashed
+                        && detail.title == pending.title
                         && detail.blocks.len() == pending.blocks.len()
                         && detail.blocks.iter().zip(&pending.blocks).all(|(live, want)| {
                             live.block_type == want.block_type
@@ -1501,13 +1544,9 @@ impl AppState {
                         });
                     if !matches_saved {
                         let mut fresh = crate::doc::note_to_doc_edit(&detail);
-                        let prev_caret = self.doc_edit.range().1;
-                        let mut clamped = prev_caret.min(fresh.text.len());
-                        while clamped > 0 && !fresh.text.is_char_boundary(clamped) {
-                            clamped -= 1;
-                        }
-                        fresh.set_caret(clamped);
+                        crate::doc::keep_selection(&self.doc_edit, &mut fresh);
                         fresh.focused = self.doc_edit.focused;
+                        self.observed_doc = None;
                         self.doc_edit = fresh;
                     }
                     self.title_edit = TextEdit::new(detail.title.clone());
@@ -1518,7 +1557,8 @@ impl AppState {
                     }
                     self.active_note = Some(detail);
                 }
-                self.last_external_stamp = self.core.external_change_stamp();
+                // Leave the previous stamp in place. A different process may have
+                // edited another note between the commit and this refresh.
                 self.refresh_lists();
                 if let Some(worker) = &self.sync_worker {
                     worker.notify_local_change();
@@ -1526,6 +1566,7 @@ impl AppState {
                 false
             }
             Ok(None) => {
+                self.retain_conflict(note_id);
                 self.pending_docs.remove(note_id);
                 if self.active_note.as_ref().is_some_and(|n| n.id == note_id) {
                     self.reload_active_note_after_conflict();
@@ -1548,6 +1589,7 @@ impl AppState {
             }
             Err(_) if self.note_is_gone(note_id) => {
                 if !self.detach(note_id) {
+                    self.retain_conflict(note_id);
                     self.pending_docs.remove(note_id);
                 }
                 false
@@ -1573,6 +1615,7 @@ impl AppState {
             id,
             &pending.title,
             ExpectedText::PendingBaseline {
+                was_list: pending.was_list,
                 base_hlc: &pending.base_hlc,
                 base_text: &pending.base_title,
                 base_block_type: "",
@@ -1595,6 +1638,7 @@ impl AppState {
                 false
             }
             Ok(CasOutcome::Stale) => {
+                self.retain_conflict(id);
                 self.pending_titles.remove(id);
                 if self.active_typing.as_ref().is_some_and(|t| {
                     t.note_id == id && matches!(t.target, TextTarget::Title)
@@ -1623,6 +1667,7 @@ impl AppState {
             }
             Err(_) if self.note_is_gone(id) => {
                 if !self.detach(id) {
+                    self.retain_conflict(id);
                     self.pending_titles.remove(id);
                 }
                 false
@@ -1650,6 +1695,7 @@ impl AppState {
             block_id,
             &pending.content,
             ExpectedText::PendingBaseline {
+                was_list: pending.was_list,
                 base_hlc: &pending.base_hlc,
                 base_text: &pending.block.content,
                 base_block_type: &pending.block.block_type,
@@ -1665,6 +1711,7 @@ impl AppState {
                 false
             }
             Ok(CasOutcome::Stale) => {
+                self.retain_conflict(&note_id);
                 self.pending_blocks.remove(block_id);
                 if self.active_typing.as_ref().is_some_and(|t| {
                     matches!(&t.target, TextTarget::Block(id) if id == block_id)
@@ -1692,6 +1739,7 @@ impl AppState {
             }
             Err(_) if self.note_is_gone(&note_id) => {
                 if !self.detach(&note_id) {
+                    self.retain_conflict(&note_id);
                     self.pending_blocks.remove(block_id);
                 }
                 false
@@ -1734,9 +1782,16 @@ impl AppState {
 
     /// Empties the search and puts its mobile field away.
     pub fn clear_search(&mut self) {
+        self.reset_search();
+        self.refresh_lists();
+        if self.active_note.is_none() {
+            self.reconcile_active();
+        }
+    }
+
+    fn reset_search(&mut self) {
         self.mobile_search_edit = TextEdit::new("");
         self.mobile_search_open = false;
-        self.refresh_lists();
     }
 
     /// Whether the mobile list shows its search field.
@@ -1761,115 +1816,99 @@ impl AppState {
             && (!self.filter_tags.is_empty() || self.selected_tag.is_some())
     }
 
-    /// Tags counted within the current tab, most used first.
-    fn tags_in_tab(&self) -> Vec<TagCount> {
-        if self.filter_mode != FilterMode::Lists {
-            return self.tags.clone();
-        }
-        let lists = self
-            .core
-            .list_notes(&ListNotesParams {
-                kind: Some("list".to_string()),
-                ..Default::default()
-            })
-            .unwrap_or_default();
-        // `self.tags` is already in order; ties keep it.
-        let mut counts: Vec<TagCount> = self
-            .tags
-            .iter()
-            .map(|t| TagCount {
-                tag: t.tag.clone(),
-                count: lists.iter().filter(|n| n.tags.contains(&t.tag)).count() as i64,
-            })
-            .filter(|t| t.count > 0 || self.selected_tag.as_ref() == Some(&t.tag))
-            .collect();
-        counts.sort_by_key(|t| std::cmp::Reverse(t.count));
-        counts
-    }
-
+    /// Rebuild counts from the same two snapshots as the library. Typing in the
+    /// search field only needs the ranked hits, not another scan for each counter.
     pub fn refresh_lists(&mut self) {
-        if let Ok(tags) = self.core.list_tags() {
-            self.tags = tags;
-            // A tag no note has any more has no pill either, so its filter could never be cleared.
-            if let Some(tag) = &self.selected_tag
-                && !self.tags.iter().any(|t| t.tag == *tag)
-            {
-                self.selected_tag = None;
-            }
-        }
-        self.filter_tags = self.tags_in_tab();
-        let query = self.search_query();
-        let params = ListNotesParams {
-            tag: self.selected_tag.clone(),
-            kind: match self.filter_mode {
-                FilterMode::Lists => Some("list".to_string()),
-                _ => None,
-            },
-            trashed: Some(self.filter_mode == FilterMode::Trash),
-            query: if query.is_empty() {
-                None
-            } else {
-                Some(query.to_string())
-            },
+        let live = self.core.list_notes(&ListNotesParams::default());
+        let trash = self.core.list_notes(&ListNotesParams {
+            trashed: Some(true),
+            ..Default::default()
+        });
+        let (Ok(live), Ok(trash)) = (live, trash) else {
+            // Keep the last good library and counts during a transient read failure.
+            return;
         };
-        if let Ok(notes) = self.core.list_notes(&params) {
-            self.notes = notes;
+        self.recover_missing_lists(&live, &trash);
+        self.all_count = live.len();
+        self.lists_count = live.iter().filter(|n| n.kind == "list").count();
+        let trash_ids = trash.iter().map(|n| n.id.clone()).collect();
+        if self.confirm_empty_trash && self.trash_ids != trash_ids {
+            self.confirm_empty_trash = false;
+            self.show_toast("Trash changed. Review it before emptying.");
         }
-        self.search_hits = self.find_search_hits();
+        self.trash_ids = trash_ids;
+        self.trash_count = trash.len();
+        self.tags = tag_counts(live.iter());
+        self.filter_tags = match self.filter_mode {
+            FilterMode::All => self.tags.clone(),
+            FilterMode::Lists => tag_counts(live.iter().filter(|n| n.kind == "list")),
+            FilterMode::Trash => Vec::new(),
+        };
+        if let Some(tag) = &self.selected_tag
+            && !self.filter_tags.iter().any(|t| t.tag == *tag)
+        {
+            self.selected_tag = None;
+        }
+        if !self.search_query().is_empty() {
+            self.refresh_search_results();
+            return;
+        }
+        self.search_hits.clear();
         if self.filter_mode == FilterMode::Trash {
-            // One flat list: a pin only means something again once the note is restored.
+            self.notes = trash;
             self.notes.sort_by_key(|n| std::cmp::Reverse(n.updated_at));
+        } else {
+            self.notes = live.into_iter().filter(|n| self.in_view(n)).collect();
         }
-        // Keep unified view-menu counts accurate across All Notes / Lists / Trash.
-        self.all_count = self
-            .core
-            .list_notes(&ListNotesParams {
-                trashed: Some(false),
-                ..Default::default()
-            })
-            .map_or(0, |n| n.len());
-        self.lists_count = self
-            .core
-            .list_notes(&ListNotesParams {
-                kind: Some("list".to_string()),
-                trashed: Some(false),
-                ..Default::default()
-            })
-            .map_or(0, |n| n.len());
-        self.trash_count = self
-            .core
-            .list_notes(&ListNotesParams {
-                trashed: Some(true),
-                ..Default::default()
-            })
-            .map_or(0, |n| n.len());
     }
 
-    /// Where the search matched in each note outside Trash, readied for its row.
-    fn find_search_hits(&self) -> HashMap<String, SearchHit> {
+    fn in_view(&self, note: &NoteSummary) -> bool {
+        (self.filter_mode != FilterMode::Lists || note.kind == "list")
+            && self.selected_tag.as_ref().is_none_or(|tag| note.tags.contains(tag))
+    }
+
+    /// Keep the core's relevance order for both the displayed results and Return.
+    /// Search excludes Trash, so use its scoped list endpoint when browsing Trash.
+    pub fn refresh_search_results(&mut self) {
         let query = self.search_query();
-        if query.is_empty() || self.filter_mode == FilterMode::Trash {
-            return HashMap::new();
+        if query.is_empty() {
+            self.refresh_lists();
+        } else if self.filter_mode == FilterMode::Trash {
+            if let Ok(mut notes) = self.core.list_notes(&ListNotesParams {
+                trashed: Some(true),
+                query: Some(query.to_string()),
+                ..Default::default()
+            }) {
+                notes.sort_by_key(|n| std::cmp::Reverse(n.updated_at));
+                self.notes = notes;
+                self.search_hits.clear();
+            }
+        } else if let Ok(hits) = self.core.search_notes(query, Some(i64::from(i32::MAX))) {
+            let mut rows = Vec::new();
+            let mut matches = HashMap::new();
+            for hit in hits.into_iter().filter(|hit| self.in_view(&hit.note)) {
+                rows.push(hit.note.clone());
+                matches.insert(hit.note.id.clone(), show_match(hit, query));
+            }
+            self.notes = rows;
+            self.search_hits = matches;
         }
-        self.core
-            .search_notes(query, Some(i64::from(i32::MAX)))
-            .unwrap_or_default()
-            .into_iter()
-            .map(|hit| (hit.note.id.clone(), show_match(hit, query)))
-            .collect()
     }
 
     /// Opens a note from its row in the list. A search on mobile goes on to the text that
     /// matched, without taking focus, so no keyboard comes up over it.
     pub fn open_listed_note(&mut self, id: &str, tx: &mut Tx) {
         let hit = self.search_hits.get(id).map(|h| h.block_id.clone());
+        let query = self.search_query().to_owned();
         self.select_note(id);
-        if !self.window.get().mobile {
+        if self.active_note.as_ref().is_none_or(|note| note.id != id) {
             return;
         }
-        tx.blur();
-        if let Some(block_id) = hit {
-            self.reveal_block(&block_id, tx);
+        if self.window.get().mobile {
+            tx.blur();
+        }
+        if !query.is_empty() {
+            self.mark_search_hit(hit.as_deref().unwrap_or_default(), &query, tx);
         }
     }
 
@@ -1878,15 +1917,38 @@ impl AppState {
         let Some(block) = self.active_block(block_id) else {
             return;
         };
-        let row = if !self.active_is_list() {
-            "block-row"
-        } else if block.block_type == "todo" && block.checked {
+        let row = if block.block_type == "todo" && block.checked {
             self.completed_expanded = true;
             "todo-completed-row"
         } else {
             "todo-row"
         };
         tx.scroll_into_view(format!("{row}-{block_id}"));
+    }
+
+    /// Take the active note, keeping its editor if it has history. Pending drafts have their own
+    /// recovery path and cannot be identified by a saved snapshot alone.
+    fn leave_active_note(&mut self) {
+        let Some(note) = self.active_note.take() else {
+            return;
+        };
+        if note.kind != "note"
+            || note.trashed
+            || self.pending_for(&note.id)
+            || self.doc_edit.history_len() == (0, 0)
+            || self.doc_edit.preedit().is_some()
+            || self.doc_edit.text.len() > 1024 * 1024
+        {
+            return;
+        }
+        let mut edit = std::mem::take(&mut self.doc_edit);
+        edit.focused = false;
+        edit.set_caret(0);
+        edit.break_history_group();
+        if self.recent_docs.len() == MAX_RECENT_DOCS {
+            self.recent_docs.remove(0);
+        }
+        self.recent_docs.push((note, edit));
     }
 
     pub fn select_note(&mut self, id: &str) {
@@ -1896,14 +1958,44 @@ impl AppState {
             if !self.leave_detached() {
                 return;
             }
+            self.find = Default::default();
+            self.confirm_purge_active = false;
+            self.confirm_empty_trash = false;
+            self.overflow_open = false;
+            self.tag_popover_open = false;
+            self.slash_menu = None;
+            let reopening = self.window.get().mobile && self.mobile_pane == MobilePane::List;
+            self.mobile_pane = MobilePane::Editor;
+            if !detail.trashed && self.active_note.as_ref() == Some(&detail) {
+                // A row click in the current editor must not replace any of its text fields.
+                self.quick_add_drafts.remove(id);
+                if reopening {
+                    self.opened += 1;
+                    self.doc_edit.set_caret(0);
+                }
+                return;
+            }
             self.stash_draft();
-            if self.active_note.as_ref().is_none_or(|n| n.id != id) {
+            let switching = self.active_note.as_ref().is_none_or(|n| n.id != id);
+            if switching || reopening {
                 self.opened += 1;
             }
             self.discard_untouched_notes(Some(id));
+            // Take the target out before adding the outgoing editor, even if its revision is stale.
+            let cached = self
+                .recent_docs
+                .iter()
+                .position(|(note, _)| note.id == id)
+                .map(|index| self.recent_docs.remove(index))
+                .filter(|(note, _)| note == &detail)
+                .map(|(_, edit)| edit);
+            if switching {
+                self.leave_active_note();
+            }
             self.title_edit = TextEdit::new(detail.title.clone());
             self.block_edits.clear();
             self.quick_add_typed_at.clear();
+            self.observed_doc = None;
             for b in &detail.blocks {
                 self.block_edits
                     .insert(b.id.clone(), TextEdit::new(b.content.clone()));
@@ -1915,7 +2007,7 @@ impl AppState {
                     self.doc_edit =
                         crate::doc::pending_doc_to_edit(&pending.title, &pending.blocks);
                 } else {
-                    self.doc_edit = crate::doc::note_to_doc_edit(&detail);
+                    self.doc_edit = cached.unwrap_or_else(|| crate::doc::note_to_doc_edit(&detail));
                 }
             } else {
                 self.doc_edit = crate::doc::empty_doc_edit();
@@ -1928,17 +2020,11 @@ impl AppState {
             self.slash_dismissed = None;
             self.active_completed_id = None;
             self.active_divider_id = None;
-            self.confirm_purge_active = false;
-            self.confirm_empty_trash = false;
-            self.overflow_open = false;
-            self.tag_popover_open = false;
             self.active_note = Some(detail);
-            self.slash_menu = None;
             let draft = self.quick_add_drafts.remove(id).unwrap_or_default();
             let end = draft.len();
             self.quick_add_edit = TextEdit::new(draft);
             self.quick_add_edit.set_caret(end);
-            self.mobile_pane = MobilePane::Editor;
         }
     }
 
@@ -1947,9 +2033,12 @@ impl AppState {
         if !self.leave_detached() {
             return;
         }
+        self.find = Default::default();
         self.stash_draft();
         self.discard_untouched_notes(None);
-        self.active_note = None;
+        self.leave_active_note();
+        self.observed_doc = None;
+        self.doc_edit = crate::doc::empty_doc_edit();
         self.doc_focused = false;
         self.focused_block_id = None;
         self.pressed_checkbox = None;
@@ -1991,10 +2080,7 @@ impl AppState {
             .core
             .get_note(id)
             .is_ok_and(|n| !n.trashed && !n.pinned && is_blank(&n));
-        let unsaved = self.pending_docs.contains_key(id)
-            || self.pending_titles.contains_key(id)
-            || self.pending_blocks.values().any(|p| p.block.note_id == id);
-        if !untouched || unsaved || self.quick_add_drafts.contains_key(id) {
+        if !untouched || self.pending_for(id) || self.quick_add_drafts.contains_key(id) {
             return;
         }
         if self
@@ -2060,10 +2146,14 @@ impl AppState {
             self.last_external_stamp = pre_stamp;
             self.detached_deleted_note = false;
             let live_ids: HashSet<String> = detail.blocks.iter().map(|b| b.id.clone()).collect();
-            if detail.trashed {
-                let had_pending = self.pending_docs.remove(&id).is_some()
-                    || self.pending_titles.remove(&id).is_some()
-                    || self.pending_blocks.values().any(|p| p.block.note_id == id);
+            if detail.trashed || self.active_note.as_ref().is_some_and(|n| n.kind != detail.kind) {
+                let had_pending = self.pending_for(&id);
+                if self.active_is_list() && self.active_is_editable() {
+                    self.retain_quick_add(&id);
+                }
+                self.retain_conflict(&id);
+                self.pending_docs.remove(&id);
+                self.pending_titles.remove(&id);
                 self.pending_blocks.retain(|_, p| p.block.note_id != id);
                 if self.active_typing.as_ref().is_some_and(|t| t.note_id == id) {
                     self.active_typing = None;
@@ -2071,9 +2161,16 @@ impl AppState {
                 self.slash_menu = None;
                 self.overflow_open = false;
                 if had_pending {
-                    self.show_toast("Note moved to Trash on another device");
+                    self.show_toast(if detail.trashed {
+                        "Note moved to Trash on another device"
+                    } else {
+                        "Changed on another device"
+                    });
                 }
             } else {
+                if self.pending_blocks.iter().any(|(bid, p)| p.block.note_id == id && !live_ids.contains(bid)) {
+                    self.retain_conflict(&id);
+                }
                 self.pending_blocks
                     .retain(|bid, p| p.block.note_id != id || live_ids.contains(bid));
                 if self.active_typing.as_ref().is_some_and(|t| {
@@ -2117,15 +2214,12 @@ impl AppState {
                 if force_reload_doc
                     || fresh.text != self.doc_edit.text
                     || fresh.blocks() != self.doc_edit.blocks()
+                    || fresh.soft_breaks() != self.doc_edit.soft_breaks()
                     || fresh.marks() != self.doc_edit.marks()
                 {
-                    let prev_caret = self.doc_edit.range().1;
-                    let mut clamped = prev_caret.min(fresh.text.len());
-                    while clamped > 0 && !fresh.text.is_char_boundary(clamped) {
-                        clamped -= 1;
-                    }
-                    fresh.set_caret(clamped);
+                    crate::doc::keep_selection(&self.doc_edit, &mut fresh);
                     fresh.focused = self.doc_edit.focused && !detail.trashed;
+                    self.observed_doc = None;
                     self.doc_edit = fresh;
                 }
             }
@@ -2209,10 +2303,12 @@ impl AppState {
     /// Escape and Android's Back: closes the topmost overlay, then leaves the mobile editor for
     /// the list, then the list's search and tag. Returns `false` when there is nothing to go back from.
     pub fn go_back(&mut self) -> bool {
-        if self.palette_open {
+        if self.recovery.open() {
+            self.recovery.close();
+        } else if self.palette_open {
             self.close_palette();
         } else if self.sync_modal_open {
-            self.close_sync_modal();
+            self.cancel_pending_pair();
         } else if self.overflow_open {
             self.overflow_open = false;
         } else if self.tag_popover_open {
@@ -2224,6 +2320,8 @@ impl AppState {
         } else if self.confirm_empty_trash || self.confirm_purge_active {
             self.confirm_empty_trash = false;
             self.confirm_purge_active = false;
+        } else if self.find.open {
+            self.find = Default::default();
         } else if self.window.get().mobile && self.mobile_pane == MobilePane::Editor {
             self.return_to_list();
         } else if self.window.get().mobile && self.mobile_search_visible() {
@@ -2245,6 +2343,7 @@ impl AppState {
         }
         self.stash_draft();
         self.discard_untouched_notes(None);
+        self.find = Default::default();
         self.mobile_pane = MobilePane::List;
     }
 
@@ -2374,7 +2473,7 @@ impl AppState {
     pub fn go_to_filter(&mut self, mode: FilterMode) {
         self.close_overlays();
         self.set_sidebar_open(true);
-        self.set_filter_mode(mode);
+        self.select_view_mode(mode);
         if self.window.get().mobile {
             self.return_to_list();
         }
@@ -2432,6 +2531,7 @@ impl AppState {
     pub fn select_view_mode(&mut self, mode: FilterMode) {
         self.tag_popover_open = false;
         self.selected_tag = None;
+        self.reset_search();
         self.set_filter_mode(mode);
     }
 
@@ -2441,7 +2541,7 @@ impl AppState {
         self.close_overlays();
         self.tag_popover_open = open;
         self.tag_popover_selected = if let Some(tag) = &self.selected_tag {
-            self.tags
+            self.filter_tags
                 .iter()
                 .position(|t| &t.tag == tag)
                 .map_or(0, |i| 3 + i)
@@ -2457,14 +2557,14 @@ impl AppState {
     /// Moves the unified view & tag dropdown's highlighted row by `delta`, wrapping, and keeps it
     /// in view. Rows `0..3` are `All Notes`, `Lists`, `Trash`; `3..` are `#tags`.
     pub fn move_tag_selection(&mut self, delta: isize, tx: &mut Tx) {
-        let len = 3 + self.tags.len();
+        let len = 3 + self.filter_tags.len();
         self.tag_popover_selected =
             (self.tag_popover_selected as isize + delta).rem_euclid(len as isize) as usize;
         let key = match self.tag_popover_selected {
             0 => "filter-all".to_string(),
             1 => "filter-lists".to_string(),
             2 => "filter-trash".to_string(),
-            idx => format!("tag-pill-{}", self.tags[idx - 3].tag),
+            idx => format!("tag-pill-{}", self.filter_tags[idx - 3].tag),
         };
         tx.scroll_into_view(key);
     }
@@ -2476,7 +2576,7 @@ impl AppState {
             1 => self.select_view_mode(FilterMode::Lists),
             2 => self.select_view_mode(FilterMode::Trash),
             idx => {
-                if let Some(tag) = self.tags.get(idx - 3) {
+                if let Some(tag) = self.filter_tags.get(idx - 3) {
                     let tag = tag.tag.clone();
                     self.toggle_tag_filter(&tag);
                 }
@@ -2707,6 +2807,7 @@ impl AppState {
         self.pending_titles.insert(
             note_id,
             PendingTitleEdit {
+                was_list: self.active_is_list(),
                 title,
                 base_hlc,
                 base_title,
@@ -2719,7 +2820,7 @@ impl AppState {
     pub fn focus_body_from_title(&mut self, tx: &mut Tx) {
         self.flush_pending_edits();
         if self.active_is_list() {
-            tx.focus_when_shown("quick-add-input", false);
+            self.focus_quick_add(tx);
             return;
         }
         match self.nav_block_ids().first().cloned() {
@@ -2739,10 +2840,9 @@ impl AppState {
         let saved = self
             .core
             .update_note_meta(&id, None, Some(!pinned), None, None);
-        if let Some(summary) = self.landed(saved) {
-            if let Some(active) = self.active_note.as_mut() {
-                active.apply_summary(summary);
-            }
+        if self.landed(saved).is_some() {
+            // Reload compares the previous kind and title with the committed row.
+            // Applying the new metadata first would hide a concurrent conversion.
             self.reload_active_note_preserve_edits();
             self.notify_local_change();
         }
@@ -2762,6 +2862,10 @@ impl AppState {
             return;
         };
         let next_kind = if kind == "list" { "note" } else { "list" };
+        if self.pending_for(&id) {
+            self.show_toast("Retry saving your changes before converting");
+            return;
+        }
         let converted = self
             .core
             .convert_note_kind_atomic(&id, next_kind, &kind, None);
@@ -2815,9 +2919,7 @@ impl AppState {
         else {
             return;
         };
-        if self.pending_titles.contains_key(&id)
-            || self.pending_blocks.values().any(|p| p.block.note_id == id)
-        {
+        if self.pending_for(&id) {
             self.show_toast("Couldn't save changes — retry before moving to Trash");
             return;
         }
@@ -2839,10 +2941,14 @@ impl AppState {
         // The pin stays, so a restored note goes back to where it was.
         self.core
             .update_note_meta(id, None, None, Some(true), None)?;
+        if self.active_is_list() && !self.quick_add_edit.text.trim().is_empty() {
+            self.retain_quick_add(id);
+        }
         self.refresh_lists();
         self.notify_local_change();
         self.mobile_pane = MobilePane::List;
         self.select_neighbor_of(index);
+        self.recent_docs.retain(|(note, _)| note.id != id);
         Ok(())
     }
 
@@ -3562,6 +3668,7 @@ impl AppState {
         }
         if !self.active_is_editable() {
             if !self.is_detached(note_id) {
+                self.retain_conflict(note_id);
                 self.pending_titles.remove(note_id);
                 self.pending_blocks.retain(|_, p| p.block.note_id != note_id);
             }
@@ -3571,6 +3678,7 @@ impl AppState {
             if let TextTarget::Block(id) = target
                 && !self.block_edits.contains_key(id)
             {
+                self.retain_conflict(note_id);
                 self.pending_blocks.remove(id);
             }
             return Ok(ReplaceOutcome::Stale);
@@ -3584,11 +3692,12 @@ impl AppState {
                 let had_pending = pending.is_some();
                 let expected = match pending.as_ref() {
                     Some((hlc, base_text)) => ExpectedText::PendingBaseline {
+                        was_list: self.active_is_list(),
                         base_hlc: hlc,
                         base_text,
                         base_block_type: "",
                     },
-                    None => ExpectedText::FlushedText(from),
+                    None => ExpectedText::FlushedText { text: from, was_list: self.active_is_list() },
                 };
                 match self.core.cas_update_title(note_id, to, expected) {
                     Ok(CasOutcome::Applied(summary)) => {
@@ -3607,6 +3716,9 @@ impl AppState {
                         Ok(ReplaceOutcome::Applied)
                     }
                     Ok(CasOutcome::Stale) => {
+                        if had_pending {
+                            self.retain_conflict(note_id);
+                        }
                         self.pending_titles.remove(note_id);
                         self.reload_active_note_preserve_edits();
                         Ok(if had_pending {
@@ -3633,11 +3745,12 @@ impl AppState {
                 let had_pending = pending.is_some();
                 let expected = match pending.as_ref() {
                     Some((hlc, base_text, base_bt)) => ExpectedText::PendingBaseline {
+                        was_list: self.active_is_list(),
                         base_hlc: hlc,
                         base_text,
                         base_block_type: base_bt,
                     },
-                    None => ExpectedText::FlushedText(from),
+                    None => ExpectedText::FlushedText { text: from, was_list: self.active_is_list() },
                 };
                 match self.core.cas_upsert_block(note_id, id, to, expected) {
                     Ok(CasOutcome::Applied(saved)) => {
@@ -3652,6 +3765,9 @@ impl AppState {
                         Ok(ReplaceOutcome::Applied)
                     }
                     Ok(CasOutcome::Stale) => {
+                        if had_pending {
+                            self.retain_conflict(note_id);
+                        }
                         self.pending_blocks.remove(id);
                         self.reload_active_note_preserve_edits();
                         Ok(if had_pending {
@@ -3713,13 +3829,24 @@ impl AppState {
         let index = self.notes.iter().position(|n| n.id == id).unwrap_or(0);
         self.confirm_purge_active = false;
         let purged = self.core.purge_trash(Some(&id));
-        if self.landed(purged).is_some() {
-            self.refresh_lists();
-            self.notify_local_change();
-            self.mobile_pane = MobilePane::List;
-            self.select_neighbor_of(index);
-            self.show_toast("Note deleted");
+        if !matches!(&purged, Ok(result) if result.purged > 0) {
+            if purged.is_ok() || self.core.get_note(&id).is_ok_and(|n| !n.trashed)
+                || self.note_is_gone(&id)
+            {
+                self.refresh_lists();
+                self.reconcile_active();
+                self.show_toast("Trash changed. This note is no longer in Trash.");
+            } else {
+                self.landed(purged);
+            }
+            return;
         }
+        self.forget_steps(&id);
+        self.refresh_lists();
+        self.notify_local_change();
+        self.mobile_pane = MobilePane::List;
+        self.select_neighbor_of(index);
+        self.show_toast("Note deleted");
     }
 
     /// First step of `Empty Trash`: asks inline.
@@ -3732,9 +3859,18 @@ impl AppState {
         if !std::mem::take(&mut self.confirm_empty_trash) {
             return;
         }
+        let expected = self.trash_ids.clone();
         self.flush_pending_edits();
-        let purged = self.core.purge_trash(None);
-        if self.landed(purged).is_some() {
+        let purged = self.core.empty_confirmed_trash(&expected);
+        if let Some(result) = self.landed(purged) {
+            if result.is_none() {
+                self.refresh_lists();
+                self.reconcile_active();
+                self.show_toast("Trash changed. Review it before emptying.");
+                return;
+            }
+            self.quick_add_drafts.retain(|id, _| !expected.contains(id));
+            self.recent_docs.retain(|(n, _)| !expected.contains(&n.id));
             self.refresh_lists();
             self.notify_local_change();
             if self.active_note.as_ref().is_some_and(|n| n.trashed) {
@@ -3753,7 +3889,7 @@ impl AppState {
         };
         // Copying is the way out when saving fails, so it must have what only the screen has.
         let markdown = if note.kind == "note" {
-            crate::doc::doc_edit_to_markdown(&self.doc_edit)
+            crate::doc::blocks_to_markdown(&crate::doc::blocks_for_save(&self.doc_edit, &note.blocks))
         } else if self.detached_deleted_note || self.has_unsaved_edits() {
             render_note_markdown(note)
         } else {
@@ -3895,6 +4031,7 @@ impl AppState {
         self.pending_blocks.insert(
             block.id.clone(),
             PendingBlockEdit {
+                was_list: self.active_is_list(),
                 block: orig_block,
                 base_hlc,
                 content,
@@ -3976,6 +4113,7 @@ impl AppState {
             return WriteOutcome::Failed;
         };
         let Some(res) = applied else {
+            self.retain_conflict(&block.note_id);
             self.pending_blocks.remove(&block.id);
             self.reload_active_note_preserve_edits();
             self.show_toast("Changed on another device");
@@ -4196,6 +4334,10 @@ impl AppState {
             return WriteOutcome::Failed;
         };
         let Some(res) = applied else {
+            // Paste reaches this atomic operation before normal debounced typing.
+            // Retain every pasted line, including the text not yet in the queue.
+            self.queue_block(block.clone(), text.to_owned());
+            self.retain_conflict(&block.note_id);
             self.pending_blocks.remove(&block.id);
             self.reload_active_note_preserve_edits();
             self.show_toast("Changed on another device");
@@ -4238,7 +4380,7 @@ impl AppState {
                 }
                 None => {
                     self.focused_block_id = None;
-                    tx.focus_when_shown("quick-add-input", false);
+                    self.focus_quick_add(tx);
                 }
             }
         } else {
@@ -4476,86 +4618,78 @@ impl AppState {
         if !self.active_is_editable() || self.active_is_list() {
             return;
         }
-        let Some(note) = self.active_note.clone() else {
-            return;
-        };
 
-        // 1. Live Markdown prefix shortcuts on the active line (only when typing, never on undo/redo/paste).
-        let is_undo_or_paste = matches!(
-            tx.input_cause(),
-            Some(InputCause::Undo | InputCause::Redo | InputCause::Paste | InputCause::Drop)
-        );
-        let (sel_a, sel_b) = self.doc_edit.range();
-        if !is_undo_or_paste && sel_a == sel_b {
-            let line_idx = self.doc_edit.line_of_byte(sel_b);
-            let line_range = self.doc_edit.line_range(line_idx);
-            let cur_blk = self.doc_edit.active_block();
-            let can_trigger =
-                cur_blk == rune::Block::Paragraph || cur_blk == rune::Block::Heading(1);
-            if can_trigger && line_range.start <= sel_b && sel_b <= line_range.end {
-                let line_text = self.doc_edit.text[line_range.start..line_range.end].to_string();
-                if let Some((prefix_len, target_blk)) =
-                    crate::doc::detect_doc_markdown_shortcut(&line_text)
-                    && sel_b == line_range.start + prefix_len
-                {
-                    self.doc_edit
-                        .set_selection(line_range.start, line_range.start + prefix_len);
-                    self.doc_edit.insert("");
-                    if target_blk == rune::Block::Rule {
-                        self.doc_edit.insert_rule();
+        // A toolbar action has no input cause. Neither it nor a history replay should
+        // interpret restored text as a command.
+        let typing = matches!(tx.input_cause(), Some(InputCause::Typed | InputCause::ImeCommit));
+        let edit = &mut self.doc_edit;
+        if typing && !edit.has_extra_carets() && edit.anchor == edit.focus {
+            let line_index = edit.line_of_byte(edit.focus);
+            let r = edit.line_range(line_index);
+            let line = &edit.text[r.clone()];
+            let task = line.starts_with("[] ") || crate::doc::task_marker(line).is_some();
+            let block = edit.active_block();
+            if !edit.soft_breaks().contains(&(line_index as u32))
+                && (matches!(block, rune::Block::Paragraph | rune::Block::Heading(1))
+                || (task && matches!(block, rune::Block::Bullet(_))))
+                && let Some((len, target)) = crate::doc::detect_doc_markdown_shortcut(line)
+                && edit.focus == r.start + len
+            {
+                let checked = crate::doc::task_marker(line) == Some(true);
+                edit.undo_group(|edit| {
+                    edit.set_selection(r.start, r.start + len);
+                    if task {
+                        edit.insert(if checked { "[x] " } else { "[ ] " });
+                        if !matches!(block, rune::Block::Bullet(_)) {
+                            edit.set_block(target);
+                        }
                     } else {
-                        self.doc_edit.set_block(target_blk);
+                        edit.insert("");
+                        if target == rune::Block::Rule {
+                            edit.insert_rule();
+                        } else {
+                            edit.set_block(target);
+                        }
                     }
-                    self.slash_menu = None;
-                }
+                });
             }
         }
 
-        // 2. Slash menu trigger ("/" or "/<query>" at the start of the active non-code line).
-        self.update_doc_slash_menu();
-
-        // Optimistically update the sidebar row (leaving `active_note.title` at its committed DB
-        // baseline so reloads accurately compare committed DB state and `base_title` stays intact).
-        let blocks = crate::doc::doc_edit_to_blocks(&self.doc_edit);
-        let title = crate::doc::doc_edit_title(&self.doc_edit);
-        let preview = crate::doc::doc_edit_preview(&self.doc_edit);
-        if let Some(row) = self.notes.iter_mut().find(|n| n.id == note.id) {
-            row.title = title.clone();
-            row.preview = preview;
+        if typing || tx.input_cause() == Some(InputCause::Delete) {
+            self.update_doc_slash_menu();
+        } else {
+            self.slash_menu = None;
+            self.slash_dismissed = None;
         }
 
-        let (base_blocks, base_title) = self
-            .pending_docs
-            .get(&note.id)
-            .map(|p| (p.base_blocks.clone(), p.base_title.clone()))
-            .unwrap_or_else(|| (note.blocks.clone(), note.title.clone()));
-        self.pending_docs.insert(
-            note.id,
-            PendingDocEdit {
-                base_blocks,
-                base_title,
-                blocks,
-                title,
-                deadline: Instant::now() + Duration::from_millis(EDIT_DEBOUNCE_MS),
-            },
-        );
-        tx.wake_after(Duration::from_millis(EDIT_DEBOUNCE_MS));
+        self.queue_current_doc(Some(tx));
     }
 
-    /// Ensures formatting-only mutations in `doc_edit` (such as `⌘B`, `⌘I`, `Tab`/`Shift+Tab`
-    /// list indentation, or `Backspace` block unformatting — which modify marks/blocks without
-    /// changing text bytes or firing `on_input_change`) are queued into `pending_docs`.
+    /// Rune's inline formatting and indentation can change without a text change event.
     fn queue_doc_if_dirty(&mut self, tx: Option<&mut Tx>) {
-        if !self.active_is_editable() || self.active_is_list() {
-            return;
+        if self.doc_edit.history_len() != (0, 0) && self.active_is_editable() && !self.active_is_list() {
+            self.queue_current_doc(tx);
         }
+    }
+
+    fn queue_current_doc(&mut self, tx: Option<&mut Tx>) {
         let Some(note) = self.active_note.as_ref() else {
             return;
         };
-        if self.doc_edit.history_len() == (0, 0) && !self.pending_docs.contains_key(&note.id) {
-            return;
+        let edit = &self.doc_edit;
+        if let Some(previous) = &mut self.observed_doc {
+            if edit.text == previous.text && edit.blocks() == previous.blocks()
+                && edit.soft_breaks() == previous.soft_breaks() && edit.marks() == previous.marks()
+            {
+                return;
+            }
+            edit.refresh_view_snapshot_into(previous);
+        } else {
+            self.observed_doc = Some(edit.view_snapshot());
         }
-        let blocks = crate::doc::doc_edit_to_blocks(&self.doc_edit);
+        let source = self.pending_docs.get(&note.id)
+            .map_or(note.blocks.as_slice(), |p| &p.base_blocks);
+        let blocks = crate::doc::blocks_for_save(&self.doc_edit, source);
         let title = crate::doc::doc_edit_title(&self.doc_edit);
         let same_block = |a_bt: &str, a_c: &str, a_ck: bool, a_in: i64, b: &NewBlockInput| {
             a_bt == b.block_type && a_c == b.content && a_ck == b.checked && a_in == b.indent
@@ -4583,8 +4717,8 @@ impl AppState {
         let note_id = note.id.clone();
         let (base_blocks, base_title) = self
             .pending_docs
-            .get(&note_id)
-            .map(|p| (p.base_blocks.clone(), p.base_title.clone()))
+            .remove(&note_id)
+            .map(|p| (p.base_blocks, p.base_title))
             .unwrap_or_else(|| (note.blocks.clone(), note.title.clone()));
         let preview = crate::doc::doc_edit_preview(&self.doc_edit);
         if let Some(row) = self.notes.iter_mut().find(|n| n.id == note_id) {
@@ -4606,85 +4740,162 @@ impl AppState {
         }
     }
 
+    fn doc_slash_query(&self) -> Option<(usize, &str)> {
+        let edit = &self.doc_edit;
+        if edit.anchor != edit.focus || edit.has_extra_carets() {
+            return None;
+        }
+        let index = edit.line_of_byte(edit.focus);
+        if edit.soft_breaks().contains(&(index as u32)) {
+            return None;
+        }
+        let r = edit.line_range(index);
+        let query = edit.text[r.clone()].strip_prefix('/')?;
+        if edit.focus != r.end || query.contains(char::is_whitespace)
+            || edit.active_block() == rune::Block::Code
+        {
+            return None;
+        }
+        Some((r.start, query))
+    }
+
     fn update_doc_slash_menu(&mut self) {
-        let (a, b) = self.doc_edit.range();
-        if a != b || self.doc_edit.active_block() == rune::Block::Code {
-            if self
-                .slash_menu
-                .as_ref()
-                .is_some_and(|m| m.block_id == "note-doc-input")
-            {
-                self.slash_menu = None;
-            }
+        self.slash_menu = None;
+        let Some((start, query)) = self.doc_slash_query() else {
+            self.slash_dismissed = None;
+            return;
+        };
+        if self.slash_dismissed.as_deref() == Some("note-doc-input")
+            && self.doc_slash_trigger.0 == start
+        {
             return;
         }
-        let line_idx = self.doc_edit.line_of_byte(b);
-        let r = self.doc_edit.line_range(line_idx);
-        let line = &self.doc_edit.text[r.start..r.end];
-        if !line.starts_with('/') {
-            self.slash_dismissed = None;
+        self.slash_menu = Some(SlashMenuState {
+            block_id: "note-doc-input".to_string(),
+            query: query.to_string(),
+            selected: 0,
+            from_button: false,
+        });
+        self.slash_dismissed = None;
+        if self.filtered_slash_commands().is_empty() {
+            self.slash_menu = None;
+        } else {
+            self.doc_slash_trigger = (start, self.doc_edit.focus);
         }
-        if line.starts_with('/')
-            && !line.contains(char::is_whitespace)
-            && self.slash_dismissed.as_deref() != Some("note-doc-input")
-        {
-            let query = line[1..].to_string();
-            self.slash_menu = Some(SlashMenuState {
-                block_id: "note-doc-input".to_string(),
-                query,
-                selected: 0,
-                from_button: false,
-            });
-        } else if self
-            .slash_menu
-            .as_ref()
-            .is_some_and(|m| m.block_id == "note-doc-input" && !m.from_button)
-        {
+    }
+
+    /// Also validate immediately before dispatch. A programmatic selection change or a
+    /// menu press can arrive without a preceding Rune selection callback.
+    pub fn dismiss_stale_doc_slash(&mut self) {
+        let Some(menu) = self.slash_menu.as_ref().filter(|m| m.block_id == "note-doc-input") else {
+            return;
+        };
+        let (start, end) = self.doc_slash_trigger;
+        let current = if menu.from_button {
+            self.doc_edit.range() == (start, end)
+        } else {
+            self.doc_edit.focus == end && self.doc_slash_query() == Some((start, menu.query.as_str()))
+        };
+        if !current {
             self.slash_menu = None;
         }
     }
 
     pub fn apply_doc_slash_command(&mut self, block_type: &str, tx: &mut Tx) {
+        self.dismiss_stale_doc_slash();
         let Some(menu) = self.slash_menu.take() else {
             return;
         };
-        if !self.active_is_editable() || self.active_is_list() {
+        if menu.block_id != "note-doc-input" || !self.active_is_editable() || self.active_is_list() {
             return;
         }
-        if !menu.from_button {
-            let (_, b) = self.doc_edit.range();
-            let line_idx = self.doc_edit.line_of_byte(b);
-            let r = self.doc_edit.line_range(line_idx);
-            if self.doc_edit.text[r.start..r.end].starts_with('/') {
-                self.doc_edit.set_selection(r.start, r.end);
-                self.doc_edit.insert("");
+        self.doc_edit.undo_group(|edit| {
+            if !menu.from_button {
+                let (start, end) = self.doc_slash_trigger;
+                edit.set_selection(start, end);
+                edit.insert("");
             }
-        }
-        match block_type {
-            "h1" => self.doc_edit.set_block(rune::Block::Heading(1)),
-            "h2" => self.doc_edit.set_block(rune::Block::Heading(2)),
-            "h3" => self.doc_edit.set_block(rune::Block::Heading(3)),
-            "bullet" => self.doc_edit.set_block(rune::Block::Bullet(0)),
-            "numbered" => self.doc_edit.set_block(rune::Block::Numbered(0)),
-            "quote" => self.doc_edit.set_block(rune::Block::Quote),
-            "code" => self.doc_edit.set_block(rune::Block::Code),
-            "divider" => self.doc_edit.insert_rule(),
-            "todo" => {
-                self.doc_edit.set_block(rune::Block::Bullet(0));
-                let (_, b) = self.doc_edit.range();
-                let r = self.doc_edit.line_range(self.doc_edit.line_of_byte(b));
-                if !self.doc_edit.text[r.start..r.end].starts_with("[ ] ")
-                    && !self.doc_edit.text[r.start..r.end].starts_with("[x] ")
-                {
-                    self.doc_edit.set_caret(r.start);
-                    self.doc_edit.insert("[ ] ");
-                    self.doc_edit.set_caret(r.end + 4);
-                }
+            match block_type {
+                "h1" => edit.set_block(rune::Block::Heading(1)),
+                "h2" => edit.set_block(rune::Block::Heading(2)),
+                "h3" => edit.set_block(rune::Block::Heading(3)),
+                "bullet" => edit.set_block(rune::Block::Bullet(0)),
+                "numbered" => edit.set_block(rune::Block::Numbered(0)),
+                "quote" => edit.set_block(rune::Block::Quote),
+                "code" => edit.set_block(rune::Block::Code),
+                "divider" => edit.insert_rule(),
+                "todo" => Self::make_doc_tasks(edit),
+                _ => edit.set_block(rune::Block::Paragraph),
             }
-            _ => self.doc_edit.set_block(rune::Block::Paragraph),
-        }
+        });
         self.on_doc_changed(tx);
         tx.focus_when_shown("note-doc-input", false);
+    }
+
+    /// Work backwards so each line's original offsets stay valid. Keep the selection on
+    /// the original text, including its direction, when invoked from the formatting bar.
+    fn make_doc_tasks(edit: &mut TextEdit) {
+        let (start, end) = edit.range();
+        let mut line = edit.line_of_byte(start);
+        while line > 0 && edit.soft_breaks().contains(&(line as u32)) {
+            line -= 1;
+        }
+        let first = edit.line_range(line).start;
+        let (mut anchor, mut focus) = (edit.anchor, edit.focus);
+        for p in edit.paragraphs().into_iter().rev() {
+            let at = p.range.start;
+            if p.soft_break || at < first || at > end || (at == end && start != end)
+                || p.block == rune::Block::Rule
+            {
+                continue;
+            }
+            let level = match p.block {
+                rune::Block::Bullet(l) | rune::Block::Numbered(l) => l,
+                _ => 0,
+            };
+            edit.set_caret(at);
+            edit.set_block(rune::Block::Bullet(level));
+            if crate::doc::task_marker(&edit.text[p.range]).is_none() {
+                edit.insert("[ ] ");
+                if anchor >= at {
+                    anchor += 4;
+                }
+                if focus >= at {
+                    focus += 4;
+                }
+            }
+        }
+        edit.set_selection(anchor, focus);
+    }
+
+    /// A pointer must hit the marker itself. A keyboard command acts on the caret line.
+    pub fn toggle_doc_task(&mut self, glyph: Option<usize>, tx: &mut Tx) -> bool {
+        if !self.active_is_editable() || self.active_is_list() {
+            return false;
+        }
+        let edit = &mut self.doc_edit;
+        let mut line = edit.line_of_byte(glyph.unwrap_or(edit.focus));
+        while line > 0 && edit.soft_breaks().contains(&(line as u32)) {
+            line -= 1;
+        }
+        let r = edit.line_range(line);
+        let at = r.start;
+        if !matches!(edit.blocks().get(line), Some(rune::Block::Bullet(_)))
+            || glyph.is_some_and(|byte| byte >= at + 3)
+        {
+            return false;
+        }
+        let Some(checked) = crate::doc::task_marker(&edit.text[r]) else {
+            return false;
+        };
+        edit.undo_group(|edit| {
+            let carets = edit.snapshot_carets();
+            edit.set_selection(at + 1, at + 2);
+            edit.insert(if checked { " " } else { "x" });
+            edit.restore_carets(&carets);
+        });
+        self.on_doc_changed(tx);
+        true
     }
 
     pub fn toggle_doc_heading(&mut self, tx: &mut Tx) {
@@ -4734,6 +4945,7 @@ impl AppState {
             return;
         }
         self.slash_dismissed = None;
+        self.doc_slash_trigger = self.doc_edit.range();
         self.slash_menu = Some(SlashMenuState {
             block_id: "note-doc-input".to_string(),
             query: String::new(),
@@ -4930,7 +5142,7 @@ impl AppState {
         if self.active_is_list() {
             // On mobile quick-add is already in view, and a stray tap shouldn't open a keyboard.
             if !self.window.get().mobile {
-                tx.focus_when_shown("quick-add-input", false);
+                self.focus_quick_add(tx);
             }
             return;
         }
@@ -4972,7 +5184,7 @@ impl AppState {
         if content.trim().is_empty() {
             if is_list && existing.block_type == "todo" {
                 self.delete_block_by_id(block_id);
-                tx.focus_when_shown("quick-add-input", false);
+                self.focus_quick_add(tx);
                 return;
             }
             if is_item || existing.block_type == "quote" {
@@ -5177,6 +5389,7 @@ impl AppState {
             return WriteOutcome::Failed;
         };
         let Some(res) = applied else {
+            self.retain_conflict(&original.note_id);
             self.pending_blocks.remove(&original.id);
             self.reload_active_note_preserve_edits();
             self.show_toast("Changed on another device");
@@ -5312,7 +5525,7 @@ impl AppState {
                         Some(next) => self.focus_block_at(&next, 0, tx),
                         None => {
                     self.focused_block_id = None;
-                    tx.focus_when_shown("quick-add-input", false);
+                    self.focus_quick_add(tx);
                 }
                     }
                 }
@@ -5481,6 +5694,9 @@ impl AppState {
             return;
         };
         let Some(res) = applied else {
+            if had_pending {
+                self.retain_conflict(&updated.note_id);
+            }
             self.pending_blocks.remove(block_id);
             self.reload_active_note_preserve_edits();
             let trashed = self
@@ -5737,11 +5953,19 @@ impl AppState {
                 }
                 None => {
                     self.focused_block_id = None;
-                    tx.focus_when_shown("quick-add-input", false);
+                    self.focus_quick_add(tx);
                 }
             }
         }
         true
+    }
+
+    pub fn focus_quick_add(&mut self, tx: &mut Tx) {
+        // Find occupies the mobile dock in place of quick-add.
+        if self.window.get().mobile {
+            self.find = Default::default();
+        }
+        tx.focus_when_shown("quick-add-input", false);
     }
 
     pub fn add_quick_todo(&mut self, tx: &mut Tx) {
@@ -5749,6 +5973,8 @@ impl AppState {
         let Some(note_id) = self.active_note.as_ref().map(|n| n.id.clone()) else {
             return;
         };
+        // The Add button preserves focus, so Rune won't commit the visible word on blur.
+        self.quick_add_edit.finish_composition();
         let entries = quick_add_items(&self.quick_add_edit.text);
         if entries.is_empty() {
             return;
@@ -5756,44 +5982,43 @@ impl AppState {
         if !self.active_is_editable() {
             return;
         }
-        let has_metadata = entries.iter().any(|e| e.checked || e.indent > 0);
-        let added = if has_metadata {
-            let plan = AtomicBlockPlan {
+        let plan = AtomicBlockPlan {
+            note_id: note_id.clone(),
+            guards: vec![BlockGuard::List],
+            upserts: entries.into_iter().map(|e| UpsertBlockParams {
                 note_id: note_id.clone(),
-                guards: Vec::new(),
-                upserts: entries
-                    .iter()
-                    .map(|e| UpsertBlockParams {
-                        note_id: note_id.clone(),
-                        id: None,
-                        position: None,
-                        block_type: "todo".to_string(),
-                        content: e.content.clone(),
-                        checked: Some(e.checked),
-                        indent: Some(e.indent),
-                        props_json: None,
-                    })
-                    .collect(),
-                deletes: Vec::new(),
-                baseline_merge: None,
-            };
-            self.core
-                .apply_atomic_block_plan(&plan)
-                .map(|opt| opt.map(|r| r.upserted).unwrap_or_default())
-        } else {
-            let texts: Vec<String> = entries.into_iter().map(|e| e.content).collect();
-            self.core.add_todo_items(&note_id, &texts)
+                id: None,
+                position: None,
+                block_type: "todo".to_string(),
+                content: e.content,
+                checked: Some(e.checked),
+                indent: Some(e.indent),
+                props_json: None,
+            }).collect(),
+            deletes: Vec::new(),
+            baseline_merge: None,
         };
-        if let Some(added) = self.landed(added)
-            && !added.is_empty()
-        {
+        let result = self.core.apply_atomic_block_plan(&plan);
+        let Some(applied) = self.landed(result) else {
+            self.checkpoint_drafts();
+            return;
+        };
+        let Some(added) = applied.map(|p| p.upserted) else {
+            self.retain_quick_add(&note_id);
+            self.reload_active_note_preserve_edits();
+            self.show_toast("List changed on another device");
+            return;
+        };
+        if !added.is_empty() {
             self.quick_add_edit = TextEdit::new("");
+            self.quick_add_drafts.remove(&note_id);
+            self.checkpoint_drafts();
             self.reload_active_note_preserve_edits();
             self.notify_local_change();
             if let Some(item) = added.iter().rev().find(|b| !b.checked).or_else(|| added.last()) {
-                tx.scroll_into_view(format!("todo-row-{}", item.id));
+                self.reveal_block(&item.id, tx);
             }
-            tx.focus_when_shown("quick-add-input", false);
+            self.focus_quick_add(tx);
             self.push_undo(Undo::AddQuickTodos {
                 note_id,
                 items: added,
@@ -5804,6 +6029,10 @@ impl AppState {
     /// Every change to quick-add. Pasted lines are a list already, so they go straight in.
     pub fn on_quick_add_changed(&mut self, tx: &mut Tx) {
         self.note_quick_add_typing(tx);
+        if self.recovery.has_file() {
+            self.quick_add_deadline = Some(Instant::now() + Duration::from_millis(EDIT_DEBOUNCE_MS));
+            tx.wake_after(Duration::from_millis(EDIT_DEBOUNCE_MS));
+        }
         if self.quick_add_edit.text.trim().contains('\n') {
             self.add_quick_todo(tx);
         }
@@ -5925,10 +6154,18 @@ impl AppState {
         self.palette_open = false;
     }
 
-    /// Rebuilds the palette's entries for the current query and selects the first.
+    /// Never preselect a destructive action as the user narrows a search.
     pub fn on_palette_query_changed(&mut self) {
+        self.palette_mobile = self.window.get().mobile;
         self.palette_entries = self.find_palette_entries();
-        self.palette_index = 0;
+        self.palette_index = if matches!(
+            self.palette_entries.first(),
+            Some(PaletteEntry::Command { id: "trash", .. })
+        ) {
+            self.palette_entries.len()
+        } else {
+            0
+        };
     }
 
     /// Moves the palette selection by `delta`, wrapping, and keeps it in view.
@@ -5937,8 +6174,11 @@ impl AppState {
         if len == 0 {
             return;
         }
-        self.palette_index =
-            (self.palette_index as isize + delta).rem_euclid(len as isize) as usize;
+        self.palette_index = if self.palette_index >= len && delta > 0 {
+            0
+        } else {
+            (self.palette_index as isize + delta).rem_euclid(len as isize) as usize
+        };
         if self.palette_index == 0 {
             // Bring the first section's header back too.
             tx.scroll_to_y("palette-scroll", 0.0);
@@ -5951,6 +6191,9 @@ impl AppState {
     pub fn execute_palette_index(&mut self, index: usize, tx: &mut Tx) {
         if let Some(entry) = self.palette_entries.get(index).cloned() {
             self.execute_palette_entry(entry, tx);
+        } else if !self.palette_entries.is_empty() {
+            // Return arms the row when the only match is destructive.
+            self.palette_index = 0;
         }
     }
 
@@ -6023,7 +6266,8 @@ impl AppState {
             ("new_note", "New Note", "⌘N", "create"),
             ("new_list", "New List", "⌘⇧L", "create shopping todo to-do"),
         ];
-        if let Some(note) = &self.active_note {
+        let visible = !self.window.get().mobile || self.mobile_pane == MobilePane::Editor;
+        if let Some(note) = self.active_note.as_ref().filter(|_| visible) {
             if !note.trashed {
                 let pin = if note.pinned { "Unpin Note" } else { "Pin Note" };
                 let convert = if note.kind == "list" {
@@ -6035,15 +6279,16 @@ impl AppState {
                 commands.push(("toggle_kind", convert, "", "shopping todo to-do"));
             }
             commands.push(("copy_markdown", "Copy Markdown", "", "export"));
-            if !note.trashed {
-                commands.push(("trash", "Move to Trash", "⌘⌫", "delete remove"));
-            }
+            commands.push(("find", if note.kind == "list" { "Find in List" } else { "Find in Note" }, "⌘F", "search"));
         }
         commands.extend([
             ("go_all", "Go to All Notes", "⌘1", ""),
             ("go_lists", "Go to Lists", "⌘2", "shopping todo to-do"),
             ("go_trash", "Go to Trash", "⌘3", "deleted"),
         ]);
+        if visible && self.active_is_editable() {
+            commands.push(("trash", "Move to Trash", "⌘⌫", "delete remove"));
+        }
         if !self.window.get().mobile {
             commands.push(("toggle_sidebar", "Toggle Sidebar", "⌘\\", "hide show"));
         }
@@ -6082,51 +6327,56 @@ impl AppState {
 
     /// Puts the caret in the open note: at `query` in the block that matched, or at its start.
     fn focus_match(&mut self, block_id: &str, query: &str, tx: &mut Tx) {
+        let caret = self.mark_search_hit(block_id, query, tx);
+        if self.window.get().mobile || !self.active_is_editable() {
+            tx.blur();
+            return;
+        }
         if !self.active_is_list() {
-            if !self.active_is_editable() {
-                return;
-            }
-            let caret = if block_id.is_empty() {
-                0
-            } else {
-                find_word(&self.doc_edit.text, query).unwrap_or(0)
-            };
             self.doc_edit.set_caret(caret);
             self.doc_focused = true;
             tx.focus_when_shown("note-doc-input", false);
             return;
         }
         if let Some(block) = self.active_block(block_id).cloned() {
-            if self.active_is_editable() && self.nav_block_ids().iter().any(|id| id == block_id) {
-                let caret = find_word(&self.block_text(&block), query).unwrap_or(0);
+            if self.nav_block_ids().iter().any(|id| id == block_id) {
                 self.focus_block_at(block_id, caret, tx);
                 return;
             }
             if block.block_type == "todo" && block.checked {
-                self.reveal_block(block_id, tx);
+                tx.blur();
                 return;
             }
         }
-        if !self.active_is_editable() {
-            return;
-        }
-        tx.focus_when_shown("quick-add-input", false);
+        self.focus_quick_add(tx);
     }
 
     pub fn execute_palette_entry(&mut self, entry: PaletteEntry, tx: &mut Tx) {
+        // A resize or external change may invalidate a row between drawing it and
+        // the Return/click handler. Never run a command on a hidden selection.
+        if let PaletteEntry::Command { id, label, .. } = &entry
+            && !self.palette_commands().iter().any(|(key, name, ..)| key == id && name == label)
+        {
+            self.on_palette_query_changed();
+            return;
+        }
         self.palette_open = false;
         match entry {
             PaletteEntry::Note(hit) => {
                 self.filter_mode = FilterMode::All;
                 self.selected_tag = None;
+                self.reset_search();
                 self.refresh_lists();
                 self.select_note(&hit.note.id);
-                let query = self.palette_edit.text.clone();
-                self.focus_match(&hit.block_id, &query, tx);
+                if self.active_note.as_ref().is_some_and(|n| n.id == hit.note.id) {
+                    let query = self.palette_edit.text.clone();
+                    self.focus_match(&hit.block_id, &query, tx);
+                }
             }
             PaletteEntry::Tag(tc) => {
                 self.filter_mode = FilterMode::All;
                 self.selected_tag = Some(tc.tag);
+                self.reset_search();
                 tx.motion_curve(crate::ui::sidebar_motion());
                 self.set_sidebar_open(true);
                 self.refresh_lists();
@@ -6142,6 +6392,7 @@ impl AppState {
                 "toggle_pin" => self.toggle_pin_active(),
                 "toggle_kind" => self.toggle_kind_active(),
                 "copy_markdown" => self.export_active_markdown(tx),
+                "find" => self.open_find(tx),
                 "trash" => self.trash_active(),
                 "go_all" => self.go_to_filter(FilterMode::All),
                 "go_lists" => self.go_to_filter(FilterMode::Lists),
@@ -6167,12 +6418,13 @@ impl AppState {
     pub fn open_sync_modal(&mut self) {
         self.flush_pending_edits();
         self.close_overlays();
+        let keep_draft = self.sync_draft_dirty();
         if let Ok(cfg) = self.core.sync_get_config() {
-            self.sync_url_edit = TextEdit::new(cfg.server_url.clone());
-            self.sync_token_edit = TextEdit::new(cfg.auth_token.clone());
             self.sync_config = cfg;
+            if !keep_draft {
+                self.discard_sync_draft();
+            }
         }
-        self.sync_pair_edit = TextEdit::new("");
         if let Some(worker) = &self.sync_worker {
             self.sync_status = worker.status();
         }
@@ -6181,74 +6433,92 @@ impl AppState {
 
     pub fn close_sync_modal(&mut self) {
         self.sync_modal_open = false;
-        self.sync_token_revealed = false;
         self.sync_form_error = None;
         self.pending_pair = None;
     }
 
-    /// A temporary session has nothing worth syncing, and would lose the settings anyway.
+    pub fn sync_draft_dirty(&self) -> bool {
+        !self.sync_pair_edit.text.is_empty()
+            || self.sync_url_edit.text != self.sync_config.server_url
+            || self.sync_token_edit.text != self.sync_config.auth_token
+    }
+
+    pub fn discard_sync_draft(&mut self) {
+        self.sync_pair_edit = TextEdit::new("").secure();
+        self.sync_url_edit = TextEdit::new(self.sync_config.server_url.clone());
+        self.sync_token_edit = TextEdit::new(self.sync_config.auth_token.clone()).secure();
+        self.sync_form_error = None;
+    }
+
     fn sync_is_refused(&mut self) -> bool {
         if self.is_temporary_session {
             self.sync_form_error =
-                Some("This session is temporary, so it can't sync. Restart Blood Notes.".into());
+                Some("Sync is off. Copy your work before restarting Blood Notes.".into());
         }
         self.is_temporary_session
     }
 
     pub fn save_sync_config(&mut self) {
+        self.submit_sync_form(SyncAction::Save);
+    }
+
+    pub fn trigger_sync_now(&mut self) {
+        self.submit_sync_form(SyncAction::SyncNow);
+    }
+
+    pub fn apply_pasted_pairing_uri(&mut self) {
+        self.submit_sync_form(SyncAction::Pair);
+    }
+
+    fn submit_sync_form(&mut self, action: SyncAction) {
+        if self.pending_pair.is_some() || self.sync_is_refused() {
+            return;
+        }
         self.sync_form_error = None;
-        if self.sync_is_refused() {
-            return;
-        }
-        // A pasted pairing URI is newer than what the other two fields say.
-        let pasted = self.sync_pair_edit.text.trim().to_string();
-        if !pasted.is_empty() {
-            self.apply_pairing_uri(&pasted);
-            return;
-        }
-        // If user pasted a `bloodnotes://pair?...` URI directly into Server URL, auto-parse it!
-        let url_trimmed = self.sync_url_edit.text.trim().to_string();
-        if url_trimmed.starts_with("bloodnotes://pair") {
-            let _ = self.apply_pairing_uri(&url_trimmed);
-            return;
-        }
-
-        let token_trimmed = self.sync_token_edit.text.trim().to_string();
-        match self.core.sync_patch_config(
-            Some(&url_trimmed),
-            Some(&token_trimmed),
-            None,
-            None,
-        ) {
-            Ok(saved) => {
-                self.sync_config = saved;
-                if let Some(worker) = &self.sync_worker {
-                    worker.notify_config_changed();
-                    self.sync_status = worker.status();
-                } else if self.sync_config.server_url.is_empty()
-                    || self.sync_config.auth_token.is_empty()
-                {
-                    self.sync_status = SyncStatus::Unconfigured;
-                }
-                self.show_toast("Sync settings saved");
-            }
-            Err(err) => self.sync_form_error = Some(err),
-        }
-    }
-
-    /// The shareable pairing link, once both the server URL and token are filled in.
-    pub fn pairing_uri(&self) -> Option<String> {
+        let pasted = self.sync_pair_edit.text.trim();
         let url = self.sync_url_edit.text.trim();
-        let tok = self.sync_token_edit.text.trim();
-        (!url.is_empty() && !tok.is_empty()).then(|| format_pairing_uri(url, tok))
+        let token = self.sync_token_edit.text.trim();
+        // A pasted link always takes precedence over the manual fields.
+        if !pasted.is_empty() || url.starts_with("bloodnotes:") {
+            let uri = if pasted.is_empty() { url } else { pasted };
+            self.review_link(parse_pairing_uri(uri), action);
+        } else if action == SyncAction::Pair && url.is_empty() && token.is_empty() {
+            self.sync_form_error = Some("Paste a pairing URI first.".into());
+        } else if let Err(message) = validate_sync_config(url, token) {
+            self.sync_form_error = Some(message.into());
+        } else {
+            let pair = PairingConfig {
+                server_url: url.into(),
+                auth_token: token.into(),
+            };
+            // Only an exact match with the current saved destination can skip review.
+            let Ok(saved) = self.core.sync_get_config() else {
+                self.sync_form_error = Some("Couldn’t read sync settings. Try again.".into());
+                return;
+            };
+            self.sync_config = saved;
+            if self.sync_config.server_url != url || self.sync_config.auth_token != token {
+                self.review_pair(pair, action);
+            } else {
+                self.persist_sync_config(&pair, action);
+            }
+        }
     }
 
-    /// `pairing_uri` as shown on screen: the token stays masked until it is revealed.
+    /// Only share the saved pair, never a draft host with another server's token.
+    pub fn pairing_uri(&self) -> Option<String> {
+        if self.sync_draft_dirty() || self.pending_pair.is_some() || self.is_temporary_session {
+            return None;
+        }
+        let url = self.sync_config.server_url.trim();
+        let tok = self.sync_config.auth_token.trim();
+        validate_sync_config(url, tok).ok()?;
+        Some(format_pairing_uri(url, tok))
+    }
+
+    /// Only the explicit copy action should expose the complete URI.
     pub fn pairing_uri_display(&self) -> Option<String> {
         let uri = self.pairing_uri()?;
-        if self.sync_token_revealed {
-            return Some(uri);
-        }
         let (head, _) = uri.split_once("&token=")?;
         Some(format!("{head}&token=••••••••"))
     }
@@ -6261,147 +6531,223 @@ impl AppState {
         self.show_toast("Pairing URI copied");
     }
 
-    /// Applies a `bloodnotes://pair?url=<encoded>&token=<encoded>` URI the person gave us,
-    /// persisting config and waking the live `SyncWorker`. A link the system opened goes
-    /// through `handle_open_url`, which asks first.
-    pub fn apply_pairing_uri(&mut self, uri: &str) -> bool {
-        self.sync_form_error = None;
-        if self.sync_is_refused() {
-            return false;
-        }
-        match parse_pairing_uri(uri) {
-            Ok(parsed) => {
-                self.sync_url_edit = TextEdit::new(parsed.server_url.clone());
-                self.sync_token_edit = TextEdit::new(parsed.auth_token.clone());
-                self.sync_pair_edit = TextEdit::new("");
-                let saved = self.core.sync_patch_config(
-                    Some(&parsed.server_url),
-                    Some(&parsed.auth_token),
-                    None,
-                    None,
-                );
-                match saved {
-                    Ok(saved) => self.sync_config = saved,
-                    Err(err) => {
-                        self.sync_form_error = Some(err);
-                        return false;
-                    }
-                }
-                if let Some(worker) = &self.sync_worker {
-                    worker.notify_config_changed();
-                    self.sync_status = SyncStatus::Syncing;
-                } else {
-                    self.sync_status = SyncStatus::Synced {
-                        last_sync_ms: now_ms(),
-                        server_seq: self.sync_config.last_server_seq,
-                    };
-                }
-                self.show_toast("Device paired — syncing");
-                true
-            }
-            Err(err) => {
-                self.sync_form_error = Some(err);
-                false
-            }
-        }
-    }
-
-    /// Applies whatever pairing URI is currently pasted into the Sync Modal's Pairing input.
-    pub fn apply_pasted_pairing_uri(&mut self) {
-        let raw = self.sync_pair_edit.text.trim().to_string();
-        if raw.is_empty() {
-            self.sync_form_error = Some("Paste a bloodnotes://pair?... URI first".to_string());
-            return;
-        }
-        self.apply_pairing_uri(&raw);
-    }
-
-    /// Handles OS deep links delivered to `App::on_open_url`. Any page can open one, so it only
-    /// asks: nothing is saved or synced before `confirm_pending_pair`.
+    /// Links can come from any page. They can open a review but never commit settings.
     pub fn handle_open_url(&mut self, url: &str) {
         let url = url.trim();
         if !url.starts_with("bloodnotes://pair") {
             return;
         }
         self.open_sync_modal();
-        if self.sync_is_refused() {
+        if !self.sync_is_refused() {
+            self.review_link(parse_pairing_uri(url), SyncAction::OpenLink);
+        }
+    }
+
+    fn review_link(&mut self, parsed: Result<PairingConfig, String>, action: SyncAction) {
+        let Ok(pair) = parsed else {
+            self.sync_form_error =
+                Some("Use a pairing URI with an HTTP(S) server URL and token.".into());
+            return;
+        };
+        if let Err(message) = validate_sync_config(&pair.server_url, &pair.auth_token) {
+            self.sync_form_error = Some(message.into());
             return;
         }
-        match parse_pairing_uri(url) {
-            Ok(pair) => self.pending_pair = Some(pair),
-            Err(err) => self.sync_form_error = Some(err),
+        self.review_pair(pair, action);
+    }
+
+    fn review_pair(&mut self, pair: PairingConfig, action: SyncAction) {
+        self.pending_pair = Some(pair);
+        self.pending_pair_action = action;
+        self.sync_form_error = None;
+    }
+
+    pub fn request_disconnect(&mut self) {
+        if self.pending_pair.is_some() || self.sync_is_refused() {
+            return;
         }
+        let pair = PairingConfig {
+            server_url: self.sync_config.server_url.clone(),
+            auth_token: self.sync_config.auth_token.clone(),
+        };
+        if !pair.server_url.is_empty() || !pair.auth_token.is_empty() {
+            self.review_pair(pair, SyncAction::Disconnect);
+        }
+    }
+
+    pub fn reviewing_disconnect(&self) -> bool {
+        self.pending_pair.is_some() && self.pending_pair_action == SyncAction::Disconnect
     }
 
     /// What the pairing confirmation asks, and the button that agrees.
     pub fn pending_pair_prompt(&self) -> Option<(String, &'static str)> {
-        let new = url_host(&self.pending_pair.as_ref()?.server_url);
+        let url = &self.pending_pair.as_ref()?.server_url;
+        let new = url_host(url);
         let current = url_host(&self.sync_config.server_url);
-        Some(if current.is_empty() {
+        Some(if self.reviewing_disconnect() {
+            ("Disconnect this device?".into(), "Disconnect")
+        } else if current.is_empty() {
             (format!("Pair with {new}?"), "Pair")
-        } else if current == new {
+        } else if self.sync_config.server_url == *url {
             (format!("Replace the saved token for {new}?"), "Replace")
+        } else if current == new {
+            (format!("Change the sync URL for {new}?"), "Replace")
         } else {
             (format!("Replace {current} with {new}?"), "Replace")
         })
     }
 
-    /// The confirmation's `Pair` or `Replace`.
     pub fn confirm_pending_pair(&mut self) {
-        if let Some(pair) = self.pending_pair.take() {
-            self.apply_pairing_uri(&format_pairing_uri(&pair.server_url, &pair.auth_token));
-        }
-    }
-
-    /// The confirmation's `Cancel`.
-    pub fn cancel_pending_pair(&mut self) {
-        self.close_sync_modal();
-    }
-
-    pub fn trigger_sync_now(&mut self) {
-        self.flush_pending_edits();
-        self.sync_form_error = None;
         if self.sync_is_refused() {
             return;
         }
-        // A pairing URI, in its own field or the URL's, brings its own token.
-        let url = self.sync_url_edit.text.trim();
-        if self.sync_pair_edit.text.trim().is_empty()
-            && !url.starts_with("bloodnotes://pair")
-            && (url.is_empty() || self.sync_token_edit.text.trim().is_empty())
-        {
-            self.sync_form_error = Some("Enter a server URL and bearer token first".to_string());
-            return;
-        }
-        self.save_sync_config();
-        if self.sync_form_error.is_some() {
-            return;
-        }
-        self.sync_status = SyncStatus::Syncing;
-        if let Some(worker) = &self.sync_worker {
-            worker.trigger_sync_now();
-            return;
-        }
-
-        // Local-only demo/test fallback when background worker is disabled.
-        match self.core.sync_prepare_push() {
-            Ok(payload) => {
-                let op_ids: Vec<String> = payload.ops.iter().map(|o| o.op_id.clone()).collect();
-                let next_seq = self.sync_config.last_server_seq + op_ids.len() as i64;
-                let _ = self.core.sync_apply_pull(next_seq, &op_ids, &[]);
-                if let Ok(cfg) = self.core.sync_get_config() {
-                    self.sync_config = cfg;
-                }
-                self.sync_status = SyncStatus::Synced {
-                    last_sync_ms: now_ms(),
-                    server_seq: self.sync_config.last_server_seq,
-                };
-            }
-            Err(reason) => {
-                self.sync_status = SyncStatus::Offline { reason };
-            }
+        if self.reviewing_disconnect() {
+            self.disconnect_sync();
+        } else if let Some(pair) = self.pending_pair.clone() {
+            self.persist_sync_config(&pair, self.pending_pair_action);
         }
     }
+
+    /// Return to the draft for in-app review. OS links opened a standalone dialog.
+    pub fn cancel_pending_pair(&mut self) {
+        if self.pending_pair.take().is_some() && self.pending_pair_action != SyncAction::OpenLink {
+            self.sync_form_error = None;
+        } else {
+            self.close_sync_modal();
+        }
+    }
+
+    fn disconnect_sync(&mut self) {
+        // Stop sending changes even if the local note store has a pending write.
+        let Ok(saved) = self.core.sync_patch_config(Some(""), Some(""), None, Some(0)) else {
+            self.sync_form_error = Some("Couldn’t disconnect. Try again.".into());
+            return;
+        };
+        self.sync_config = saved;
+        self.pending_pair = None;
+        self.discard_sync_draft();
+        if let Some(worker) = &self.sync_worker {
+            worker.notify_config_changed();
+        }
+        self.sync_status = SyncStatus::Unconfigured;
+        self.show_toast("Disconnected. Notes kept on this device.");
+    }
+
+    fn persist_sync_config(&mut self, pair: &PairingConfig, action: SyncAction) {
+        if self.flush_pending_edits_checked()
+            || self.has_unsaved_edits()
+            || self.save_error.is_some()
+        {
+            self.sync_form_error = Some("Resolve unsaved note changes before syncing.".into());
+            return;
+        }
+        let Ok(saved) = self.core.sync_patch_config(
+            Some(&pair.server_url),
+            Some(&pair.auth_token),
+            None,
+            None,
+        ) else {
+            self.sync_form_error = Some("Couldn’t save sync settings. Try again.".into());
+            return;
+        };
+        // An incoming link is independent of anything typed in the settings form.
+        let keep_draft = action == SyncAction::OpenLink && self.sync_draft_dirty();
+        self.sync_config = saved;
+        self.pending_pair = None;
+        self.sync_form_error = None;
+        if keep_draft {
+            self.show_toast("Paired. Your unsaved setup is still in the form.");
+        } else {
+            self.discard_sync_draft();
+            self.show_toast("Sync settings saved");
+        }
+        if let Some(worker) = &self.sync_worker {
+            // A config change already forces an immediate HTTP sync and WS reconnect.
+            worker.notify_config_changed();
+            self.sync_status = SyncStatus::Syncing;
+        } else if action == SyncAction::SyncNow {
+            self.sync_status = match self.sync_demo_now() {
+                Ok(()) => SyncStatus::Synced {
+                    last_sync_ms: now_ms(),
+                    server_seq: self.sync_config.last_server_seq,
+                },
+                Err(reason) => SyncStatus::Offline { reason },
+            };
+        }
+    }
+
+    /// Local-only demo/test fallback when the background worker is disabled.
+    fn sync_demo_now(&mut self) -> Result<(), String> {
+        let payload = self.core.sync_prepare_push()?;
+        let op_ids: Vec<String> = payload.ops.into_iter().map(|o| o.op_id).collect();
+        let next_seq = self.sync_config.last_server_seq + op_ids.len() as i64;
+        self.core.sync_apply_pull(next_seq, &op_ids, &[])?;
+        self.sync_config = self.core.sync_get_config()?;
+        Ok(())
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SyncAction {
+    OpenLink,
+    Disconnect,
+    Pair,
+    Save,
+    SyncNow,
+}
+
+/// Sync appends paths for HTTP and WebSocket requests. Only accept an unambiguous
+/// base URL, with no embedded credentials, query, fragment or hidden host delimiters.
+fn validate_sync_config(url: &str, token: &str) -> Result<(), &'static str> {
+    if url.is_empty() && token.is_empty() {
+        return Err("Enter a server URL and bearer token first");
+    }
+    let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("http://")) else {
+        return Err("Enter a server URL starting with https:// or http://.");
+    };
+    if !rest.is_ascii() || rest.contains(['<', '>', '"', '{', '}', '`']) {
+        return Err("Use an ASCII hostname and URL-encoded path.");
+    }
+    if rest.contains(['?', '#', '\\']) || rest.chars().any(char::is_control) {
+        return Err("Use a server URL without a query, fragment or backslash.");
+    }
+    let authority = rest.split('/').next().unwrap_or_default();
+    if authority.contains('@') {
+        return Err("Remove the username and password from the server URL.");
+    }
+    let (host, port) = if authority.ends_with(']') {
+        (authority, None)
+    } else {
+        authority.rsplit_once(':').map_or((authority, None), |(host, port)| (host, Some(port)))
+    };
+    if let Some(port) = port
+        && !port.parse::<u16>().is_ok_and(|n| n > 0 && !port.starts_with('+'))
+    {
+        return Err("Enter a server port from 1 to 65535.");
+    }
+    let valid_host = if let Some(ip) = host.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+        ip.parse::<std::net::Ipv6Addr>().is_ok()
+    } else if host.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        host.parse::<std::net::Ipv4Addr>().is_ok()
+    } else {
+        let domain = host.strip_suffix('.').unwrap_or(host);
+        domain.len() <= 253 && domain.split('.').all(|label| {
+            (1..=63).contains(&label.len())
+                && !label.starts_with('-')
+                && !label.ends_with('-')
+                && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+        })
+    };
+    if !valid_host {
+        return Err("Enter a valid server hostname or IP address.");
+    }
+    if token.is_empty() {
+        return Err("Enter the bearer token for this server.");
+    }
+    if !token.bytes().all(|b| b.is_ascii_graphic()) || token.starts_with("bloodnotes:") {
+        return Err("Enter just the bearer token, without spaces or a pairing URI.");
+    }
+    Ok(())
 }
 
 /// Derives a Note's stored title from the first non-empty line of its first non-empty block
@@ -6533,19 +6879,23 @@ fn quick_add_items(text: &str) -> Vec<QuickAddItem> {
         .collect()
 }
 
+/// Tags in the current view, ordered by count then name just like the store.
+fn tag_counts<'a>(notes: impl Iterator<Item = &'a NoteSummary>) -> Vec<TagCount> {
+    let mut counts = HashMap::new();
+    for tag in notes.flat_map(|n| &n.tags) {
+        *counts.entry(tag).or_insert(0) += 1;
+    }
+    let mut tags: Vec<_> = counts
+        .into_iter()
+        .map(|(tag, count)| TagCount { tag: tag.clone(), count })
+        .collect();
+    tags.sort_by(|a, b| b.count.cmp(&a.count).then_with(|| a.tag.cmp(&b.tag)));
+    tags
+}
+
 /// Byte offset in `text` of the first place a word of `query` appears, ignoring case.
 fn find_word(text: &str, query: &str) -> Option<usize> {
-    let words: Vec<String> = query
-        .split_whitespace()
-        .map(|w| w.trim_start_matches('#').to_lowercase())
-        .filter(|w| !w.is_empty())
-        .collect();
-    text.char_indices().map(|(i, _)| i).find(|&i| {
-        words.iter().any(|word| {
-            let mut rest = text[i..].chars().flat_map(char::to_lowercase);
-            word.chars().all(|c| rest.next() == Some(c))
-        })
-    })
+    crate::find::first_word(text, query).map(|range| range.start)
 }
 
 /// Characters of a match's text shown ahead of the matching word.

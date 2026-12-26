@@ -4,7 +4,9 @@ pub mod bridge;
 pub mod command_palette;
 pub mod doc;
 pub mod editor;
+mod find;
 pub mod icons;
+mod recovery_view;
 pub mod sidebar;
 pub mod state;
 pub mod sync_modal;
@@ -42,6 +44,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     let mobile = cx.window_width() < MOBILE_BREAKPOINT;
     s.window.set(WindowFacts {
         mobile,
+        compact_editor: !mobile && cx.window_width() - s.sidebar_display_width() < 500.0,
         system_dark: cx.system_dark(),
     });
     let t = Palette::for_mode(s.is_dark());
@@ -52,7 +55,11 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         .max(cx.keyboard_inset())
         .max(s.simulated_keyboard_inset);
 
+    let editor_visible = !mobile || s.mobile_pane == MobilePane::Editor;
+    // Building the rich document or every checklist row can dominate a phone's
+    // library search. Construct only panes that will actually be mounted.
     let main_pane = match &s.active_note {
+        _ if !editor_visible => el(),
         Some(note) if note.kind == "list" => {
             todo_list_view(s, note, t, mobile, titlebar_inset)
         }
@@ -60,7 +67,6 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         None => empty_canvas_view(s, t, mobile, titlebar_inset),
     };
 
-    let editor_visible = !mobile || s.mobile_pane == MobilePane::Editor;
     let body = if mobile {
         // The list stays mounted behind the editor, so Back finds it scrolled where it was.
         let mut stack = col()
@@ -89,6 +95,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         if s.save_error.is_some() {
             col_body = col_body.child(save_error_bar(t, true));
         }
+        if s.recovery.needs_attention() {
+            col_body = col_body.child(recovery_view::bar(s, t, true));
+        }
         col_body.child(stack.key(CONTENT_KEY).grow(1.0).min_h(0.0))
     } else {
         // Desktop matches `shadcn-geist` `AppShell` (`src/blocks/app-shell.tsx` & `sidebar-chrome.ts`):
@@ -101,6 +110,15 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         //   gradient fading ±192px (25% foreground on hover, crimson ring while dragging)
         let shown_w = s.sidebar_display_width();
         let focus_mode = shown_w <= 0.5;
+        // The sidebar toggle stays at the upper left even with the sidebar
+        // hidden. Reserve its space (and the window controls) on status lines.
+        let banner_left = if !focus_mode {
+            14.0
+        } else if titlebar_inset > 0.0 {
+            titlebar_inset + 56.0
+        } else {
+            52.0
+        };
         let dragging = s.sidebar_drag.as_ref().is_some_and(|d| d.moved);
         let snap_anim: Anim = if dragging || cx.is_reduced_motion() {
             Anim::INSTANT
@@ -119,6 +137,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .frame_motion(snap_anim)
             .child(sidebar_view(s, t, false, titlebar_inset));
 
+        let sidebar_slot = if focus_mode { sidebar_slot.inert() } else { sidebar_slot };
         let mut inner_card = col().w_full().grow(1.0).min_w(0.0).min_h(0.0);
         if !focus_mode {
             inner_card = inner_card
@@ -127,12 +146,17 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
                 .clip_rounded(radius::BODY);
         }
         if s.is_temporary_session {
-            inner_card = inner_card.child(temporary_session_bar(s.active_note.is_some(), t, false));
+            inner_card = inner_card.child(
+                temporary_session_bar(s.active_note.is_some(), t, false).pl(banner_left),
+            );
         }
         if s.save_error.is_some() {
-            inner_card = inner_card.child(save_error_bar(t, false));
+            inner_card = inner_card.child(save_error_bar(t, false).pl(banner_left));
         }
-        inner_card = inner_card.child(main_pane.grow(1.0).min_h(0.0));
+        if s.recovery.needs_attention() {
+            inner_card = inner_card.child(recovery_view::bar(s, t, false).pl(banner_left));
+        }
+        inner_card = inner_card.child(main_pane.frame_motion(Anim::INSTANT).grow(1.0).min_h(0.0));
 
         let mut card = col()
             .key("main-pane")
@@ -196,10 +220,10 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         // shifts them by a single pixel. If a top status banner (`temporary-session-bar` or
         // `save-error-bar`) is showing, step cleanly below it so Retry / Copy Markdown stay clear.
         if let Some(note) = &s.active_note {
-            let banner_offset =
-                (s.is_temporary_session as u8 + s.save_error.is_some() as u8) as f32 * 36.0;
+            let banner_offset = (s.is_temporary_session as u8 + s.save_error.is_some() as u8
+                + s.recovery.needs_attention() as u8) as f32 * 36.0;
             shell_wrap = shell_wrap.child(
-                floating_doc_actions(s, note, t, false).pin(
+                floating_doc_actions(s, note, t, false).frame_motion(Anim::INSTANT).pin(
                     None,
                     Some(15.0 + banner_offset),
                     Some(17.0),
@@ -261,6 +285,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
     }
     if s.sync_modal_open {
         root = root.child(sync_modal_view(s, t, mobile, window_h, insets));
+    }
+    if s.recovery.open() {
+        root = root.child(recovery_view::dialog(s, t, mobile, window_h, insets));
     }
     if let Some(toast) = &s.toast {
         // Clear the mobile editing dock (~98pt), quick-add bar (~76pt), or desktop bottom edge.
@@ -447,10 +474,18 @@ fn temporary_session_bar(note_open: bool, t: Palette, mobile: bool) -> El {
 fn save_error_bar(t: Palette, mobile: bool) -> El {
     status_bar(
         "save-error-bar",
-        "Couldn't save your latest changes",
+        "Changes not saved",
         t.error_text,
         t,
     )
+    .child(ghost_button(
+        "btn-copy-unsaved",
+        "Copy",
+        false,
+        t,
+        mobile,
+        |s: &mut AppState, tx: &mut Tx| s.copy_unsaved(tx),
+    ).label("Copy unsaved changes as Markdown").help("Copy unsaved changes as Markdown"))
     .child(ghost_button(
         "btn-save-retry",
         "Retry",
@@ -463,57 +498,81 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
 
 fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
     let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
+    let (heading, hint) = if !s.search_query().is_empty() {
+        ("No matches", "Try another word or clear your search.")
+    } else {
+        match s.filter_mode {
+            FilterMode::Trash => ("Trash is empty", "Notes you move to Trash can be restored here."),
+            FilterMode::Lists => ("No lists yet", "Create a list and add your first item."),
+            FilterMode::All if s.all_count == 0 => ("Blood Notes", "Start with a note or a checklist."),
+            FilterMode::All => ("Blood Notes", "Select a note or create something new."),
+        }
+    };
+    let actions = row().pt(6.0).gap(8.0);
+    let primary = |key: &str, label: &str| {
+        el().key(key.to_string())
+            .label(label.to_string())
+            .h(if mobile { 44.0 } else { 34.0 })
+            .px(14.0)
+            .center()
+            .radius(radius::MD)
+            .continuous_corners()
+            .fill(t.primary_bg)
+            .hover_brightness(if t.dark { 0.90 } else { 1.15 })
+            .press_scale(0.97)
+            .press_motion(ui::press_down(), ui::press_up())
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .child(text(label.to_string()).font(ty::SMALL_MEDIUM).color(t.primary_fg))
+    };
+    let actions = if !s.search_query().is_empty() {
+        actions.child(primary("empty-clear-search", "Clear search")
+            .on_press(|s: &mut AppState| s.clear_search()))
+    } else if s.filter_mode == FilterMode::Trash {
+        actions.child(primary("empty-go-all", "Go to All Notes")
+            .on_press(|s: &mut AppState| s.go_to_filter(FilterMode::All)))
+    } else if s.filter_mode == FilterMode::Lists {
+        actions.child(primary("empty-new-list", "New List")
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("list", Some(tx))))
+    } else {
+        actions.child(primary("empty-new-note", "New Note")
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("note", Some(tx))))
+            .child(
+                el().key("empty-new-list")
+                    .label("New List")
+                    .h(if mobile { 44.0 } else { 34.0 })
+                    .px(14.0)
+                    .center()
+                    .radius(radius::MD)
+                    .continuous_corners()
+                    .fill(t.surface)
+                    .border(1.0, t.border)
+                    .hover_fill(t.surface_hover)
+                    .press_scale(0.97)
+                    .press_motion(ui::press_down(), ui::press_up())
+                    .cursor(Cursor::Pointer)
+                    .focusable(true)
+                    .press_on_return()
+                    .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("list", Some(tx)))
+                    .child(text("New List").font(ty::SMALL_MEDIUM).color(t.ink)),
+            )
+    };
     let center_box = col()
         .w_full()
         .h_full()
         .center()
+        .px(14.0)
         .gap(12.0)
         .child(
             row()
                 .gap(7.0)
                 .center_y()
                 .child(ui::brand_mark(12.0, t))
-                .child(text("Blood Notes").font(ty::H3).color(t.ink)),
+                .child(text(heading).font(ty::H3).color(t.ink)),
         )
-        .child(
-            text("Select a note or create something new")
-                .font(ty::SMALL)
-                .color(t.ink_muted),
-        )
-        .child(
-            row()
-                .pt(6.0)
-                .gap(8.0)
-                .child(
-                    el().h(if mobile { 44.0 } else { 34.0 })
-                        .px(14.0)
-                        .center()
-                        .radius(radius::MD)
-                        .continuous_corners()
-                        .fill(t.primary_bg)
-                        .hover_brightness(if t.dark { 0.90 } else { 1.15 })
-                        .press_scale(0.97)
-                        .press_motion(ui::press_down(), ui::press_up())
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("note", Some(tx)))
-                        .child(text("New Note").font(ty::SMALL_MEDIUM).color(t.primary_fg)),
-                )
-                .child(
-                    el().h(if mobile { 44.0 } else { 34.0 })
-                        .px(14.0)
-                        .center()
-                        .radius(radius::MD)
-                        .continuous_corners()
-                        .fill(t.surface)
-                        .border(1.0, t.border)
-                        .hover_fill(t.surface_hover)
-                        .press_scale(0.97)
-                        .press_motion(ui::press_down(), ui::press_up())
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("list", Some(tx)))
-                        .child(text("New List").font(ty::SMALL_MEDIUM).color(t.ink)),
-                ),
-        )
+        .child(text(hint).font(ty::SMALL).color(t.ink_muted).max_w_full().wrap())
+        .child(actions)
         .children((!mobile).then(|| {
             row()
                 .pt(8.0)
@@ -552,12 +611,22 @@ fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32
 /// Global keyboard shortcuts. Runs before the focused field sees a key, so anything not meant
 /// for the whole app must return `false`.
 pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
+    if s.recovery.open() {
+        return ev.key == Key::Escape && s.go_back();
+    }
     let mods = ev.mods;
     let plain = !mods.cmd && !mods.ctrl && !mods.alt && !mods.shift;
     let dialog_open = s.palette_open || s.sync_modal_open;
     // Shift (or Caps Lock) may deliver the letter in either case.
     let shortcut = match &ev.key {
+        Key::Escape if s.find.open => return s.dismiss_find_or_overlay(tx),
         Key::Escape => return s.go_back(),
+        Key::Enter if !dialog_open && !mods.cmd && !mods.alt && !mods.ctrl
+            && tx.focused() == Some("find-input") && s.find.edit.preedit().is_none() =>
+        {
+            s.move_find(if mods.shift { -1 } else { 1 }, tx);
+            return true;
+        }
         Key::Down if plain && s.tag_popover_open => {
             s.move_tag_selection(1, tx);
             return true;
@@ -589,6 +658,8 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
                 && !dialog_open
                 && !tx.text_focused()
                 && !tx.key_repeat()
+                && tx.focused().and_then(|key| key.strip_prefix("note-item-"))
+                    .is_none_or(|id| s.active_note.as_ref().is_some_and(|n| n.id == id))
                 && (!s.window.get().mobile || s.mobile_pane == MobilePane::Editor)
                 && s.active_is_editable() =>
         {
@@ -606,6 +677,15 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         _ => return false,
     };
     match (shortcut, mods.shift) {
+        ('f', false) if !mods.alt && !dialog_open
+            && s.active_note.is_some()
+            && (!s.window.get().mobile || s.mobile_pane == MobilePane::Editor) =>
+        {
+            s.open_find(tx);
+        }
+        ('g', reverse) if !mods.alt && !dialog_open && s.find.open => {
+            s.move_find(if reverse { -1 } else { 1 }, tx);
+        }
         ('k', _) if s.palette_open => s.close_palette(),
         ('k', _) => s.open_palette(Some(tx)),
         ('n', false) => s.create_new_note("note", Some(tx)),
@@ -655,6 +735,7 @@ fn focused_field<'a>(s: &'a AppState, tx: &Tx) -> Option<(FieldHistory, &'a Text
         "note-doc-input" => (FieldHistory::Doc, &s.doc_edit),
         "note-title-input" => (FieldHistory::Note, &s.title_edit),
         "quick-add-input" => (FieldHistory::QuickAdd, &s.quick_add_edit),
+        "find-input" => (FieldHistory::Own, &s.find.edit),
         "mobile-search-input" => (FieldHistory::Own, &s.mobile_search_edit),
         key => {
             let mut edits = s.block_edits.iter();
@@ -668,6 +749,9 @@ fn focused_field<'a>(s: &'a AppState, tx: &Tx) -> Option<(FieldHistory, &'a Text
 fn undo_key(s: &mut AppState, tx: &mut Tx) -> bool {
     if s.palette_open || s.sync_modal_open {
         return false;
+    }
+    if s.window.get().mobile && s.mobile_pane == MobilePane::List {
+        return tx.focused() != Some("mobile-search-input");
     }
     let (mut typed, mut in_note) = (0, false);
     if let Some((history, edit)) = focused_field(s, tx) {
@@ -684,6 +768,10 @@ fn undo_key(s: &mut AppState, tx: &mut Tx) -> bool {
             FieldHistory::QuickAdd => typed = s.quick_add_last_typed(),
             FieldHistory::Own => return false,
         }
+    } else if s.active_is_editable() && !s.active_is_list() && s.doc_edit.history_len().0 > 0 {
+        // A sidebar click can leave the document visible without keyboard focus.
+        s.doc_undo(tx);
+        return true;
     }
     // With nothing left the field must not undo on its own: its steps were all in this history.
     s.undo_newer_than(typed, tx) || in_note
@@ -694,6 +782,9 @@ fn undo_key(s: &mut AppState, tx: &mut Tx) -> bool {
 fn redo_key(s: &mut AppState, tx: &mut Tx) -> bool {
     if s.palette_open || s.sync_modal_open {
         return false;
+    }
+    if s.window.get().mobile && s.mobile_pane == MobilePane::List {
+        return tx.focused() != Some("mobile-search-input");
     }
     let mut done = false;
     if let Some((history, edit)) = focused_field(s, tx) {
@@ -711,6 +802,9 @@ fn redo_key(s: &mut AppState, tx: &mut Tx) -> bool {
             FieldHistory::QuickAdd if !field_can_redo => {}
             FieldHistory::QuickAdd | FieldHistory::Own => return false,
         }
+    } else if s.active_is_editable() && !s.active_is_list() && s.doc_edit.history_len().1 > 0 {
+        s.doc_redo(tx);
+        return true;
     }
     s.redo_last(tx) || done
 }
@@ -872,6 +966,12 @@ fn build_app(spec: AppSpec<AppState>) -> App<AppState> {
         .on_key_capture(handle_global_key)
         .on_back_gesture(handle_back_gesture)
         .on_open_url(|s: &mut AppState, url: &str, _| s.handle_open_url(url))
+        .on_focus(|s: &mut AppState, focused, tx| {
+            if !focused {
+                s.save_before_leaving(tx);
+            }
+        })
+        .on_quit_request(|s: &mut AppState, tx| s.request_quit(tx))
         .on_quit(|s: &mut AppState, _| s.finish_session())
 }
 
@@ -945,6 +1045,45 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("blood-notes-test-{pid}-{n}-{label}"));
         std::fs::create_dir_all(&dir).unwrap();
         dir.join("notes.db")
+    }
+
+    #[test]
+    fn a_document_can_insert_between_paragraphs_at_the_same_position() {
+        fn check(core: &dyn CoreClient) {
+            let note = core.create_note("A", "note", Some(vec![
+                NewBlockInput::paragraph("A"),
+                NewBlockInput::paragraph("B"),
+            ]), false).unwrap();
+            let mut second = crate::bridge::block_to_upsert_params(&note.blocks[1]);
+            second.position = Some(note.blocks[0].position.clone());
+            core.upsert_block(&second).unwrap();
+            // Random IDs decide which paragraph sorts first. Exercise the
+            // difficult order deterministically on both backends.
+            let tied = core.get_note(&note.id).unwrap();
+            core.update_note_meta(&note.id, Some(&tied.blocks[1].content), None, None, None).unwrap();
+            let base = core.get_note(&note.id).unwrap();
+            assert_eq!(base.blocks[0].position, base.blocks[1].position);
+            let edit = crate::doc::note_to_doc_edit(&base);
+            let title = crate::doc::doc_edit_title(&edit);
+            let mut target = crate::doc::doc_edit_to_blocks(&edit);
+            assert_eq!(target.len(), 2);
+            target.insert(1, NewBlockInput::paragraph("one"));
+            target.insert(2, NewBlockInput::paragraph("two"));
+            let saved = crate::doc::sync_doc_to_core(
+                core, &base.id, &base.blocks, &target, &title, &base.title,
+            ).unwrap().expect("merge did not land");
+            assert_eq!(saved.blocks.len(), 4);
+            let reopened = crate::doc::note_to_doc_edit(&core.get_note(&base.id).unwrap());
+            assert_eq!(crate::doc::doc_edit_to_blocks(&reopened), target);
+            assert_eq!(saved.blocks[0].id, base.blocks[0].id);
+            assert_eq!(saved.blocks[1].content, "one");
+            assert_eq!(saved.blocks[2].content, "two");
+            assert_eq!(saved.blocks[3].id, base.blocks[1].id);
+        }
+        check(&InMemoryCore::new_empty());
+        let db = temp_db_path("equal-positions");
+        check(&BloodFfiCore::open(&real_blood_core_so(), &db.to_string_lossy()).unwrap());
+        std::fs::remove_dir_all(db.parent().unwrap()).unwrap();
     }
 
     #[test]

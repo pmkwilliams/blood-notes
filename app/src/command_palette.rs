@@ -21,6 +21,8 @@ pub fn command_palette_view(
 ) -> El {
     let search_input = text_input(&s.palette_edit, ty::body(mobile))
         .key("palette-input")
+        .single_line()
+        .input_mode(rune::InputMode::Search)
         .label("Search notes, tags, or commands")
         .align_y(rune::Align::Center)
         .autofocus()
@@ -34,6 +36,11 @@ pub fn command_palette_view(
         .on_input_change(|s: &mut AppState, tx| {
             s.on_palette_query_changed();
             tx.scroll_to_y("palette-scroll", 0.0);
+        })
+        .on_submit(|s: &mut AppState, tx| {
+            if !tx.key_repeat() {
+                s.execute_palette_index(s.palette_index, tx);
+            }
         })
         .on_input_key(|s: &mut AppState, ev: &KeyEvent, tx| match &ev.key {
             Key::Escape => {
@@ -49,7 +56,9 @@ pub fn command_palette_view(
                 true
             }
             Key::Enter => {
-                s.execute_palette_index(s.palette_index, tx);
+                if !tx.key_repeat() {
+                    s.execute_palette_index(s.palette_index, tx);
+                }
                 true
             }
             _ => false,
@@ -84,6 +93,8 @@ pub fn command_palette_view(
             el().w_full().py(28.0).center().child(
                 text(format!("No matches for '{}'", s.palette_edit.text.trim()))
                     .font(ty::SMALL)
+                    .max_w_full()
+                    .truncate()
                     .color(t.ink_subtle),
             ),
         );
@@ -136,6 +147,15 @@ pub fn command_palette_view(
         .min_h(0.0),
     );
     if !mobile {
+        let action = if matches!(s.palette_entries.get(s.palette_index),
+            Some(PaletteEntry::Command { id: "trash", .. }))
+        {
+            "move to Trash"
+        } else if !s.palette_entries.is_empty() && s.palette_index >= s.palette_entries.len() {
+            "select Move to Trash"
+        } else {
+            "open"
+        };
         dialog = dialog.child(
             row()
                 .w_full()
@@ -149,7 +169,7 @@ pub fn command_palette_view(
                 .child(text("navigate").font(ty::MONO_XS).color(t.ink_subtle))
                 .child(el().w(6.0))
                 .child(mini_keycap("↵", t))
-                .child(text("open").font(ty::MONO_XS).color(t.ink_subtle))
+                .child(text(action).font(ty::MONO_XS).color(t.ink_subtle))
                 .child(dialog_rule(true, t)),
         );
     }
@@ -194,7 +214,9 @@ fn palette_row(entry: &PaletteEntry, idx: usize, active: bool, t: Palette, mobil
             } else if hit.note.kind == "list" {
                 meta("list".to_string())
             } else {
-                hit.note.tags.first().map_or_else(el, |tag| meta(format!("#{tag}")))
+                hit.note.tags.first().map_or_else(el, |tag| {
+                    meta(format!("#{tag}")).max_w(if mobile { 78.0 } else { 142.0 }).truncate()
+                })
             },
         ),
         PaletteEntry::Tag(tc) => (
@@ -219,6 +241,7 @@ fn palette_row(entry: &PaletteEntry, idx: usize, active: bool, t: Palette, mobil
 
     row()
         .key(format!("palette-row-{idx}"))
+        .label(title.clone())
         .w_full()
         .h(match (snippet.is_empty(), mobile) {
             (true, true) => 44.0,
@@ -249,7 +272,9 @@ fn palette_row(entry: &PaletteEntry, idx: usize, active: bool, t: Palette, mobil
                 .child(
                     text(title)
                         .font(ty::row_title(mobile))
-                        .color(if matches!(entry, PaletteEntry::Tag(_)) {
+                        .color(if matches!(entry, PaletteEntry::Command { id: "trash", .. }) {
+                            t.error_text
+                        } else if matches!(entry, PaletteEntry::Tag(_)) {
                             t.accent_warm_ink
                         } else {
                             t.ink

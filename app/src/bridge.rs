@@ -205,7 +205,7 @@ pub struct ListNotesParams {
     pub query: Option<String>,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct NewBlockInput {
     pub block_type: String,
     pub content: String,
@@ -266,12 +266,20 @@ pub enum ExpectedText<'a> {
     /// divider and still has `base_block_type`), so non-text remote changes like pin, check-off,
     /// indent, or reorder merge cleanly instead of discarding local typing or writing into a divider.
     PendingBaseline {
+        was_list: bool,
         base_hlc: &'a str,
         base_text: &'a str,
         base_block_type: &'a str,
     },
     /// Flushed local edit: live row must not be trashed/deleted and its text must still equal this.
-    FlushedText(&'a str),
+    FlushedText { text: &'a str, was_list: bool },
+}
+
+impl ExpectedText<'_> {
+    fn can_edit(self, note: &NoteDetail) -> bool {
+        let (Self::PendingBaseline { was_list, .. } | Self::FlushedText { was_list, .. }) = self;
+        !note.trashed && (note.kind == "list") == was_list
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -285,6 +293,11 @@ pub enum CasOutcome<T> {
 /// write in an [`AtomicBlockPlan`].
 #[derive(Clone, Debug)]
 pub enum BlockGuard {
+    /// Editing a list must not quietly add rows to a remotely converted note.
+    List,
+    /// Full document row, ignoring only its clock. A rollback can advance the clock
+    /// while restoring the exact original content and metadata.
+    Unchanged(BlockItem),
     /// Block must currently exist among live (non-deleted) blocks.
     Exists(String),
     /// Block must NOT currently exist among live blocks (prevents overwriting a remotely restored block).
@@ -415,7 +428,7 @@ fn run_cas_update_title(
     expected: ExpectedText<'_>,
 ) -> Result<CasOutcome<NoteSummary>, String> {
     let live: NoteDetail = call_typed_with(&mut call_raw, "get_note", json!({ "id": note_id }))?;
-    if live.trashed {
+    if !expected.can_edit(&live) {
         return Ok(CasOutcome::Stale);
     }
     let stale = match expected {
@@ -429,7 +442,7 @@ fn run_cas_update_title(
                 && live.hlc != base_hlc
                 && live.title != base_text
         }
-        ExpectedText::FlushedText(from) => live.title != from,
+        ExpectedText::FlushedText { text: from, .. } => live.title != from,
     };
     if stale {
         return Ok(CasOutcome::Stale);
@@ -450,7 +463,7 @@ fn run_cas_upsert_block(
     expected: ExpectedText<'_>,
 ) -> Result<CasOutcome<BlockItem>, String> {
     let live: NoteDetail = call_typed_with(&mut call_raw, "get_note", json!({ "id": note_id }))?;
-    if live.trashed {
+    if !expected.can_edit(&live) {
         return Ok(CasOutcome::Stale);
     }
     let Some(live_blk) = live.blocks.into_iter().find(|b| b.id == block_id) else {
@@ -464,6 +477,7 @@ fn run_cas_upsert_block(
             base_hlc,
             base_text,
             base_block_type,
+            ..
         } => {
             !base_hlc.is_empty()
                 && !live_blk.hlc.is_empty()
@@ -471,7 +485,7 @@ fn run_cas_upsert_block(
                 && (live_blk.content != base_text
                     || (!base_block_type.is_empty() && live_blk.block_type != base_block_type))
         }
-        ExpectedText::FlushedText(from) => live_blk.content != from,
+        ExpectedText::FlushedText { text: from, .. } => live_blk.content != from,
     };
     if stale {
         return Ok(CasOutcome::Stale);
@@ -622,17 +636,39 @@ fn run_delete_matching_blocks(
     Ok(deleted)
 }
 
+fn run_save_document(
+    mut call_raw: impl FnMut(&str) -> Result<String, String>,
+    plan: &AtomicBlockPlan,
+    base_title: &str,
+    title: &str,
+) -> Result<Option<NoteDetail>, String> {
+    if run_apply_atomic_block_plan(&mut call_raw, plan, Some((base_title, title)))?.is_none() {
+        return Ok(None);
+    }
+    // Include concurrent edits to untouched paragraphs in the editor's next baseline.
+    call_typed_with(&mut call_raw, "get_note", json!({ "id": plan.note_id })).map(Some)
+}
+
 fn run_apply_atomic_block_plan(
     mut call_raw: impl FnMut(&str) -> Result<String, String>,
     plan: &AtomicBlockPlan,
+    document: Option<(&str, &str)>,
 ) -> Result<Option<AtomicPlanResult>, String> {
     let live: NoteDetail =
         call_typed_with(&mut call_raw, "get_note", json!({ "id": plan.note_id }))?;
-    if live.trashed {
+    if live.trashed || document.is_some_and(|(base, title)| {
+        live.kind != "note" || (title != base && live.title != base && live.title != title)
+    }) {
         return Ok(None);
     }
     for guard in &plan.guards {
         let ok = match guard {
+            BlockGuard::List => live.kind == "list",
+            BlockGuard::Unchanged(old) => live.blocks.iter().any(|b| {
+                b.id == old.id && b.position == old.position && b.block_type == old.block_type
+                    && b.content == old.content && b.checked == old.checked
+                    && b.indent == old.indent && b.props_json == old.props_json
+            }),
             BlockGuard::Exists(id) => live.blocks.iter().any(|b| b.id == *id),
             BlockGuard::Absent(id) => live.blocks.iter().all(|b| b.id != *id),
             BlockGuard::MatchesHlc { id, hlc } => live.blocks.iter().any(|b| {
@@ -841,6 +877,15 @@ fn run_apply_atomic_block_plan(
             rollback.push(UndoWrite::Restore(old));
         }
     }
+    if let Some((base, title)) = document
+        && title != base && title != live.title
+        && let Err(err) = call_typed_with::<NoteSummary>(
+            &mut call_raw, "update_note_meta", json!({ "id": plan.note_id, "title": title }),
+        )
+    {
+        rollback_all(&mut call_raw, rollback);
+        return Err(err);
+    }
     Ok(Some(AtomicPlanResult {
         upserted,
         prev_target,
@@ -850,6 +895,22 @@ fn run_apply_atomic_block_plan(
 /// Recorded type/check transition for one block in `ConvertKind` undo/redo:
 /// `(block_id, prev_type, prev_checked, after_type, after_checked)`.
 pub type KindBlockDelta = (String, String, bool, String, bool);
+
+/// Confirming Empty Trash must never also erase notes that arrived afterwards.
+/// Compare the exact membership under the same lock as the purge.
+fn run_empty_confirmed_trash(
+    mut call_raw: impl FnMut(&str) -> Result<String, String>,
+    expected: &BTreeSet<String>,
+) -> Result<Option<PurgedResult>, String> {
+    let rows: Vec<NoteSummary> =
+        call_typed_with(&mut call_raw, "list_notes", json!({ "trashed": true }))?;
+    if expected.is_empty() || rows.len() != expected.len()
+        || rows.iter().any(|note| !expected.contains(&note.id))
+    {
+        return Ok(None);
+    }
+    call_typed_with(&mut call_raw, "purge_trash", json!({})).map(Some)
+}
 
 fn run_convert_note_kind_atomic(
     mut call_raw: impl FnMut(&str) -> Result<String, String>,
@@ -1173,6 +1234,12 @@ pub trait CoreClient: Send + Sync {
         call_typed(self, "purge_trash", p)
     }
 
+    fn empty_confirmed_trash(
+        &self, expected: &BTreeSet<String>,
+    ) -> Result<Option<PurgedResult>, String> {
+        run_empty_confirmed_trash(|req| self.call_raw(req), expected)
+    }
+
     fn sync_get_config(&self) -> Result<SyncConfig, String> {
         call_typed(self, "sync_get_config", json!({}))
     }
@@ -1217,6 +1284,23 @@ pub trait CoreClient: Send + Sync {
 
     fn sync_prepare_push(&self) -> Result<SyncPushPayload, String> {
         call_typed(self, "sync_prepare_push", json!({}))
+    }
+
+    /// Run the predicate against the saved configuration under the same lock/transaction
+    /// as the operation. Backends without atomic guards must not perform live HTTP sync.
+    fn sync_prepare_push_if(
+        &self,
+        _current: &dyn Fn(&SyncConfig) -> bool,
+    ) -> Result<Option<SyncPushPayload>, String> {
+        Err("this backend does not support guarded sync".into())
+    }
+
+    fn sync_apply_pull_if(
+        &self,
+        _current: &dyn Fn(&SyncConfig) -> bool,
+        _pull: &PullPayload,
+    ) -> Result<Option<SyncPullResponse>, String> {
+        Err("this backend does not support guarded sync".into())
     }
 
     fn sync_apply_pull(
@@ -1310,7 +1394,15 @@ pub trait CoreClient: Send + Sync {
         &self,
         plan: &AtomicBlockPlan,
     ) -> Result<Option<AtomicPlanResult>, String> {
-        run_apply_atomic_block_plan(|req| self.call_raw(req), plan)
+        run_apply_atomic_block_plan(|req| self.call_raw(req), plan, None)
+    }
+
+    /// Validate the document, write its rows and derived title, and return the new
+    /// baseline under one lock and, for the persistent backend, one transaction.
+    fn save_document(
+        &self, plan: &AtomicBlockPlan, base_title: &str, title: &str,
+    ) -> Result<Option<NoteDetail>, String> {
+        run_save_document(|req| self.call_raw(req), plan, base_title, title)
     }
 
     /// Atomically converts a note between `"note"` and `"list"` (or undoes a conversion) using
@@ -1710,6 +1802,32 @@ mod ffi_impl {
             self.call_raw_locked(req_json)
         }
 
+        fn sync_prepare_push_if(
+            &self,
+            current: &dyn Fn(&SyncConfig) -> bool,
+        ) -> Result<Option<SyncPushPayload>, String> {
+            self.with_sqlite_tx(|raw| {
+                if !current(&call_typed_with(&mut *raw, "sync_get_config", json!({}))?) {
+                    return Ok((None, false));
+                }
+                // End this read-only snapshot without writing the clock or cursor.
+                Ok((Some(call_typed_with(raw, "sync_prepare_push", json!({}))?), false))
+            })
+        }
+
+        fn sync_apply_pull_if(
+            &self,
+            current: &dyn Fn(&SyncConfig) -> bool,
+            pull: &PullPayload,
+        ) -> Result<Option<SyncPullResponse>, String> {
+            self.with_sqlite_tx(|raw| {
+                if !current(&call_typed_with(&mut *raw, "sync_get_config", json!({}))?) {
+                    return Ok((None, false));
+                }
+                Ok((Some(call_typed_with(raw, "sync_apply_pull", json!(pull))?), true))
+            })
+        }
+
         fn cas_update_title(
             &self,
             note_id: &str,
@@ -1789,7 +1907,27 @@ mod ffi_impl {
             plan: &AtomicBlockPlan,
         ) -> Result<Option<AtomicPlanResult>, String> {
             self.with_sqlite_tx(|raw| {
-                let out = run_apply_atomic_block_plan(raw, plan)?;
+                let out = run_apply_atomic_block_plan(raw, plan, None)?;
+                let commit = out.is_some();
+                Ok((out, commit))
+            })
+        }
+
+        fn save_document(
+            &self, plan: &AtomicBlockPlan, base_title: &str, title: &str,
+        ) -> Result<Option<NoteDetail>, String> {
+            self.with_sqlite_tx(|raw| {
+                let out = run_save_document(raw, plan, base_title, title)?;
+                let commit = out.is_some();
+                Ok((out, commit))
+            })
+        }
+
+        fn empty_confirmed_trash(
+            &self, expected: &BTreeSet<String>,
+        ) -> Result<Option<PurgedResult>, String> {
+            self.with_sqlite_tx(|raw| {
+                let out = run_empty_confirmed_trash(raw, expected)?;
                 let commit = out.is_some();
                 Ok((out, commit))
             })
@@ -2112,7 +2250,7 @@ pub fn open_default_core(demo: bool) -> Arc<dyn CoreClient> {
 // InMemoryCore (Complete Local Reference Implementation of All 20 Ops)
 // ============================================================================
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Serialize)]
 struct StoredNote {
     id: String,
     kind: String,
@@ -2127,6 +2265,8 @@ struct StoredNote {
 struct InMemoryInner {
     notes: HashMap<String, StoredNote>,
     blocks: HashMap<String, BlockItem>,
+    // Blood keeps a content-free note row after purge so a new server also sees the deletion.
+    purged_notes: HashMap<String, (String, i64)>,
     sync_config: SyncConfig,
     sync_ops: Vec<SyncOp>,
     next_id: u64,
@@ -2146,6 +2286,7 @@ impl InMemoryCore {
             inner: Mutex::new(InMemoryInner {
                 notes: HashMap::new(),
                 blocks: HashMap::new(),
+                purged_notes: HashMap::new(),
                 sync_config: SyncConfig {
                     server_url: String::new(),
                     auth_token: String::new(),
@@ -2375,6 +2516,14 @@ impl InMemoryInner {
     fn record_op(&mut self, entity_type: &str, entity_id: &str, hlc: &str, payload: Value) {
         self.sync_ops
             .retain(|op| !(op.seq == 0 && op.entity_type == entity_type && op.entity_id == entity_id));
+        self.append_op(entity_type, entity_id, hlc, payload);
+    }
+
+    fn append_op(&mut self, entity_type: &str, entity_id: &str, hlc: &str, mut payload: Value) {
+        if entity_type == "block" && payload["deleted"] == true {
+            payload["content"] = json!("");
+            payload["props_json"] = json!("{}");
+        }
         let op_id = self.alloc_id("op");
         self.sync_ops.push(SyncOp {
             seq: 0,
@@ -2385,6 +2534,42 @@ impl InMemoryInner {
             entity_id: entity_id.to_string(),
             payload_json: payload.to_string(),
         });
+    }
+
+    fn queue_everything(&mut self) {
+        // Pulled entities and seeded demo data have no local op to mark pending.
+        self.sync_ops.clear();
+        for id in self.notes.keys().cloned().collect::<Vec<_>>() {
+            let note = &self.notes[&id];
+            let mut payload = json!(note);
+            payload["purged"] = json!(false);
+            self.append_op("note", &id, &note.hlc.clone(), payload);
+        }
+        for id in self.blocks.keys().cloned().collect::<Vec<_>>() {
+            let block = &self.blocks[&id];
+            self.append_op("block", &id, &block.hlc.clone(), json!(block));
+        }
+        for (id, (hlc, at)) in self.purged_notes.clone() {
+            self.queue_purge(&id, &hlc, at);
+        }
+    }
+
+    fn remember_purge(&mut self, id: &str, hlc: &str, at: i64) {
+        self.sync_ops.retain(|op| match op.entity_type.as_str() {
+            "note" => op.entity_id != id,
+            "block" => self.blocks.get(&op.entity_id).is_none_or(|b| b.note_id != id),
+            _ => true,
+        });
+        self.notes.remove(id);
+        self.blocks.retain(|_, block| block.note_id != id);
+        self.purged_notes.insert(id.into(), (hlc.into(), at));
+    }
+
+    fn queue_purge(&mut self, id: &str, hlc: &str, at: i64) {
+        self.append_op("note", id, hlc, json!({
+            "id": id, "kind": "note", "title": "", "trashed": true, "pinned": false,
+            "created_at": at, "updated_at": at, "hlc": hlc, "purged": true
+        }));
     }
 
     fn blocks_for_note(&self, note_id: &str) -> Vec<BlockItem> {
@@ -2830,11 +3015,33 @@ impl InMemoryInner {
                     .and_then(Value::as_str)
                     .and_then(|aid| self.blocks.get(aid))
                     .map(|b| b.position.clone());
-                let before_pos = params
+                let mut before_pos = params
                     .get("before_id")
                     .and_then(Value::as_str)
                     .and_then(|bid| self.blocks.get(bid))
                     .map(|b| b.position.clone());
+                // Two devices can choose the same fractional key. Mirror Blood's
+                // place_at by making room in that tied run before inserting.
+                if let (Some(lo), Some(hi), Some(before)) = (
+                    after_pos.as_deref(), before_pos.as_deref(),
+                    params.get("before_id").and_then(Value::as_str),
+                ) && lo == hi && let Some(anchor) = self.blocks.get(before) {
+                    let peers = self.blocks_for_note(&anchor.note_id);
+                    let split = peers.iter().position(|b| b.id == before).unwrap_or(peers.len());
+                    let tied = peers[split..].iter().take_while(|b| b.position == lo).count();
+                    let mut right = peers.get(split + tied).map(|b| b.position.clone());
+                    for peer in peers[split..split + tied].iter().rev() {
+                        let (now, hlc) = self.next_hlc();
+                        let mut updated = peer.clone();
+                        updated.position = midpoint_position(Some(lo), right.as_deref());
+                        updated.updated_at = now;
+                        updated.hlc = hlc.clone();
+                        right = Some(updated.position.clone());
+                        self.record_op("block", &updated.id, &hlc, json!(updated));
+                        self.blocks.insert(updated.id.clone(), updated);
+                    }
+                    before_pos = right;
+                }
                 let new_pos = midpoint_position(after_pos.as_deref(), before_pos.as_deref());
                 let (now, hlc) = self.next_hlc();
                 let blk = self
@@ -3123,33 +3330,34 @@ impl InMemoryInner {
                     .collect();
                 let count = to_remove.len() as i64;
                 for nid in to_remove {
-                    self.notes.remove(&nid);
-                    self.blocks.retain(|_, b| b.note_id != nid);
+                    let (at, hlc) = self.next_hlc();
+                    self.remember_purge(&nid, &hlc, at);
+                    self.queue_purge(&nid, &hlc, at);
                 }
                 Ok(json!({ "purged": count }))
             }
             "sync_get_config" => Ok(serde_json::to_value(&self.sync_config).unwrap()),
             "sync_set_config" => {
-                let old_url = self.sync_config.server_url.clone();
+                let mut next = self.sync_config.clone();
                 if let Some(url) = params.get("server_url").and_then(Value::as_str) {
-                    self.sync_config.server_url = url.trim().to_string();
+                    next.server_url = url.trim().to_string();
                 }
                 if let Some(tok) = params.get("auth_token").and_then(Value::as_str) {
-                    self.sync_config.auth_token = tok.trim().to_string();
+                    next.auth_token = tok.trim().to_string();
                 }
                 if let Some(dev) = params.get("device_id").and_then(Value::as_str) {
                     if dev.trim().is_empty() {
                         return Err("device_id can't be empty".to_string());
                     }
-                    self.sync_config.device_id = dev.trim().to_string();
+                    next.device_id = dev.trim().to_string();
                 }
-                if !old_url.is_empty()
-                    && !self.sync_config.server_url.is_empty()
-                    && old_url != self.sync_config.server_url
-                {
+                let moved = next.server_url != self.sync_config.server_url
+                    || next.auth_token != self.sync_config.auth_token;
+                self.sync_config = next;
+                if moved {
                     self.sync_config.last_server_seq = 0;
-                }
-                if let Some(seq) = params.get("last_server_seq").and_then(Value::as_i64) {
+                    self.queue_everything();
+                } else if let Some(seq) = params.get("last_server_seq").and_then(Value::as_i64) {
                     self.sync_config.last_server_seq = seq.max(0);
                 }
                 Ok(serde_json::to_value(&self.sync_config).unwrap())
@@ -3197,6 +3405,7 @@ impl InMemoryInner {
                     self.sync_config.last_server_seq = server_seq;
                 } else {
                     self.sync_config.last_server_seq = 0;
+                    self.queue_everything();
                 }
                 Ok(serde_json::to_value(SyncPullResponse {
                     applied,
@@ -3215,6 +3424,14 @@ impl InMemoryInner {
         };
         match op.entity_type.as_str() {
             "note" => {
+                if self.purged_notes.contains_key(&op.entity_id) {
+                    return false;
+                }
+                if payload.get("purged").and_then(Value::as_bool) == Some(true) {
+                    let at = payload.get("updated_at").and_then(Value::as_i64).unwrap_or(self.clock_ms);
+                    self.remember_purge(&op.entity_id, &op.hlc, at);
+                    return true;
+                }
                 let local_hlc = self
                     .notes
                     .get(&op.entity_id)
@@ -3222,15 +3439,6 @@ impl InMemoryInner {
                     .unwrap_or("");
                 if op.hlc.as_str() <= local_hlc {
                     return false;
-                }
-                let purged = payload
-                    .get("purged")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                if purged {
-                    self.notes.remove(&op.entity_id);
-                    self.blocks.retain(|_, b| b.note_id != op.entity_id);
-                    return true;
                 }
                 let stored = StoredNote {
                     id: op.entity_id.clone(),
@@ -3274,7 +3482,9 @@ impl InMemoryInner {
                 if op.hlc.as_str() <= local_hlc {
                     return false;
                 }
-                if let Ok(mut blk) = serde_json::from_value::<BlockItem>(payload) {
+                if let Ok(mut blk) = serde_json::from_value::<BlockItem>(payload)
+                    && !self.purged_notes.contains_key(&blk.note_id)
+                {
                     blk.hlc = op.hlc.clone();
                     self.blocks.insert(op.entity_id.clone(), blk);
                     return true;
@@ -3313,6 +3523,29 @@ impl CoreClient for InMemoryCore {
             .lock()
             .map_err(|_| "InMemoryCore mutex poisoned".to_string())?;
         inner.call_raw_locked(req_json)
+    }
+
+    fn sync_prepare_push_if(
+        &self,
+        current: &dyn Fn(&SyncConfig) -> bool,
+    ) -> Result<Option<SyncPushPayload>, String> {
+        let mut inner = self.inner.lock().map_err(|_| "InMemoryCore mutex poisoned")?;
+        if !current(&inner.sync_config) {
+            return Ok(None);
+        }
+        call_typed_with(|req| inner.call_raw_locked(req), "sync_prepare_push", json!({})).map(Some)
+    }
+
+    fn sync_apply_pull_if(
+        &self,
+        current: &dyn Fn(&SyncConfig) -> bool,
+        pull: &PullPayload,
+    ) -> Result<Option<SyncPullResponse>, String> {
+        let mut inner = self.inner.lock().map_err(|_| "InMemoryCore mutex poisoned")?;
+        if !current(&inner.sync_config) {
+            return Ok(None);
+        }
+        call_typed_with(|req| inner.call_raw_locked(req), "sync_apply_pull", json!(pull)).map(Some)
     }
 
     fn cas_update_title(
@@ -3403,7 +3636,27 @@ impl CoreClient for InMemoryCore {
             .inner
             .lock()
             .map_err(|_| "InMemoryCore mutex poisoned".to_string())?;
-        run_apply_atomic_block_plan(|req| inner.call_raw_locked(req), plan)
+        run_apply_atomic_block_plan(|req| inner.call_raw_locked(req), plan, None)
+    }
+
+    fn save_document(
+        &self, plan: &AtomicBlockPlan, base_title: &str, title: &str,
+    ) -> Result<Option<NoteDetail>, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "InMemoryCore mutex poisoned".to_string())?;
+        run_save_document(|req| inner.call_raw_locked(req), plan, base_title, title)
+    }
+
+    fn empty_confirmed_trash(
+        &self, expected: &BTreeSet<String>,
+    ) -> Result<Option<PurgedResult>, String> {
+        let mut inner = self
+            .inner
+            .lock()
+            .map_err(|_| "InMemoryCore mutex poisoned".to_string())?;
+        run_empty_confirmed_trash(|req| inner.call_raw_locked(req), expected)
     }
 
     fn convert_note_kind_atomic(

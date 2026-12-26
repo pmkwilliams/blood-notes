@@ -174,6 +174,51 @@ test "sync: config, moving to another server, and bad ops" {
     }
 }
 
+test "sync: changing tokens or disconnecting resets the cursor and queues pulled data too" {
+    provide { std.sys.Host } {
+        let server = Store.open_server(":memory:")?
+        defer Store.close(move server)
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let _ = server.create_note(NewNote { title: "Remote", blocks: todo_blocks(["x"]) })?
+        let _ = s.sync_set_config(SyncPatch { server_url: .Some("https://one"), auth_token: .Some("a") })?
+        let _ = s.create_note(NewNote { title: "Local" })?
+        let first = sync(mut s, mut server)?
+        assert first.applied == 2 && first.acked == 1
+        let same = s.sync_set_config(SyncPatch { auth_token: .Some("a") })?
+        assert same.last_server_seq == first.last_server_seq && s.sync_prepare_push()?.ops.is_empty()
+
+        let changed = s.sync_set_config(SyncPatch { auth_token: .Some("b"), last_server_seq: .Some(first.last_server_seq) })?
+        assert changed.last_server_seq == 0 && s.sync_prepare_push()?.ops.len() == 3
+        let _ = sync(mut s, mut server)?
+        assert s.sync_prepare_push()?.ops.is_empty()
+        let off = s.sync_set_config(SyncPatch { server_url: .Some(""), auth_token: .Some("") })?
+        assert off.last_server_seq == 0
+        let _ = s.sync_set_config(SyncPatch { server_url: .Some("https://one"), auth_token: .Some("a") })?
+        assert s.sync_prepare_push()?.since_seq == 0 && s.sync_prepare_push()?.ops.len() == 3
+    }
+}
+
+test "sync: deleted blocks transfer a deletion without the old text" {
+    provide { std.sys.Host } {
+        let s = Store.open(":memory:")?
+        defer Store.close(move s)
+        let server = Store.open_server(":memory:")?
+        defer Store.close(move server)
+        let note = s.create_note(NewNote { title: "Test", blocks: todo_blocks(["private text", "keep"]) })?
+        let _ = sync(mut s, mut server)?
+        let _ = s.delete_block(note.blocks[0].id)?
+        let push = s.sync_prepare_push()?
+        assert push.ops.len() == 1 && !push.ops[0].payload_json.contains("private text")
+        let _ = sync(mut s, mut server)?
+        assert contents(server.get_note(note.note.id)?.blocks) == ["keep"]
+        let _ = s.sync_set_config(SyncPatch { server_url: .Some("https://different") })?
+        let again = s.sync_prepare_push()?
+        assert again.ops.len() == 3
+        for op in again.ops { assert !op.payload_json.contains("private text") }
+    }
+}
+
 test "sync: a server that lost its database is filled again" {
     provide { std.sys.Host } {
         let a = Store.open(":memory:")?

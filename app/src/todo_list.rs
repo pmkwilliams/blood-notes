@@ -9,6 +9,7 @@ use crate::editor::{
     block_input, caret_leaves_field, checkbox_visual, divider_row, meta_tags_row,
     note_title_input, page, page_column,
 };
+use crate::find::Matches;
 use crate::icons;
 use crate::state::{AppState, MAX_INDENT, resting_text_len};
 use crate::theme::{MOBILE_GUTTER, Palette, TOUCH_TARGET, radius, space, ty};
@@ -42,6 +43,7 @@ pub fn todo_list_view(
     mobile: bool,
     titlebar_inset: f32,
 ) -> El {
+    let matches = s.find_matches();
     let open: Vec<&BlockItem> = note
         .blocks
         .iter()
@@ -56,14 +58,14 @@ pub fn todo_list_view(
 
     let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
     let mut inner = page_column(mobile, focus_mode)
-        .child(note_title_input(s, note, t, mobile))
+        .child(note_title_input(s, note, &matches, t, mobile))
         .child(meta_tags_row(note, s.clock_ms(), t, mobile));
     if !mobile && !note.trashed {
         inner = inner.child(el().w_full().pt(6.0).child(quick_add_bar(s, t, false)));
     }
-    inner = inner.child(open_items(s, note, &open, total, t, mobile));
+    inner = inner.child(open_items(s, &matches, note, &open, total, t, mobile));
     if !completed.is_empty() {
-        inner = inner.child(completed_section(s, note, &completed, t, mobile));
+        inner = inner.child(completed_section(s, &matches, note, &completed, t, mobile));
     }
 
     let pane = page(
@@ -76,21 +78,52 @@ pub fn todo_list_view(
         mobile,
         titlebar_inset,
     );
-    if mobile && !note.trashed {
+    if s.find.open {
+        pane.child(crate::find::bar(s, &matches, t, mobile))
+    } else if mobile && !note.trashed {
         pane.child(mobile_dock(s, &open, t))
     } else {
         pane
     }
 }
 
+/// A Return commit replaces the selection or composing word before Rune calls on_change.
+/// Keep what the field was showing so Return submits it just like the Enter key.
+pub(crate) fn return_text(edit: &rune::TextEdit) -> String {
+    let (a, b) = edit.range();
+    edit.preedit().map_or_else(|| edit.text[a..b].to_owned(), |(word, _)| word.to_owned())
+}
+
+/// Only a standalone IME line break is a submit. Multi-line commits still paste as a list.
+pub(crate) fn take_ime_return(edit: &mut rune::TextEdit, shown: &str, tx: &rune::Tx) -> bool {
+    if tx.input_cause() != Some(rune::InputCause::ImeCommit) {
+        return false;
+    }
+    let Some(change) = edit.last_edit() else {
+        return false;
+    };
+    let start = change.at as usize;
+    let end = start + change.inserted as usize;
+    if !matches!(edit.text.get(start..end), Some("\n" | "\r" | "\r\n")) {
+        return false;
+    }
+    let mut text = edit.text.clone();
+    text.replace_range(start..end, shown);
+    edit.amend_text(text);
+    edit.set_caret(start + shown.len());
+    true
+}
+
 fn quick_add_bar(s: &AppState, t: Palette, mobile: bool) -> El {
     let h = if mobile { 46.0 } else { 40.0 };
 
+    let shown = return_text(&s.quick_add_edit);
+    let has_text = !s.quick_add_edit.text.trim().is_empty() || !shown.trim().is_empty();
     let input = text_input(&s.quick_add_edit, ty::body(mobile))
         .key("quick-add-input")
         .label("Add item")
         .align_y(rune::Align::Center)
-        .placeholder("Add item...", t.ink_subtle)
+        .placeholder("Add an item…", t.ink_subtle)
         .color(t.ink)
         .caret(t.accent_red, t.selection_bg)
         .grow(1.0)
@@ -98,7 +131,13 @@ fn quick_add_bar(s: &AppState, t: Palette, mobile: bool) -> El {
         .h(h)
         .px(14.0)
         .on_edit(|s: &mut AppState| &mut s.quick_add_edit)
-        .on_input_change(|s: &mut AppState, tx| s.on_quick_add_changed(tx))
+        .on_input_change(move |s: &mut AppState, tx| {
+            if take_ime_return(&mut s.quick_add_edit, &shown, tx) {
+                s.add_quick_todo(tx);
+            } else {
+                s.on_quick_add_changed(tx);
+            }
+        })
         .on_input_key(move |s: &mut AppState, ev: &KeyEvent, tx| match ev.key {
             Key::Enter => {
                 s.add_quick_todo(tx);
@@ -114,9 +153,9 @@ fn quick_add_bar(s: &AppState, t: Palette, mobile: bool) -> El {
             _ => false,
         });
 
-    let has_text = !s.quick_add_edit.text.trim().is_empty();
     let add = el()
         .key("btn-quick-add")
+        .label("Add item")
         .h(h)
         .min_w(TOUCH_TARGET)
         .pr(5.0)
@@ -127,7 +166,13 @@ fn quick_add_bar(s: &AppState, t: Palette, mobile: bool) -> El {
         .cursor(Cursor::Pointer)
         // Adding keeps the caret (and the mobile keyboard) where it is.
         .preserve_focus_on_press(true)
-        .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.add_quick_todo(tx))
+        .on_press(move |s: &mut AppState, tx: &mut rune::Tx| {
+            if has_text {
+                s.add_quick_todo(tx);
+            } else {
+                s.focus_quick_add(tx);
+            }
+        })
         .child(
             el().h(if mobile { 36.0 } else { 30.0 })
                 .px(14.0)
@@ -203,6 +248,7 @@ fn mobile_dock(s: &AppState, open: &[&BlockItem], t: Palette) -> El {
 
 fn open_items(
     s: &AppState,
+    matches: &Matches,
     note: &NoteDetail,
     items: &[&BlockItem],
     total: usize,
@@ -212,11 +258,27 @@ fn open_items(
     let mut list = col().key("todo-active-list").w_full();
     if items.is_empty() {
         if total == 0 {
-            return list.child(
-                el().w_full()
-                    .py(20.0)
-                    .child(text("No items yet").font(ty::SMALL).color(t.ink_subtle)),
-            );
+            let mut empty = col()
+                .key("list-empty")
+                .w_full()
+                .py(20.0)
+                .gap(space::S1)
+                .items_start()
+                .child(text("No items yet").font(ty::UI_MEDIUM).color(t.ink_muted));
+            if !note.trashed {
+                empty = empty
+                    .label("Add your first item")
+                    .cursor(Cursor::Text)
+                    .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                        s.focus_quick_add(tx);
+                    })
+                    .child(
+                        text("Type an item or paste a list")
+                            .font(ty::SMALL)
+                            .color(t.ink_subtle),
+                    );
+            }
+            return list.child(empty);
         }
         let m = metrics(mobile);
         return list.child(
@@ -245,9 +307,9 @@ fn open_items(
     }
     for (idx, blk) in items.iter().enumerate() {
         let row = if blk.block_type == "todo" {
-            open_todo_row(s, note, blk, idx, items.len(), t, mobile)
+            open_todo_row(s, matches, note, blk, idx, items.len(), t, mobile)
         } else {
-            plain_row(s, note, blk, idx, items.len(), t, mobile)
+            plain_row(s, matches, note, blk, idx, items.len(), t, mobile)
         };
         list = list.child(row);
     }
@@ -256,15 +318,15 @@ fn open_items(
 
 /// Everything after the checkbox: text, the inset hairline under it (omitted on the last
 /// item), and reserved controls.
-fn row_body(content: El, controls: Option<El>, last: bool, t: Palette, mobile: bool) -> El {
+fn row_body(content: El, controls: Option<El>, last: bool, t: Palette, mobile: bool, stacked: bool) -> El {
     let m = metrics(mobile);
-    let mut body = row()
+    let mut body = if stacked { col() } else { row() }
         .grow(1.0)
         .min_w(0.0)
         .min_h(m.row)
         .items_start()
         .child(
-            el().grow(1.0)
+            (if stacked { el().w_full() } else { el().grow(1.0) })
                 .min_w(0.0)
                 .py(m.text_pad)
                 .child(content),
@@ -273,7 +335,11 @@ fn row_body(content: El, controls: Option<El>, last: bool, t: Palette, mobile: b
         body = body.border_sides([0.0, 0.0, 1.0, 0.0], t.border);
     }
     if let Some(controls) = controls {
-        body = body.child(controls.h(m.row).pl(space::S2));
+        body = body.child(if stacked {
+            controls.h(32.0).shrink_by(0.0)
+        } else {
+            controls.h(m.row).pl(space::S2)
+        });
     }
     body
 }
@@ -291,10 +357,15 @@ fn checkbox(blk: &BlockItem, editable: bool, t: Palette, mobile: bool) -> El {
     let m = metrics(mobile);
     let id = blk.id.clone();
     // The square sits flush with the title; its hit box overhangs the gutter evenly.
+    let item = blk.content.trim();
     let mut hit = el()
         .key(format!("todo-check-{}", blk.id))
         .role("checkbox")
-        .label("Done")
+        .label(if item.is_empty() {
+            "Done, untitled item".to_string()
+        } else {
+            format!("Done, {item}")
+        })
         .checked(blk.checked)
         .size(m.row, m.row)
         .ml(-(m.row - m.checkbox) / 2.0)
@@ -305,6 +376,9 @@ fn checkbox(blk: &BlockItem, editable: bool, t: Palette, mobile: bool) -> El {
         let press_id = id.clone();
         let want_checked = !blk.checked;
         hit = hit
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.5, -1.5, t.accent_warm_ink)
             .hover_group()
             .press_group()
             .cursor(Cursor::Pointer)
@@ -329,6 +403,7 @@ fn list_row(key: String, blk: &BlockItem, mobile: bool) -> El {
 
 fn open_todo_row(
     s: &AppState,
+    matches: &Matches,
     note: &NoteDetail,
     blk: &BlockItem,
     idx: usize,
@@ -340,6 +415,7 @@ fn open_todo_row(
     let last = idx + 1 == count;
     let input = block_input(
         s,
+        matches,
         note,
         blk,
         ty::body(mobile),
@@ -348,7 +424,8 @@ fn open_todo_row(
         t,
         move |s, id, ev, tx| handle_list_key(s, id, mobile, ev, tx),
     );
-    let controls = (!mobile && !note.trashed)
+    let compact = s.window.get().compact_editor;
+    let controls = (!mobile && !note.trashed && (!compact || focused))
         .then(|| revealed(row_controls(blk, idx, count, t, false), focused));
     list_row(format!("todo-row-{}", blk.id), blk, mobile)
         .child(checkbox(blk, !note.trashed, t, mobile))
@@ -358,12 +435,14 @@ fn open_todo_row(
             last,
             t,
             mobile,
+            compact,
         ))
 }
 
 /// Headings, paragraphs, quotes, code and dividers a converted note brought along.
 fn plain_row(
     s: &AppState,
+    matches: &Matches,
     note: &NoteDetail,
     blk: &BlockItem,
     idx: usize,
@@ -382,7 +461,7 @@ fn plain_row(
         _ => (ty::body(mobile), "Text"),
     };
     let is_code = blk.block_type == "code";
-    let input = block_input(s, note, blk, style, label, label, t, move |s, id, ev, tx| {
+    let input = block_input(s, matches, note, blk, style, label, label, t, move |s, id, ev, tx| {
         if is_code && ev.key == Key::Enter {
             return false;
         }
@@ -393,10 +472,11 @@ fn plain_row(
         handle_list_key(s, id, mobile, ev, tx)
     });
     let focused = s.focused_block_id.as_deref() == Some(&blk.id);
-    let controls = (!mobile && !note.trashed)
+    let compact = s.window.get().compact_editor;
+    let controls = (!mobile && !note.trashed && (!compact || focused))
         .then(|| revealed(row_controls(blk, idx, count, t, false), focused));
     // No hairline: these read as text between items, not as items.
-    row_el.child(row_body(unbounded(input, style), controls, true, t, mobile))
+    row_el.child(row_body(unbounded(input, style), controls, true, t, mobile, compact))
 }
 
 fn handle_list_key(
@@ -426,11 +506,11 @@ fn handle_list_key(
                 true
             }
             Some(-1) => {
-                tx.focus("quick-add-input", false);
+                s.focus_quick_add(tx);
                 true
             }
             Some(_) if mobile => {
-                tx.focus("quick-add-input", false);
+                s.focus_quick_add(tx);
                 true
             }
             _ => false,
@@ -518,6 +598,7 @@ fn row_controls(blk: &BlockItem, idx: usize, count: usize, t: Palette, mobile: b
 
 fn completed_section(
     s: &AppState,
+    matches: &Matches,
     note: &NoteDetail,
     items: &[&BlockItem],
     t: Palette,
@@ -527,6 +608,11 @@ fn completed_section(
     let m = metrics(mobile);
     let toggle = row()
         .key("btn-toggle-completed")
+        .focusable(true)
+        .press_on_return()
+        .focus_ring(1.5, -1.5, t.accent_warm_ink)
+        .label(format!("Completed ({count})"))
+        .expanded(s.completed_expanded)
         .h(if mobile { TOUCH_TARGET } else { 28.0 })
         .grow(1.0)
         // Puts the label on the same column as the item text below it.
@@ -563,11 +649,16 @@ fn completed_section(
 
     let mut header = row()
         .w_full()
-        .gap(if mobile { 12.0 } else { 0.0 })
+        .flex_wrap()
+        .gaps(0.0, if mobile { 12.0 } else { 0.0 })
+        .justify_end()
         .center_y()
         .child(toggle);
     if !note.trashed {
-        header = header
+        // Wrap both actions together below the count on narrow phones.
+        let actions = row()
+            .gap(if mobile { 12.0 } else { 0.0 })
+            .shrink_by(0.0)
             .child(ghost_button(
                 "btn-uncheck-all",
                 "Uncheck all",
@@ -589,6 +680,7 @@ fn completed_section(
                 // The label, not its hover padding, lines up with the right edge.
                 .mr(if mobile { -8.0 } else { -9.0 }),
             );
+        header = header.child(actions);
     }
 
     let mut section = col()
@@ -599,7 +691,7 @@ fn completed_section(
     if s.completed_expanded {
         for (idx, blk) in items.iter().enumerate() {
             let last = idx + 1 == items.len();
-            section = section.child(completed_row(s, note, blk, last, t, mobile));
+            section = section.child(completed_row(s, matches, note, blk, last, t, mobile));
         }
     }
     section
@@ -607,13 +699,19 @@ fn completed_section(
 
 fn completed_row(
     s: &AppState,
+    matches: &Matches,
     note: &NoteDetail,
     blk: &BlockItem,
     last: bool,
     t: Palette,
     mobile: bool,
 ) -> El {
-    let shown = blk.content[..resting_text_len(&blk.content, &note.tags)].to_string();
+    let value = s.block_edits.get(&blk.id).map_or(&blk.content, |e| &e.text);
+    let shown = if matches.contains(&blk.id) {
+        value.clone()
+    } else {
+        value[..resting_text_len(value, &note.tags)].to_string()
+    };
     let len = shown.len();
     let label = text(shown)
         .font(ty::body(mobile))
@@ -642,7 +740,7 @@ fn completed_row(
         (_, true) => Some(slot.child(el().size(size, size))),
     };
 
-    let mut body = row_body(label, controls, last, t, mobile);
+    let mut body = row_body(matches.paint(label, &blk.id, t), controls, last, t, mobile, false);
     if mobile && !note.trashed {
         let id = blk.id.clone();
         body = body

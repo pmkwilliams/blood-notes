@@ -22,6 +22,30 @@ Pre-built native binaries for **macOS (Apple Silicon)** and **Android (ARM64)** 
 
 ---
 
+## Using Blood Notes
+
+On a phone, the app opens in the library. Tap **+** for a note or the checklist icon for a list. The view menu switches between All Notes, Lists and Trash. In Lists, tag counts include only lists.
+
+| Action | macOS shortcut |
+| --- | --- |
+| Search notes, tags and commands | ⌘K |
+| Find in the open note or list | ⌘F or **More → Find** |
+| Next or previous match | Return or ⇧Return in Find, or ⌘G and ⇧⌘G |
+| New note or list | ⌘N or ⇧⌘L |
+| All Notes, Lists or Trash | ⌘1, ⌘2 or ⌘3 |
+| Toggle a task on the current line | ⌘Return |
+| Sync settings | ⌘, |
+
+Select text before opening Find to start on that occurrence. In a note, type `/` at the start of a line to choose a block type, or type `[]` followed by a space to make a task. In a list, press Return to add an item. Pasting several lines into Quick Add adds them immediately.
+
+### Saving and recovery
+
+If a local save fails, **Retry** tries again and **Copy** puts the unsaved work on the clipboard as Markdown. When edits conflict with another device, use **Review** to inspect your local version, copy it or restore it as a separate note. A restored copy can sync.
+
+With persistent storage, the app keeps recovery drafts and unfinished Quick Add entries in a local `.recovery.json` file beside the notes database. It removes the file when no drafts remain. Treat it as private note data.
+
+If the database cannot open, the app marks the session as temporary. Before quitting, choose **Copy all** and paste the Markdown somewhere safe. The copy includes Trash and unfinished items.
+
 ## Architecture
 
 - **`blood/core`** — Pure-Blood core library: note/list/block model, fractional block ordering, HLC conflict-free LWW sync merge, `bsqlite` local SQLite storage, `#tag` extraction, `fuzzy` search, Markdown import/export, and the shared 11-tool MCP JSON-RPC engine.
@@ -80,6 +104,8 @@ cd app && cargo test
 ---
 
 ## Sync Server & MCP Setup
+
+Review the destination before confirming a pairing link, server change or token change. The new connection sends your full library, including Trash and previously synced notes. **Disconnect** removes the saved connection from this device and keeps local and server notes. Pairing links contain the bearer token. Share them only with trusted devices.
 
 Start the sync + remote MCP server locally:
 
