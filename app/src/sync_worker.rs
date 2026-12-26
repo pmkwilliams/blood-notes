@@ -40,13 +40,19 @@ pub fn format_pairing_uri(server_url: &str, auth_token: &str) -> String {
 /// Parses a `bloodnotes://pair?url=<encoded>&token=<encoded>` deep link.
 pub fn parse_pairing_uri(uri: &str) -> Result<PairingConfig, String> {
     let trimmed = uri.trim();
+    // A scheme and host are the same in any letter case.
+    const PREFIX: &str = "bloodnotes://pair";
     let rest = trimmed
-        .strip_prefix("bloodnotes://pair")
+        .get(..PREFIX.len())
+        .filter(|start| start.eq_ignore_ascii_case(PREFIX))
+        .map(|_| &trimmed[PREFIX.len()..])
         .ok_or_else(|| "pairing URI must start with bloodnotes://pair".to_string())?;
     let query = rest
         .strip_prefix('?')
         .or_else(|| rest.strip_prefix("/?"))
         .ok_or_else(|| "pairing URI is missing query parameters (?url=...&token=...)".to_string())?;
+    // What follows `#` is a fragment, not part of the last parameter.
+    let query = query.split('#').next().unwrap_or(query);
 
     let mut url: Option<String> = None;
     let mut token: Option<String> = None;
@@ -232,6 +238,9 @@ fn sync_once(
     let endpoint = format!("{}/api/sync", cfg.server_url.trim().trim_end_matches('/'));
     let agent = ureq::Agent::config_builder()
         .timeout_global(Some(Duration::from_secs(15)))
+        // The reply to a sync request comes from the server it was sent to. A redirect
+        // would be followed as a bare GET and its answer taken for the sync reply.
+        .max_redirects(0)
         .build()
         .new_agent();
 
@@ -244,6 +253,12 @@ fn sync_once(
             ureq::Error::StatusCode(401) => SyncError::Auth,
             e => SyncError::Other(format!("sync POST failed: {e}")),
         })?;
+    if !response.status().is_success() {
+        return Err(SyncError::Other(format!(
+            "the sync server answered HTTP {}. Check the server URL.",
+            response.status().as_u16()
+        )));
+    }
 
     let pull: PullPayload = response
         .body_mut()
@@ -842,6 +857,44 @@ mod tests {
             std::thread::sleep(Duration::from_millis(5));
         }
         assert_eq!(core.sync_get_config().unwrap().last_server_seq, 3);
+    }
+
+    #[test]
+    fn a_pairing_link_ignores_a_fragment_and_the_case_of_its_scheme() {
+        let link = "BloodNotes://PAIR?url=https%3A%2F%2Fone.example&token=abc#section";
+        let cfg = parse_pairing_uri(link).unwrap();
+        assert_eq!((cfg.server_url.as_str(), cfg.auth_token.as_str()), ("https://one.example", "abc"));
+        // An encoded `#` is part of the token.
+        let cfg = parse_pairing_uri("bloodnotes://pair?url=https%3A%2F%2Fone.example&token=a%23b").unwrap();
+        assert_eq!(cfg.auth_token, "a#b");
+    }
+
+    #[test]
+    fn a_redirect_is_an_error_and_nothing_is_fetched_from_its_target() {
+        let server = TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = TcpListener::bind("127.0.0.1:0").unwrap();
+        other.set_nonblocking(true).unwrap();
+        let url = format!("http://{}", server.local_addr().unwrap());
+        for status in ["301 Moved Permanently", "302 Found", "303 See Other"] {
+            let core = Arc::new(InMemoryCore::new_empty());
+            let cfg = core.sync_patch_config(Some(&url), Some("tok"), None, None).unwrap();
+            let syncing = {
+                let core = core.clone();
+                std::thread::spawn(move || perform_http_sync_once(&*core, &cfg).map(|_| ()))
+            };
+            let (mut stream, _) = accept_post(&server);
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nLocation: http://{}/api/sync\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                other.local_addr().unwrap()
+            )
+            .unwrap();
+            drop(stream);
+            let result = syncing.join().unwrap();
+            assert!(matches!(&result, Err(SyncError::Other(why)) if why.contains("HTTP 30")), "{status}");
+            assert!(other.accept().is_err(), "{status}: the redirect was followed");
+            assert_eq!(core.sync_get_config().unwrap().last_server_seq, 0);
+        }
     }
 
     #[test]
