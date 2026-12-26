@@ -401,3 +401,64 @@ fn retyping_a_formatted_headline_as_the_same_characters_is_saved() {
     assert_eq!((note.title.as_str(), note.blocks[0].content.as_str()), ("2*3*4", "2*3*4"));
     assert_eq!(reopened(&rt), ["2*3*4", "Body"]);
 }
+
+fn opened(title: &str, lines: &[(&str, &str)]) -> Rt {
+    let mut state = AppState::new_empty_for_test();
+    let blocks = lines.iter().map(|(k, t)| NewBlockInput::typed(*k, *t)).collect();
+    let note = state.core.create_note(title, "note", Some(blocks), false).unwrap();
+    state.refresh_lists();
+    state.select_note(&note.id);
+    real_app_with(state, DESKTOP)
+}
+
+fn reloaded(rt: &Rt) -> String {
+    let id = rt.state.active_note.as_ref().unwrap().id.clone();
+    note_to_doc_edit(&rt.state.core.get_note(&id).unwrap()).text.clone()
+}
+
+/// The headline is stored as typed. Once a new first line sits above it, it is an
+/// ordinary line, and the same bytes would be read as Markdown.
+#[test]
+fn a_line_added_above_a_literal_first_line_keeps_its_text() {
+    for kind in ["paragraph", "bullet", "quote"] {
+        let mut rt = opened("2*3*4", &[(kind, "2*3*4"), ("paragraph", "body")]);
+        assert_eq!(doc_lines(&rt), ["2*3*4", "body"]);
+        focus_doc(&mut rt, 0);
+        type_text(&mut rt, "New top");
+        press(&mut rt, Key::Enter);
+        rt.update(|s, _| s.flush_pending_edits());
+        assert_eq!(doc_lines(&rt), ["New top", "2*3*4", "body"]);
+        assert_eq!(reloaded(&rt), "New top\n2*3*4\nbody", "first line was a {kind}");
+    }
+}
+
+/// When the first line is emptied, the line below becomes the headline. Like any other
+/// unformatted headline it is then stored as typed, equal to the title, which is how
+/// v0.1.14 recognises it.
+#[test]
+fn a_paragraph_under_an_emptied_headline_is_stored_as_typed() {
+    let mut rt = opened("Top", &[("h1", "Top"), ("paragraph", r"\*word\*"), ("paragraph", "body")]);
+    focus_doc(&mut rt, 0);
+    rt.update(|s, _| s.doc_edit.set_selection(0, 3));
+    press(&mut rt, Key::Backspace);
+    rt.update(|s, _| s.flush_pending_edits());
+    let note = rt.state.active_note.as_ref().unwrap();
+    assert_eq!(doc_lines(&rt), ["", "*word*", "body"]);
+    assert_eq!((note.title.as_str(), note.blocks[1].content.as_str()), ("*word*", "*word*"));
+    assert_eq!(reloaded(&rt), "\n*word*\nbody");
+}
+
+#[test]
+fn a_line_that_becomes_the_headline_by_deletion_is_stored_as_typed() {
+    for kind in ["paragraph", "bullet"] {
+        let mut rt = opened("Top", &[(kind, "Top"), (kind, r"2\*3\*4"), ("paragraph", "body")]);
+        focus_doc(&mut rt, 0);
+        rt.update(|s, _| s.doc_edit.set_selection(0, 4));
+        press(&mut rt, Key::Backspace);
+        rt.update(|s, _| s.flush_pending_edits());
+        let note = rt.state.active_note.as_ref().unwrap();
+        assert_eq!(doc_lines(&rt), ["2*3*4", "body"]);
+        assert_eq!((note.title.as_str(), note.blocks[0].content.as_str()), ("2*3*4", "2*3*4"), "{kind}");
+        assert_eq!(reloaded(&rt), "2*3*4\nbody", "{kind}");
+    }
+}

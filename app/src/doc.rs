@@ -571,24 +571,47 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem], saved_title: &str)
     // A headline with no formatting is stored as typed and read back as typed, so its
     // punctuation is text. An edit that only changes that punctuation is still an edit.
     let title = doc_edit_title(edit);
-    let literal = blocks
+    let headline = blocks
         .iter()
-        .position(|b| title_line_in(&b.block_type, &b.content, &title).is_some())
-        .filter(|&i| {
-            !title.is_empty() && blocks[i].content.split('\n').next().is_some_and(|l| l.trim() == title)
-        });
+        .position(|b| title_line_in(&b.block_type, &b.content, &title).is_some());
+    let literal = headline.is_some_and(|i| {
+        !title.is_empty() && blocks[i].content.split('\n').next().is_some_and(|l| l.trim() == title)
+    });
 
     // The stored headline was shown as typed too, when it equals the title it had.
     let saved_title = saved_title.trim();
-    let was_literal = source
-        .iter()
-        .position(|b| title_line(b, saved_title).is_some())
-        .filter(|&i| {
-            !saved_title.is_empty()
-                && source[i].content.split('\n').next().is_some_and(|l| l.trim() == saved_title)
-        });
+    let was_headline = source.iter().position(|b| title_line(b, saved_title).is_some());
+    let was_literal = was_headline.is_some_and(|i| {
+        !saved_title.is_empty()
+            && source[i].content.split('\n').next().is_some_and(|l| l.trim() == saved_title)
+    });
 
-    fn preserve(old: &BlockItem, new: &mut NewBlockInput, was_literal: bool, literal: bool) -> bool {
+    /// How the first line of a block is compared. Stored bytes are kept only when they
+    /// will show, where the block now sits, what the editor shows.
+    #[derive(Clone, Copy)]
+    struct FirstLine {
+        /// The edited line is the literal headline: its text is its storage.
+        typed_raw: bool,
+        /// The stored line counts as the characters it holds, not as Markdown.
+        stored_raw: bool,
+    }
+    let first_line = |old: usize, new: usize| {
+        let typed_raw = literal && headline == Some(new);
+        FirstLine {
+            typed_raw,
+            // A literal headline that is still the headline is read as typed again. One
+            // that moved off the first line is read as Markdown from now on. A line that
+            // only now becomes the literal headline has to be stored as typed, so that
+            // v0.1.14 finds it equal to the title.
+            stored_raw: if was_headline == Some(old) {
+                was_literal && headline == Some(new)
+            } else {
+                typed_raw
+            },
+        }
+    };
+
+    fn preserve(old: &BlockItem, new: &mut NewBlockInput, first: FirstLine) -> bool {
         if old.block_type != new.block_type || old.indent != new.indent || old.checked != new.checked {
             return false;
         }
@@ -609,8 +632,8 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem], saved_title: &str)
         let mut edited = new.content.split('\n');
         for (n, line) in old.content.split('\n').enumerate() {
             let Some(other) = edited.next() else { return false };
-            let typed = if literal && n == 0 { (other.to_string(), Vec::new()) } else { read(other) };
-            let shown = if was_literal && n == 0 { (line.to_string(), Vec::new()) } else { read(line) };
+            let typed = if first.typed_raw && n == 0 { (other.to_string(), Vec::new()) } else { read(other) };
+            let shown = if first.stored_raw && n == 0 { (line.to_string(), Vec::new()) } else { read(line) };
             if line != other && shown != typed {
                 return false;
             }
@@ -624,15 +647,14 @@ pub fn blocks_for_save(edit: &TextEdit, source: &[BlockItem], saved_title: &str)
     let (count, saved) = (blocks.len(), source.len());
     if count == saved {
         for (i, (old, new)) in source.iter().zip(&mut blocks).enumerate() {
-            preserve(old, new, was_literal == Some(i), literal == Some(i));
+            preserve(old, new, first_line(i, i));
         }
     } else {
         for (i, (old, new)) in source.iter().zip(&mut blocks).enumerate() {
-            if !preserve(old, new, was_literal == Some(i), literal == Some(i)) { break; }
+            if !preserve(old, new, first_line(i, i)) { break; }
         }
         for (i, (old, new)) in source.iter().rev().zip(blocks.iter_mut().rev()).enumerate() {
-            let (was, is) = (was_literal == Some(saved - 1 - i), literal == Some(count - 1 - i));
-            if !preserve(old, new, was, is) { break; }
+            if !preserve(old, new, first_line(saved - 1 - i, count - 1 - i)) { break; }
         }
     }
     blocks
