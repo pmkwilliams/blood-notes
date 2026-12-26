@@ -57,7 +57,13 @@ pub fn command_palette_view(
             }
             Key::Enter => {
                 if !tx.key_repeat() {
-                    s.execute_palette_index(s.palette_index, tx);
+                    if ev.mods.cmd && !ev.mods.alt && !ev.mods.shift {
+                        if s.palette_edit.preedit().is_none() {
+                            s.act_on_empty_search(tx);
+                        }
+                    } else {
+                        s.execute_palette_index(s.palette_index, tx);
+                    }
                 }
                 true
             }
@@ -97,7 +103,8 @@ pub fn command_palette_view(
                     .truncate()
                     .color(t.ink_subtle),
             ),
-        );
+        )
+        .children(crate::ui::empty_search_button(s, t, mobile));
     }
     let mut last_section = "";
     for (idx, entry) in s.palette_entries.iter().enumerate() {

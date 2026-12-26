@@ -59,6 +59,26 @@ const EXTERNAL_DB_WAKE: WakeKey = WakeKey::new(3);
 const CODE_COPY_WAKE: WakeKey = WakeKey::new(4);
 const EXTERNAL_DB_POLL_SECS: f64 = 0.5;
 
+/// What an empty search result offers instead of another try.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum EmptySearchAction {
+    SearchAll,
+    Create(String),
+}
+
+/// The one check or uncheck that More can take back.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CheckUndo {
+    /// A step in the list's own history.
+    List(u64),
+    /// The top of the document's native history, as it stood right after the check.
+    Inline {
+        revision: u64,
+        depth: usize,
+        checked: bool,
+    },
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FilterMode {
     All,
@@ -506,6 +526,8 @@ pub struct AppState {
     pending_docs: HashMap<String, PendingDocEdit>,
     pending_titles: HashMap<String, PendingTitleEdit>,
     pending_blocks: HashMap<String, PendingBlockEdit>,
+    /// The note a task was last checked in from its document, and the edit that did it.
+    last_doc_check: Option<(String, CheckUndo)>,
     /// Checkbox gesture intent captured on pointer-down (`on_pressing_change(true)`).
     pressed_checkbox: Option<PressedCheckbox>,
     /// Remote checkbox flips observed during a pre-input poll or blur-flush reload
@@ -720,6 +742,7 @@ impl AppState {
             pending_docs: HashMap::new(),
             pending_titles: HashMap::new(),
             pending_blocks: HashMap::new(),
+            last_doc_check: None,
             pressed_checkbox: None,
             remote_checked_flips: HashMap::new(),
             frame_seq: 0,
@@ -2526,6 +2549,86 @@ impl AppState {
         }
     }
 
+    /// A filtered miss can only broaden the search. Creation is available
+    /// from an empty search of the whole live collection.
+    pub(crate) fn empty_search_action(&self) -> Option<EmptySearchAction> {
+        if self.filter_mode == FilterMode::Trash {
+            return None;
+        }
+        let query = if self.palette_open {
+            if !self.palette_entries.is_empty() || self.palette_edit.preedit().is_some() {
+                return None;
+            }
+            self.palette_edit.text.trim()
+        } else {
+            if !self.notes.is_empty() || self.mobile_search_edit.preedit().is_some() {
+                return None;
+            }
+            self.search_query()
+        };
+        if query.is_empty() {
+            return None;
+        }
+        if !self.palette_open
+            && (self.filter_mode == FilterMode::Lists || self.selected_tag.is_some())
+        {
+            return Some(EmptySearchAction::SearchAll);
+        }
+        if query.contains(['\n', '\r']) || query.split_whitespace().all(|w| w.starts_with('#')) {
+            return None;
+        }
+        Some(EmptySearchAction::Create(query.to_owned()))
+    }
+
+    pub(crate) fn act_on_empty_search(&mut self, tx: &mut Tx) {
+        let Some(action) = self.empty_search_action() else {
+            return;
+        };
+        let EmptySearchAction::Create(query) = action else {
+            // Keep the words. Only the view and tag that hid the matches go.
+            self.tag_popover_open = false;
+            self.selected_tag = None;
+            self.set_filter_mode(FilterMode::All);
+            self.refresh_search_results();
+            self.mobile_pane = MobilePane::List;
+            tx.focus_when_shown("mobile-search-input", false);
+            return;
+        };
+        if self.flush_pending_edits_checked() || self.has_unsaved_edits() || !self.leave_detached()
+        {
+            return;
+        }
+        // A match may have arrived since the button was drawn. Keep the
+        // query available on a new match or a failed creation.
+        if self.palette_open {
+            self.on_palette_query_changed();
+        } else {
+            self.refresh_search_results();
+        }
+        if self.empty_search_action() != Some(EmptySearchAction::Create(query.clone())) {
+            return;
+        }
+        let blocks = vec![
+            NewBlockInput::typed("h1", &query),
+            NewBlockInput::paragraph(""),
+        ];
+        let created = self.core.create_note(&query, "note", Some(blocks), false);
+        let Some(note) = self.landed(created) else {
+            return;
+        };
+        self.close_overlays();
+        self.filter_mode = FilterMode::All;
+        self.selected_tag = None;
+        self.clear_search();
+        self.select_note(&note.id);
+        if self.active_note.as_ref().is_some_and(|n| n.id == note.id) {
+            self.doc_edit.set_caret(self.doc_edit.line_range(1).start);
+            self.doc_focused = true;
+            tx.focus_when_shown("note-doc-input", false);
+        }
+        self.notify_local_change();
+    }
+
     /// Selects a top-level view (`All Notes`, `Lists`, `Trash`) from the UpNote-style dropdown,
     /// clearing any active tag filter and closing the dropdown.
     pub fn select_view_mode(&mut self, mode: FilterMode) {
@@ -2980,6 +3083,95 @@ impl AppState {
         match self.run_undo(&step.undo) {
             Ok(Undone::Done { inverse, .. }) => self.redo_stack.push(inverse),
             Ok(Undone::Stale | Undone::Conflict) => self.show_toast("Changed on another device"),
+            Err(err) => {
+                self.undo_stack.insert(at, step);
+                self.show_toast(format!("Couldn't undo: {err}"));
+            }
+        }
+    }
+
+    /// Only offer the latest check in the displayed note or list. Anything done
+    /// since, in the text or from another device, withdraws the offer.
+    pub(crate) fn check_undo(&self) -> Option<(CheckUndo, &'static str)> {
+        let note = self.active_note.as_ref()?;
+        if !self.active_is_editable() || self.active_typing.is_some() {
+            return None;
+        }
+        let label = |checked| {
+            if checked {
+                "Undo check"
+            } else {
+                "Undo uncheck"
+            }
+        };
+        if note.kind == "note" {
+            let (id, step) = self.last_doc_check.as_ref()?;
+            let CheckUndo::Inline {
+                revision,
+                depth,
+                checked,
+            } = *step
+            else {
+                return None;
+            };
+            return (*id == note.id
+                && self.doc_edit.preedit().is_none()
+                && self.doc_edit.content_revision() == revision
+                && self.doc_edit.history_len() == (depth, 0))
+                .then_some((*step, label(checked)));
+        }
+        let step = self
+            .undo_stack
+            .iter()
+            .rfind(|s| s.undo.note_id() == note.id)?;
+        let Undo::ToggleTodo {
+            block_id,
+            prev_checked,
+            ..
+        } = &step.undo
+        else {
+            return None;
+        };
+        let item = self.active_block(block_id)?;
+        if item.block_type != "todo" || item.checked == *prev_checked {
+            return None;
+        }
+        Some((CheckUndo::List(step.seq), label(item.checked)))
+    }
+
+    /// More's `Undo check`. `expected` is what the menu offered when it was drawn.
+    pub(crate) fn undo_check(&mut self, expected: CheckUndo, tx: &mut Tx) {
+        self.overflow_open = false;
+        if self
+            .check_undo()
+            .is_none_or(|(current, _)| current != expected)
+        {
+            return;
+        }
+        let CheckUndo::List(seq) = expected else {
+            // No focus change: a tap in the menu must not bring up the keyboard.
+            self.doc_edit.undo();
+            self.on_doc_changed(tx);
+            return;
+        };
+        let Some(at) = self.undo_stack.iter().position(|s| s.seq == seq) else {
+            return;
+        };
+        let Undo::ToggleTodo { block_id, .. } = &self.undo_stack[at].undo else {
+            return;
+        };
+        let id = block_id.clone();
+        // A named action must never skip a stale entry and undo a different change.
+        let step = self.undo_stack.remove(at);
+        match self.run_undo(&step.undo) {
+            Ok(Undone::Done { inverse, .. }) => {
+                self.redo_stack.push(inverse);
+                self.reveal_block(&id, tx);
+            }
+            Ok(Undone::Stale | Undone::Conflict) => {
+                self.reload_active_note_preserve_edits();
+                self.show_toast("Changed on another device");
+            }
             Err(err) => {
                 self.undo_stack.insert(at, step);
                 self.show_toast(format!("Couldn't undo: {err}"));
@@ -4615,6 +4807,7 @@ impl AppState {
     /// rich Note editor: live Markdown shortcuts, `/` slash menu, optimistic sidebar title/preview
     /// updates, and debounced atomic persistence to Blood Core.
     pub fn on_doc_changed(&mut self, tx: &mut Tx) {
+        self.last_doc_check = None;
         if !self.active_is_editable() || self.active_is_list() {
             return;
         }
@@ -4895,6 +5088,14 @@ impl AppState {
             edit.restore_carets(&carets);
         });
         self.on_doc_changed(tx);
+        if let Some(id) = self.active_note.as_ref().map(|n| n.id.clone()) {
+            let step = CheckUndo::Inline {
+                revision: self.doc_edit.content_revision(),
+                depth: self.doc_edit.history_len().0,
+                checked: !checked,
+            };
+            self.last_doc_check = Some((id, step));
+        }
         true
     }
 

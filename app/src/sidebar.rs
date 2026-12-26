@@ -302,6 +302,16 @@ fn mobile_search_bar(s: &AppState, t: Palette) -> El {
                         s.refresh_search_results();
                         tx.scroll_to_y("note-list-scroll", 0.0);
                     })
+                    .on_input_key(|s: &mut AppState, ev: &rune::KeyEvent, tx| {
+                        let create = ev.key == rune::Key::Enter
+                            && ev.mods.cmd
+                            && !ev.mods.alt
+                            && !ev.mods.shift;
+                        if create && !tx.key_repeat() && s.mobile_search_edit.preedit().is_none() {
+                            s.act_on_empty_search(tx);
+                        }
+                        create
+                    })
                     .on_submit(|s: &mut AppState, tx| s.open_top_match(tx)),
             )
             .child(
@@ -652,6 +662,12 @@ fn empty_state(s: &AppState, t: Palette, mobile: bool) -> El {
             FilterMode::All => ("No notes yet".to_string(), ""),
         }
     };
+    // The palette draws its own copy of the action over this list.
+    let action = if s.palette_open {
+        None
+    } else {
+        crate::ui::empty_search_button(s, t, mobile)
+    };
     col()
         .key("empty-state")
         .w_full()
@@ -660,7 +676,8 @@ fn empty_state(s: &AppState, t: Palette, mobile: bool) -> El {
         .items_center()
         .gap(4.0)
         .child(text(title).font(ty::SMALL_MEDIUM).color(t.ink_muted).max_w_full().truncate())
-        .children((!hint.is_empty()).then(|| text(hint).font(ty::SMALL).color(t.ink_subtle).max_w_full().wrap()))
+        .children((!hint.is_empty() && action.is_none()).then(|| text(hint).font(ty::SMALL).color(t.ink_subtle).max_w_full().wrap()))
+        .children(action.map(|a| a.mt(8.0)))
 }
 
 /// How much is in Trash, with `Empty Trash`, which turns into an inline confirmation in place.

@@ -717,7 +717,7 @@ pub fn back_button(t: Palette, has_titlebar_inset: bool) -> El {
 
 /// `···` overflow menu for both desktop and mobile. Mounted at the root, anchored under
 /// `btn-overflow-menu`. Find and Copy also work in Trash.
-pub fn overflow_menu(note: &NoteDetail, t: Palette, mobile: bool) -> El {
+pub fn overflow_menu(s: &AppState, note: &NoteDetail, t: Palette, mobile: bool) -> El {
     let item = |button: El| button.w_full().justify_start().px(space::S3);
     let copy = item(ghost_button(
         "btn-export-md",
@@ -763,7 +763,17 @@ pub fn overflow_menu(note: &NoteDetail, t: Palette, mobile: bool) -> El {
             |s: &mut AppState| s.trash_active(),
         )
     };
-    menu.child(item(ghost_button(
+    let undo = s.check_undo().map(|(step, label)| {
+        item(ghost_button(
+            "btn-undo-check",
+            label,
+            false,
+            t,
+            mobile,
+            move |s: &mut AppState, tx: &mut rune::Tx| s.undo_check(step, tx),
+        ))
+    });
+    menu.children(undo).child(item(ghost_button(
         "btn-convert-kind",
         if note.kind == "list" {
             "Convert to Note"

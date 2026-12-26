@@ -2,7 +2,7 @@
 //! machined popover/modal elevation, and the toast.
 
 use crate::icons;
-use crate::state::{AppState, Toast};
+use crate::state::{AppState, EmptySearchAction, Toast};
 use crate::sync_worker::SyncStatus;
 use crate::theme::{Palette, TOUCH_TARGET, radius, ty};
 use rune::{
@@ -276,6 +276,41 @@ pub fn ghost_button<M>(
     on_press: impl IntoPressHandler<M>,
 ) -> El {
     text_button(key, label.into(), destructive, t.ink_muted, t, mobile, on_press)
+}
+
+/// An explicit action below an empty result, outside the list Enter opens.
+pub(crate) fn empty_search_button(s: &AppState, t: Palette, mobile: bool) -> Option<El> {
+    let (key, label) = match s.empty_search_action()? {
+        EmptySearchAction::SearchAll => ("search-all", "Search all notes".to_string()),
+        EmptySearchAction::Create(q) => ("search-create", format!("Create note “{q}”")),
+    };
+    Some(
+        row()
+            .key(key)
+            .label(label.clone())
+            .w_full()
+            .h(TOUCH_TARGET)
+            .px(10.0)
+            .gap(6.0)
+            .center()
+            .radius(radius::MD)
+            .fill(t.surface)
+            .hover_fill(t.surface_hover)
+            .cursor(Cursor::Pointer)
+            // The search field keeps focus, where ⌘↵ does the same.
+            .press_motion(press_down(), press_up())
+            .press_scale(0.98)
+            .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.act_on_empty_search(tx))
+            .child(
+                text(label)
+                    .font(ty::SMALL_MEDIUM)
+                    .color(t.ink)
+                    .min_w(0.0)
+                    .shrink()
+                    .truncate(),
+            )
+            .children((!mobile && s.palette_open).then(|| mini_keycap("⌘↵", t))),
+    )
 }
 
 /// A borderless text button that starts at full `t.ink` weight (e.g. primary inline actions

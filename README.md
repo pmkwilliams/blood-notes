@@ -38,6 +38,8 @@ On a phone, the app opens in the library. Tap **+** for a note or the checklist 
 
 Select text before opening Find to start on that occurrence. In a note, type `/` at the start of a line to choose a block type, or type `[]` followed by a space to make a task. In a list, press Return to add an item. Pasting several lines into Quick Add adds them immediately.
 
+Open **More** to undo the last check or uncheck in the current note or list. If a search in Lists or under a tag finds nothing, choose **Search all notes**. When nothing matches anywhere, choose **Create note** or press ⌘Return to start a note with the search as its title.
+
 ### Saving and recovery
 
 If a local save fails, **Retry** tries again and **Copy** puts the unsaved work on the clipboard as Markdown. When edits conflict with another device, use **Review** to inspect your local version, copy it or restore it as a separate note. A restored copy can sync.

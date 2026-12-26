@@ -13,8 +13,10 @@ use rune::{
 };
 use std::sync::{Arc, Mutex};
 
+mod check_undo;
 mod doc_commands;
 mod drafts;
+mod empty_search;
 mod find;
 mod history;
 mod list_entry;

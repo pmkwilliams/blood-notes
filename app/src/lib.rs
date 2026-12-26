@@ -268,7 +268,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             );
         }
         if s.overflow_open {
-            root = root.child(overflow_menu(note, t, mobile).anchored_in(CONTENT_KEY));
+            root = root.child(overflow_menu(s, note, t, mobile).anchored_in(CONTENT_KEY));
         }
     }
     let list_visible = if mobile {
