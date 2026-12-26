@@ -160,25 +160,33 @@ Tools exposed (identical across local `stdio` and remote HTTP `/mcp`):
 ## 6. Design System (`shadcn-geist` + Blood Crimson)
 
 ### Palette Tokens
+
+[The native theme](app/src/theme.rs) defines the colors for both appearances.
+
 | Token | Light Mode | Dark Mode | Usage |
 |---|---|---|---|
-| `canvas` | `#ffffff` | `#0a0a0a` | Editor background |
-| `sidebar` | `#fcfcfc` | `#000000` | Note list rail & top bar |
-| `surface` | `#f5f5f5` | `#171717` | Subtle hover / tag pill / code block |
-| `surface_hover` | `#ebebeb` | `#242424` | Interactive hover / palette active row |
-| `ink` | `#171717` | `#ededed` | Primary text |
-| `ink_muted` | `#4d4d4d` | `#a1a1a1` | Secondary text, snippets, timestamps |
-| `ink_subtle` | `#636363` | `#8a8a8a` | Placeholders, completed items (≥ 5:1 contrast) |
-| `border` | `#00000014` (`#ebebeb`) | `#ffffff24` (`#2e2e2e`) | 1px hairline borders |
-| `checkbox_border` | `#00000070` | `#ffffff5c` | Unchecked checkbox outlines (≥ 3:1 contrast) |
-| `primary_bg` | `#171717` | `#ededed` | Primary Geist monochrome button |
-| `primary_fg` | `#ffffff` | `#0a0a0a` | Text on primary button |
-| `accent_red` | `#dc1f3a` | `#dc1f3a` | Micro-accents ONLY: caret, active pin/tag dot, sync pulse, destructive |
-| `error_text` | `#dc1f3a` | `#f0566c` | Accessible validation/destructive text on dark modal surfaces (≥ 4.5:1) |
-| `accent_red_soft` | `#dc1f3a18` | `#dc1f3a26` | Subtle destructive hover / active indicator tint |
+| `canvas` | `#faf8f3` | `#11100e` | Writing surface and phone background |
+| `sidebar` | `#f3efe6` | `#090909` | Desktop note list |
+| `surface` | `#eee9de` | `#191816` | Code blocks and hover fills |
+| `surface_hover` | `#e5dfd2` | `#24221f` | Selected note and active palette row |
+| `ink` | `#171614` | `#efede7` | Titles and body text |
+| `ink_muted` | `#4a463f` | `#a8a195` | Previews and secondary controls |
+| `ink_subtle` | `#524d45` | `#968f83` | Timestamps, hints and finished items |
+| `border` | `#e2dcd0` | `#23211e` | Hairline dividers |
+| `checkbox_border` | `#4a463fa8` | `#a8a19599` | Unchecked boxes |
+| `primary_bg` | `#171614` | `#efede7` | Primary actions |
+| `primary_fg` | `#faf8f3` | `#090909` | Text and icons on primary actions |
+| `accent_red` | `#dc1f3a` | `#dc1f3a` | Ink drop, caret and active pin |
+| `accent_red_soft` | `#dc1f3a18` | `#dc1f3a26` | Destructive hover tint |
+| `accent_warm` | `#d1bc8c` | `#d1bc8c` | Quote rule |
+| `accent_warm_ink` | `#695328` | `#d1bc8c` | Tags, links, list progress and completion check |
+| `error_text` | `#c41832` | `#ff4258` | Errors and destructive actions |
 
 ### Typography, Geometry & Layout
-- **Fonts:** Geist Sans (UI & prose), Geist Mono (inline code, code blocks, `#tags`, keyboard shortcuts).
-- **Spacing & Radii:** 4px base grid (`4, 8, 12, 16, 24, 32`); base radius `6px` (`sm: 4px`, `md: 6px`, `lg: 8px`, `pill: 999px`).
-- **Desktop (macOS):** Minimal 2-pane layout — collapsible 272px left rail (46px header with quiet icon actions for Search, New Note, New List, Collapse; 36px typographic `All · Lists · Trash` filter bar with floating `#` tag popover; clean 2-line tonal note rows; quiet Sync & Theme footer) + centered distraction-free editor canvas (max width 720px). `Cmd+K` command palette.
-- **Mobile (Android, `< 720px`):** Single-pane List ↔ Editor navigation with clean top bar (`• Blood Notes` + Search toggle), typographic `All · Lists · Trash` + `#` tag popover, hairline-divided 2-line rows, thumb-reachable bottom bar (Sync, Theme, New List, New Note), large 44–48dp checkboxes, and sticky quick-add bar docked above the keyboard in List mode.
+
+- **Body text** uses Geist Sans at 16pt on 26pt lines on desktop and 18pt on 28pt lines on phones. Code uses Geist Mono. A new note starts with an editable heading. Its “Untitled” hint and caret match the size of the first word.
+- **Spacing** follows a 4pt grid. Controls use 4pt, 6pt or 8pt corners, and the inset desktop page uses 12pt corners.
+- **On desktop**, a collapsible 276pt sidebar sits beside a centered writing column up to 680pt wide. The empty page pairs New Note and New List with their shortcuts. Once the library contains notes, it also offers Search (⌘K).
+- **Below 720pt**, the library and editor occupy separate panes with 20pt side margins. A single menu switches views and filters by tag. Sync, theme and creation controls stay at the bottom. Touch targets are at least 44pt.
+- **Note rows** pair the title with the edit time on the first line. The second shows a body preview, a search match or checklist progress. A matching heading leaves the preview visible so notes with the same title remain distinguishable.
+- **Checklists** show tags below the title. The entry field aligns with the items and stays above the phone keyboard. Add appears when there is text to submit. Collapsing finished items hides their bulk actions. Checking the last item turns the section heading into “All done” with a small gold check.

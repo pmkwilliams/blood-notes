@@ -498,93 +498,88 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
 
 fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
     let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
-    let (heading, hint) = if !s.search_query().is_empty() {
-        ("No matches", "Try another word or clear your search.")
+    let searching = !s.search_query().is_empty();
+    // The default view needs no explanation. The others say why nothing is shown.
+    let (heading, hint) = if searching {
+        ("No matches", Some("Try another word or clear your search."))
     } else {
         match s.filter_mode {
-            FilterMode::Trash => ("Trash is empty", "Notes you move to Trash can be restored here."),
-            FilterMode::Lists => ("No lists yet", "Create a list and add your first item."),
-            FilterMode::All if s.all_count == 0 => ("Blood Notes", "Start with a note or a checklist."),
-            FilterMode::All => ("Blood Notes", "Select a note or create something new."),
+            FilterMode::Trash => ("Trash is empty", Some("Notes you move to Trash can be restored here.")),
+            FilterMode::Lists => ("No lists yet", Some("Create a list and add your first item.")),
+            FilterMode::All => ("Blood Notes", None),
         }
     };
-    let actions = row().pt(6.0).gap(8.0);
-    let primary = |key: &str, label: &str| {
-        el().key(key.to_string())
-            .label(label.to_string())
-            .h(if mobile { 44.0 } else { 34.0 })
-            .px(14.0)
-            .center()
+    let action = |key: &'static str, glyph: &'static rune::Icon, label: &'static str, shortcut: &str| {
+        row()
+            .key(key)
+            .label(label)
+            .w(208.0)
+            .h(if mobile { 48.0 } else { 40.0 })
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
             .radius(radius::MD)
             .continuous_corners()
-            .fill(t.primary_bg)
-            .hover_brightness(if t.dark { 0.90 } else { 1.15 })
-            .press_scale(0.97)
+            .hover_fill(t.surface)
+            .press_scale(0.98)
             .press_motion(ui::press_down(), ui::press_up())
             .focusable(true)
             .press_on_return()
             .cursor(Cursor::Pointer)
-            .child(text(label.to_string()).font(ty::SMALL_MEDIUM).color(t.primary_fg))
+            .child(rune::icon(glyph, 18.0).color(t.ink_muted))
+            .child(text(label).font(ty::UI_MEDIUM).color(t.ink).grow(1.0))
+            .children((!mobile && !shortcut.is_empty()).then(|| ui::keycap(shortcut, t.surface, t)))
     };
-    let actions = if !s.search_query().is_empty() {
-        actions.child(primary("empty-clear-search", "Clear search")
-            .on_press(|s: &mut AppState| s.clear_search()))
-    } else if s.filter_mode == FilterMode::Trash {
-        actions.child(primary("empty-go-all", "Go to All Notes")
-            .on_press(|s: &mut AppState| s.go_to_filter(FilterMode::All)))
-    } else if s.filter_mode == FilterMode::Lists {
-        actions.child(primary("empty-new-list", "New List")
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("list", Some(tx))))
-    } else {
-        actions.child(primary("empty-new-note", "New Note")
-            .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("note", Some(tx))))
-            .child(
-                el().key("empty-new-list")
-                    .label("New List")
-                    .h(if mobile { 44.0 } else { 34.0 })
-                    .px(14.0)
-                    .center()
-                    .radius(radius::MD)
-                    .continuous_corners()
-                    .fill(t.surface)
-                    .border(1.0, t.border)
-                    .hover_fill(t.surface_hover)
-                    .press_scale(0.97)
-                    .press_motion(ui::press_down(), ui::press_up())
-                    .cursor(Cursor::Pointer)
-                    .focusable(true)
-                    .press_on_return()
-                    .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("list", Some(tx)))
-                    .child(text("New List").font(ty::SMALL_MEDIUM).color(t.ink)),
-            )
+    let new_note = || {
+        action("empty-new-note", &icons::NOTE_PLUS, "New Note", "⌘N")
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("note", Some(tx)))
     };
-    let center_box = col()
+    let new_list = || {
+        action("empty-new-list", &icons::LIST_PLUS, "New List", "⌘⇧L")
+            .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("list", Some(tx)))
+    };
+    let mut center_box = col()
         .w_full()
         .h_full()
         .center()
         .px(14.0)
-        .gap(12.0)
         .child(
             row()
-                .gap(7.0)
+                .w(208.0)
+                .px(10.0)
+                .gap(8.0)
+                .pb(if hint.is_some() { 4.0 } else { 12.0 })
                 .center_y()
-                .child(ui::brand_mark(12.0, t))
-                .child(text(heading).font(ty::H3).color(t.ink)),
+                .child(ui::brand_mark(20.0, t))
+                .child(text(heading).font(ty::H2).color(t.ink)),
         )
-        .child(text(hint).font(ty::SMALL).color(t.ink_muted).max_w_full().wrap())
-        .child(actions)
-        .children((!mobile).then(|| {
-            row()
-                .pt(8.0)
-                .gap(6.0)
-                .center_y()
-                .child(ui::keycap("⌘K", t.surface, t))
-                .child(
-                    text("to search or jump anywhere")
-                        .font(ty::MONO_XS)
-                        .color(t.ink_subtle),
-                )
+        .children(hint.map(|hint| {
+            el().w(208.0)
+                .px(10.0)
+                .pb(12.0)
+                .child(text(hint).font(ty::SMALL).color(t.ink_muted).max_w_full().wrap())
         }));
+    center_box = if searching {
+        center_box.child(
+            action("empty-clear-search", &icons::CLOSE, "Clear search", "")
+                .on_press(|s: &mut AppState| s.clear_search()),
+        )
+    } else {
+        match s.filter_mode {
+            FilterMode::Trash => center_box.child(
+                action("empty-go-all", &icons::CHEVRON_LEFT, "Go to All Notes", "⌘1")
+                    .on_press(|s: &mut AppState| s.go_to_filter(FilterMode::All)),
+            ),
+            FilterMode::Lists => center_box.child(new_list()),
+            FilterMode::All => center_box
+                .child(new_note())
+                .child(new_list())
+                .children((!mobile && s.all_count > 0).then(|| {
+                    action("empty-search", &icons::SEARCH, "Search", "⌘K")
+                        .on_press(|s: &mut AppState, tx: &mut Tx| s.open_palette(Some(tx)))
+                })),
+        }
+    };
 
     let mut pane = el().w_full().h_full().fill(t.canvas).child(center_box);
     if !mobile || titlebar_inset > 0.0 {

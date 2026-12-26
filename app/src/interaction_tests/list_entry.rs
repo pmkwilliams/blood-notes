@@ -115,8 +115,9 @@ fn checklist_controls_fit_narrow_screens() {
         let toggle = element(&rt, "btn-toggle-completed").rect;
         let uncheck = element(&rt, "btn-uncheck-all").rect;
         let clear = element(&rt, "btn-clear-completed").rect;
-        let add = element(&rt, "btn-quick-add").rect;
-        for [x, _, w, h] in [toggle, uncheck, clear, add] {
+        // Add appears once there is something to add.
+        assert!(rt.find("btn-quick-add").is_none());
+        for [x, _, w, h] in [toggle, uncheck, clear] {
             assert!(
                 x >= 0.0 && x + w <= width && w >= 44.0 && h >= 44.0,
                 "at {width}: {x} {w} {h}"
@@ -131,7 +132,7 @@ fn checklist_controls_fit_narrow_screens() {
             .find(|e| {
                 e.text
                     .as_deref()
-                    .is_some_and(|s| s.starts_with("Completed ("))
+                    .is_some_and(|s| s.starts_with("Done ("))
             })
             .unwrap();
         assert!(
@@ -139,9 +140,8 @@ fn checklist_controls_fit_narrow_screens() {
             "at {width}: {:?} in {toggle:?}",
             caption.rect
         );
-        let todos = blocks(&rt).iter().filter(|b| b.block_type == "todo");
-        let done = todos.clone().filter(|b| b.checked).count();
-        assert!(on_screen(&rt, &format!("{done} of {} done", todos.count())));
+        let done = blocks(&rt).iter().filter(|b| b.block_type == "todo" && b.checked).count();
+        assert_eq!(caption.text.as_deref(), Some(format!("Done ({done})").as_str()));
         for block in blocks(&rt).iter().filter(|b| b.block_type == "todo") {
             let check = element(&rt, &format!("todo-check-{}", block.id));
             assert!(check.label.unwrap().contains(&block.content));
@@ -150,14 +150,12 @@ fn checklist_controls_fit_narrow_screens() {
 }
 
 #[test]
-fn empty_list_and_empty_add_both_focus_quick_add() {
+fn the_empty_list_message_focuses_quick_add() {
     for size in [(320.0, 700.0), DESKTOP] {
         let mut rt = runtime(state_with(&[], "list"), size);
         assert!(on_screen(&rt, "No items yet"));
+        assert!(rt.find("btn-quick-add").is_none());
         click(&mut rt, "list-empty");
-        assert_eq!(focused(&rt), "quick-add-input");
-        click(&mut rt, "note-title-input");
-        click(&mut rt, "btn-quick-add");
         assert_eq!(focused(&rt), "quick-add-input");
         assert!(blocks(&rt).is_empty());
         commit(&mut rt, "Tea\n  - [x] Coffee\n");
