@@ -264,12 +264,19 @@ priv fn put_block(mut s: Store, b: Block) needs { std.sys.Fs } fails { StoreErro
 /// Log a local edit. An unsent op for the same entity is replaced: each op is a full snapshot, so
 /// only the newest matters, and typing offline for an hour queues one op per block.
 priv fn log_edit(mut s: Store, entity_type: str, entity_id: str, hlc: str, payload_json: str) needs { StoreHost } fails { StoreError } {
+    if s.role != .Server {
+        run(mut s, "DELETE FROM sync_ops WHERE entity_type = ? AND entity_id = ? AND seq = 0", [text(entity_type), text(entity_id)])?
+    }
+    log_op(mut s, entity_type, entity_id, hlc, payload_json)?
+}
+
+/// Log an op for an entity that has no unsent one. Looking for one to replace costs more with
+/// every op already queued, which adds up when the whole library is queued at once.
+priv fn log_op(mut s: Store, entity_type: str, entity_id: str, hlc: str, payload_json: str) needs { StoreHost } fails { StoreError } {
     let seq: i64 = 0
     if s.role == .Server {
         s.last_seq += 1
         seq = s.last_seq
-    } else {
-        run(mut s, "DELETE FROM sync_ops WHERE entity_type = ? AND entity_id = ? AND seq = 0", [text(entity_type), text(entity_id)])?
     }
     let who = if s.actor.is_empty() { s.device_id.clone() } else { s.actor.clone() }
     let op_id = new_id(s.now)?

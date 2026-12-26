@@ -43,10 +43,10 @@ priv fn queue_everything(mut s: Store) needs { StoreHost } fails { StoreError } 
     let ids = query(mut s, "SELECT id FROM notes", [])?
     for i in 0..ids.len() {
         let .Some(n) = find_note(mut s, text_at(ids, i, 0))? else { continue }
-        log_edit(mut s, "note", n.id, n.hlc, std.json.encode(n))?
+        log_op(mut s, "note", n.id, n.hlc, std.json.encode(n))?
     }
     let blocks = blocks_from(query(mut s, "SELECT $BLOCK_COLS FROM blocks", [])?)
-    for b in blocks { log_edit(mut s, "block", b.id, b.hlc, std.json.encode(b))? }
+    for b in blocks { log_op(mut s, "block", b.id, b.hlc, std.json.encode(b))? }
 }
 
 priv fn op_at(rows: bsqlite.RowSet, i: u64) -> SyncOp {
