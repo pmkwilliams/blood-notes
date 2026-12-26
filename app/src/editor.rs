@@ -1,14 +1,14 @@
 //! Single-document rich Note editor (`kind == "note"`), plus the toolbar, title and menus
 //! shared with dedicated List mode (`kind == "list"`).
 
-use crate::bridge::{BlockItem, NoteDetail, format_relative_time};
+use crate::bridge::{BlockItem, NoteDetail};
 use crate::state::{AppState, block_input_key, resting_text_len};
 use crate::theme::{
     EDITOR_MAX_WIDTH, MOBILE_GUTTER, Palette, TOUCH_TARGET, radius, space, ty,
 };
 use crate::icons;
 use crate::ui::{
-    danger_button, ghost_button, icon_button, ink_button, list_progress,
+    danger_button, ghost_button, icon_button, ink_button,
     popover_surface, press_down, press_up, selection_tick, unbounded,
 };
 use rune::{
@@ -25,6 +25,23 @@ pub fn editor_view(
     titlebar_inset: f32,
 ) -> El {
     let base_style = ty::body(mobile);
+    // With no text to style, Rune draws the caret and hint in the base font.
+    // Match the native H1 until the first typed or composing character takes over.
+    let empty_title = s.doc_edit.text.is_empty()
+        && s.doc_edit.preedit().is_none()
+        && s.doc_edit.blocks().first() == Some(&Block::Heading(1));
+    let (field_style, hint, hint_color) = if empty_title {
+        let size = Block::Heading(1).heading_size(base_style.size).unwrap_or(base_style.size);
+        let style = TextStyle {
+            size,
+            weight: base_style.weight + 250.0,
+            line_height: base_style.line_px() * size / base_style.size,
+            ..base_style
+        };
+        (style, "Untitled", t.ink_subtle.alpha(0.78))
+    } else {
+        (base_style, "Type / for menu…", t.ink_subtle)
+    };
     let rich_style = RichStyle {
         code_fg: Some(t.accent_warm_ink),
         code_bg: t.surface_hover,
@@ -34,7 +51,7 @@ pub fn editor_view(
         marker: Some(t.stone),
     };
     let code_style = CodeBlockStyle::new().padding(14.0, 12.0).spacing(8.0);
-    let mut doc_field = text_input(&s.doc_edit, base_style)
+    let mut doc_field = text_input(&s.doc_edit, field_style)
         .key("note-doc-input")
         .label("Note document")
         .w_full()
@@ -44,7 +61,7 @@ pub fn editor_view(
         .caret(t.accent_red, t.selection_bg)
         .rich_style(rich_style)
         .code_block_style(code_style)
-        .placeholder("Type / for menu...", t.ink_subtle)
+        .placeholder(hint, hint_color)
         .read_only(note.trashed);
 
     if !note.trashed {
@@ -335,13 +352,21 @@ pub fn page(
             .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.focus_canvas_tail(tx));
     }
     content = content.child(tail);
+    let fade = ScrollFade::strength(48.0).blur(7.0);
+    // Keep the blur behind the floating controls. Above an opaque dock a shorter
+    // fade leaves the last full line legible, even with the keyboard open.
+    let docked = mobile && !note.trashed && (note.kind == "list" || s.doc_focused);
     stack = stack.child(
         content
             .scroll(ScrollSpec {
                 stick_bottom: false,
             })
             .scroll_margin(space::S3)
-            .scroll_fade(ScrollFade::strength(48.0).blur(7.0))
+            .scroll_fade(if docked {
+                fade.with_end(ScrollFade::strength(12.0))
+            } else {
+                fade
+            })
             .grow(1.0)
             .min_h(0.0),
     );
@@ -748,8 +773,8 @@ fn conceal_shown_tags(input: El, text: &str, tags: &[String]) -> El {
     }
 }
 
-/// Quiet borderless `#tags` strip shown below a Note's prose when it has tags.
-fn note_tags_strip(note: &NoteDetail, t: Palette, mobile: bool) -> El {
+/// Tag shortcuts below the prose of a note or the title of a list.
+pub fn note_tags_strip(note: &NoteDetail, t: Palette, mobile: bool) -> El {
     let mut r = row()
         .key("note-meta")
         .w_full()
@@ -791,92 +816,6 @@ fn note_tags_strip(note: &NoteDetail, t: Palette, mobile: bool) -> El {
         r = r.child(btn);
     }
     r
-}
-
-/// Quiet borderless `#tags` at rest (subtle pill on hover), then when the note last changed
-/// (plus quiet list completion count in List mode).
-pub fn meta_tags_row(note: &NoteDetail, now_ms: i64, t: Palette, mobile: bool) -> El {
-    let mut r = row()
-        .key("note-meta")
-        .w_full()
-        .gap(if mobile { space::S1 } else { 6.0 })
-        .center_y()
-        .flex_wrap();
-    if mobile && !note.tags.is_empty() {
-        r = r.my(-7.0);
-    }
-    for (idx, tag) in note.tags.iter().enumerate() {
-        let name = tag.clone();
-        let pill = el()
-            .h(if mobile { 26.0 } else { 22.0 })
-            .px(6.0)
-            .center()
-            .radius(radius::PILL)
-            .group_fill(t.surface)
-            .child(
-                text(format!("#{tag}"))
-                    .font(ty::meta(mobile))
-                    .color(t.accent_warm_ink)
-                    .group_color(t.ink),
-            );
-        let mut btn = if idx == 0 {
-            row()
-                .key(format!("editor-tag-{tag}"))
-                .h(if mobile { TOUCH_TARGET } else { 22.0 })
-                .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
-                .ml(-6.0)
-                .center_y()
-        } else {
-            el().key(format!("editor-tag-{tag}"))
-                .h(if mobile { TOUCH_TARGET } else { 22.0 })
-                .min_w(if mobile { TOUCH_TARGET } else { 0.0 })
-                .center()
-        };
-        btn = btn
-            .hover_group()
-            .cursor(Cursor::Pointer)
-            .on_press(move |s: &mut AppState| s.filter_by_note_tag(&name))
-            .child(pill);
-        r = r.child(btn);
-    }
-    let ago = match format_relative_time(note.updated_at, now_ms).as_str() {
-        "now" => "just now".to_string(),
-        "Yesterday" => "yesterday".to_string(),
-        elapsed => format!("{elapsed} ago"),
-    };
-    let updated = format!("Updated {ago}");
-    let mut updated_el = text(updated)
-        .font(ty::SMALL)
-        .font_features([(*b"tnum", 1)])
-        .color(t.ink_subtle);
-    if !note.tags.is_empty() {
-        updated_el = updated_el.pl(space::S1);
-    }
-    if note.kind == "list" {
-        let total = note.blocks.iter().filter(|b| b.block_type == "todo").count();
-        if total > 0 {
-            let done = note
-                .blocks
-                .iter()
-                .filter(|b| b.block_type == "todo" && b.checked)
-                .count();
-            // Keep the completion count and miniature track indivisible so the track never
-            // orphans onto a new line on narrow mobile viewports (e.g. 360pt).
-            let status = row()
-                .gap(8.0)
-                .center_y()
-                .shrink_by(0.0)
-                .child(
-                    text(format!("· {done} of {total} done"))
-                        .font(ty::SMALL)
-                        .font_features([(*b"tnum", 1)])
-                        .color(t.ink_subtle),
-                )
-                .child(list_progress(done as i64, total as i64, t));
-            return r.child(updated_el).child(status);
-        }
-    }
-    r.child(updated_el)
 }
 
 /// A block's text field, shared by both views. `on_key` runs before the field sees a key.

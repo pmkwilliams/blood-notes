@@ -6,7 +6,7 @@
 
 use crate::bridge::{BlockItem, NoteDetail};
 use crate::editor::{
-    block_input, caret_leaves_field, checkbox_visual, divider_row, meta_tags_row,
+    block_input, caret_leaves_field, checkbox_visual, divider_row, note_tags_strip,
     note_title_input, page, page_column,
 };
 use crate::icons;
@@ -14,7 +14,7 @@ use crate::state::{AppState, MAX_INDENT, resting_text_len};
 use crate::theme::{MOBILE_GUTTER, Palette, TOUCH_TARGET, radius, space, ty};
 use crate::ui::{ghost_button, icon_button, press_down, press_up, unbounded};
 use rune::{
-    Anim, Color, Curve, Cursor, Easing, El, Key, KeyEvent, Spring, Transition, col, el, icon, row,
+    Anim, Curve, Cursor, Easing, El, Key, KeyEvent, Spring, Transition, col, el, icon, row,
     text, text_input,
 };
 
@@ -25,6 +25,17 @@ struct Metrics {
     checkbox: f32,
     text_pad: f32,
     control: f32,
+}
+
+impl Metrics {
+    /// Space on each side of the visible box inside its square touch target.
+    fn checkbox_inset(self) -> f32 {
+        (self.row - self.checkbox) / 2.0
+    }
+
+    fn text_offset(self) -> f32 {
+        self.checkbox + self.checkbox_inset()
+    }
 }
 
 fn metrics(mobile: bool) -> Metrics {
@@ -52,18 +63,23 @@ pub fn todo_list_view(
         .iter()
         .filter(|b| b.block_type == "todo" && b.checked)
         .collect();
-    let total = note.blocks.iter().filter(|b| b.block_type == "todo").count();
 
     let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
-    let mut inner = page_column(mobile, focus_mode)
-        .child(note_title_input(s, note, t, mobile))
-        .child(meta_tags_row(note, s.clock_ms(), t, mobile));
+    let mut inner = page_column(mobile, focus_mode).child(note_title_input(s, note, t, mobile));
+    if !note.tags.is_empty() {
+        let tags = note_tags_strip(note, t, mobile);
+        // Keep the 44pt touch targets while trimming the white space around them.
+        inner = inner.child(if mobile { tags.my(-7.0) } else { tags });
+    }
     if !mobile && !note.trashed {
         inner = inner.child(el().w_full().pt(6.0).child(quick_add_bar(s, t, false)));
     }
-    inner = inner.child(open_items(s, note, &open, total, t, mobile));
+    let all_done = open.is_empty() && !completed.is_empty();
+    if !all_done {
+        inner = inner.child(open_items(s, note, &open, t, mobile));
+    }
     if !completed.is_empty() {
-        inner = inner.child(completed_section(s, note, &completed, t, mobile));
+        inner = inner.child(completed_section(s, note, &completed, all_done, t, mobile));
     }
 
     let pane = page(
@@ -84,22 +100,28 @@ pub fn todo_list_view(
 }
 
 fn quick_add_bar(s: &AppState, t: Palette, mobile: bool) -> El {
-    let h = if mobile { 46.0 } else { 40.0 };
+    let m = metrics(mobile);
+    let h = if mobile { 48.0 } else { 40.0 };
+    let has_draft = !s.quick_add_edit.text.trim().is_empty()
+        || s.quick_add_edit.preedit().is_some_and(|(text, _)| !text.trim().is_empty());
 
     let input = text_input(&s.quick_add_edit, ty::body(mobile))
         .key("quick-add-input")
         .label("Add item")
         .align_y(rune::Align::Center)
-        .placeholder("Add item...", t.ink_subtle)
+        .placeholder("Add an item…", t.ink_subtle)
         .color(t.ink)
         .caret(t.accent_red, t.selection_bg)
         .grow(1.0)
         .min_w(0.0)
         .h(h)
-        .px(14.0)
+        // Match the checkbox and text columns without moving the caret when Add appears.
+        .pl(m.text_offset())
+        .pr(8.0)
         .on_edit(|s: &mut AppState| &mut s.quick_add_edit)
         .on_input_change(|s: &mut AppState, tx| s.on_quick_add_changed(tx))
         .on_input_key(move |s: &mut AppState, ev: &KeyEvent, tx| match ev.key {
+            _ if s.quick_add_edit.preedit().is_some() => false,
             Key::Enter => {
                 s.add_quick_todo(tx);
                 true
@@ -114,53 +136,6 @@ fn quick_add_bar(s: &AppState, t: Palette, mobile: bool) -> El {
             _ => false,
         });
 
-    let has_text = !s.quick_add_edit.text.trim().is_empty();
-    let add = el()
-        .key("btn-quick-add")
-        .h(h)
-        .min_w(TOUCH_TARGET)
-        .pr(5.0)
-        .center()
-        .shrink_by(0.0)
-        .hover_group()
-        .press_group()
-        .cursor(Cursor::Pointer)
-        // Adding keeps the caret (and the mobile keyboard) where it is.
-        .preserve_focus_on_press(true)
-        .on_press(|s: &mut AppState, tx: &mut rune::Tx| s.add_quick_todo(tx))
-        .child(
-            el().h(if mobile { 36.0 } else { 30.0 })
-                .px(14.0)
-                .center()
-                .radius(radius::MD)
-                .continuous_corners()
-                .group_press_scale(0.97)
-                .press_motion(press_down(), press_up())
-                .fill(if has_text {
-                    t.primary_bg
-                } else {
-                    Color::TRANSPARENT
-                })
-                .group_fill(if has_text {
-                    t.primary_bg
-                } else {
-                    t.surface_hover
-                })
-                .child(
-                    text("Add")
-                        .font(if mobile {
-                            ty::UI_MEDIUM
-                        } else {
-                            ty::SMALL_MEDIUM
-                        })
-                        .color(if has_text {
-                            t.primary_fg
-                        } else {
-                            t.ink_subtle
-                        }),
-                ),
-        );
-
     row()
         .key("quick-add-bar")
         .w_full()
@@ -168,11 +143,46 @@ fn quick_add_bar(s: &AppState, t: Palette, mobile: bool) -> El {
         .center_y()
         .radius(radius::LG)
         .continuous_corners()
-        .fill(t.surface)
-        .border(1.0, t.border)
-        .focus_within_ring(1.0, -1.0, t.ink_subtle)
+        .focus_visible_within_ring(1.0, 2.0, t.ink_subtle)
         .child(input)
-        .child(add)
+        .child(
+            icon(&icons::PLUS, m.checkbox)
+                .color(t.ink_muted)
+                .absolute(0.0, (h - m.checkbox) / 2.0),
+        )
+        .children(has_draft.then(|| {
+            el().key("btn-quick-add")
+                .label("Add item")
+                .h(h)
+                .min_w(TOUCH_TARGET)
+                .pr(5.0)
+                .center()
+                .shrink_by(0.0)
+                .cursor(Cursor::Pointer)
+                .press_group()
+                .preserve_focus_on_press(true)
+                // Rune commits marked text before a pointer press. Never save a partial draft.
+                .on_press(|s: &mut AppState, tx: &mut rune::Tx| {
+                    if s.quick_add_edit.preedit().is_none() {
+                        s.add_quick_todo(tx);
+                    }
+                })
+                .child(
+                    el().h(if mobile { 36.0 } else { 30.0 })
+                        .px(14.0)
+                        .center()
+                        .radius(radius::MD)
+                        .continuous_corners()
+                        .group_press_scale(0.97)
+                        .press_motion(press_down(), press_up())
+                        .fill(t.primary_bg)
+                        .child(
+                            text("Add")
+                                .font(if mobile { ty::UI_MEDIUM } else { ty::SMALL_MEDIUM })
+                                .color(t.primary_fg),
+                        ),
+                )
+        }))
 }
 
 /// Quick-add pinned under the list, above the safe area or keyboard (the root pads for both).
@@ -205,42 +215,15 @@ fn open_items(
     s: &AppState,
     note: &NoteDetail,
     items: &[&BlockItem],
-    total: usize,
     t: Palette,
     mobile: bool,
 ) -> El {
     let mut list = col().key("todo-active-list").w_full();
     if items.is_empty() {
-        if total == 0 {
-            return list.child(
-                el().w_full()
-                    .py(20.0)
-                    .child(text("No items yet").font(ty::SMALL).color(t.ink_subtle)),
-            );
-        }
-        let m = metrics(mobile);
         return list.child(
-            row()
-                .key("list-all-done")
-                .w_full()
+            el().w_full()
                 .py(20.0)
-                .gap((m.row - m.checkbox) / 2.0)
-                .center_y()
-                .child(
-                    el().w(m.checkbox)
-                        .shrink_by(0.0)
-                        .center()
-                        .child(
-                            icon(&icons::CHECK, 16.0)
-                                .color(t.ink_muted)
-                                .transition(Transition::scale(0.85).combined(Transition::opacity()))
-                                .transition_motion(
-                                    Curve::tween(0.16, Easing::EASE_OUT),
-                                    Anim::INSTANT,
-                                ),
-                        ),
-                )
-                .child(text("All done").font(ty::UI_MEDIUM).color(t.ink)),
+                .child(text("No items yet").font(ty::SMALL).color(t.ink_subtle)),
         );
     }
     for (idx, blk) in items.iter().enumerate() {
@@ -294,10 +277,14 @@ fn checkbox(blk: &BlockItem, editable: bool, t: Palette, mobile: bool) -> El {
     let mut hit = el()
         .key(format!("todo-check-{}", blk.id))
         .role("checkbox")
-        .label("Done")
+        .label(if blk.content.trim().is_empty() {
+            "List item"
+        } else {
+            &blk.content
+        })
         .checked(blk.checked)
         .size(m.row, m.row)
-        .ml(-(m.row - m.checkbox) / 2.0)
+        .ml(-m.checkbox_inset())
         .center()
         .shrink_by(0.0)
         .child(checkbox_visual(blk.checked, m.checkbox, t));
@@ -318,11 +305,10 @@ fn checkbox(blk: &BlockItem, editable: bool, t: Palette, mobile: bool) -> El {
 
 fn list_row(key: String, blk: &BlockItem, mobile: bool) -> El {
     let m = metrics(mobile);
-    let indent_step = (m.row + m.checkbox) / 2.0;
     row()
         .key(key)
         .w_full()
-        .pl((blk.indent.clamp(0, MAX_INDENT) as f32) * indent_step)
+        .pl(blk.indent.clamp(0, MAX_INDENT) as f32 * m.text_offset())
         .items_start()
         .hover_group()
 }
@@ -520,17 +506,44 @@ fn completed_section(
     s: &AppState,
     note: &NoteDetail,
     items: &[&BlockItem],
+    all_done: bool,
     t: Palette,
     mobile: bool,
 ) -> El {
     let count = items.len();
     let m = metrics(mobile);
+    let label = match (all_done, mobile) {
+        (true, _) => "All done",
+        (false, true) => "Done",
+        (false, false) => "Completed",
+    };
+    let summary = format!("{label} ({count})");
+    let title = if all_done {
+        row()
+            .key("list-all-done")
+            .center_y()
+            .child(text(label).font(ty::SMALL_MEDIUM).color(t.ink))
+            .child(
+                icon(&icons::CHECK, 14.0)
+                    .color(t.accent_warm_ink)
+                    .transition(Transition::scale(0.85).combined(Transition::opacity()))
+                    .transition_motion(Curve::tween(0.16, Easing::EASE_OUT), Anim::INSTANT),
+            )
+    } else {
+        text(summary.clone())
+            .font(ty::SMALL_MEDIUM)
+            .font_features([(*b"tnum", 1)])
+            .color(t.ink_muted)
+            .group_color(t.ink)
+    };
     let toggle = row()
         .key("btn-toggle-completed")
+        .label(summary)
+        .expanded(s.completed_expanded)
         .h(if mobile { TOUCH_TARGET } else { 28.0 })
         .grow(1.0)
         // Puts the label on the same column as the item text below it.
-        .gap((m.row - m.checkbox) / 2.0)
+        .gap(m.checkbox_inset())
         .center_y()
         .hover_group()
         .cursor(Cursor::Pointer)
@@ -553,20 +566,14 @@ fn completed_section(
                         .group_color(t.ink),
                 ),
         )
-        .child(
-            text(format!("Completed ({count})"))
-                .font(ty::SMALL_MEDIUM)
-                .font_features([(*b"tnum", 1)])
-                .color(t.ink_muted)
-                .group_color(t.ink),
-        );
+        .child(title);
 
     let mut header = row()
         .w_full()
         .gap(if mobile { 12.0 } else { 0.0 })
         .center_y()
         .child(toggle);
-    if !note.trashed {
+    if s.completed_expanded && !note.trashed {
         header = header
             .child(ghost_button(
                 "btn-uncheck-all",

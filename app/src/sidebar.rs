@@ -1,4 +1,4 @@
-//! Left rail (desktop 272px) & full-screen note list (mobile < 720px).
+//! Left rail (desktop 276px) & full-screen note list (mobile < 720px).
 //!
 //! Two quiet rows of chrome, then notes. Text starts on one gutter and icon glyphs, timestamps
 //! and counts end on another, so the rail holds together without boxes.
@@ -599,19 +599,9 @@ fn note_list_scroll(s: &AppState, t: Palette, mobile: bool) -> El {
         list = rows(list.child(section_label("Pinned", t, mobile)), &pinned);
     }
     if !regular.is_empty() {
-        if !in_trash {
-            let mut label = section_label(
-                match s.filter_mode {
-                    FilterMode::Lists => "Lists",
-                    _ => "Recent",
-                },
-                t,
-                mobile,
-            );
-            if !pinned.is_empty() {
-                label = label.pt(16.0);
-            }
-            list = list.child(label);
+        // The second label marks the end of the pinned group. A lone section needs none.
+        if !pinned.is_empty() {
+            list = list.child(section_label("Recent", t, mobile).pt(16.0));
         }
         list = rows(list, &regular);
     }
@@ -643,8 +633,8 @@ fn empty_state(s: &AppState, t: Palette, mobile: bool) -> El {
             FilterMode::Trash => ("Trash is empty".to_string(), "Deleted notes land here first"),
             FilterMode::Lists if mobile => ("No lists yet".to_string(), "Tap the checklist below to start one"),
             FilterMode::Lists => ("No lists yet".to_string(), "Press ⌘⇧L to start one"),
-            FilterMode::All if mobile => ("No notes yet".to_string(), "Tap the pen below to start writing"),
-            FilterMode::All => ("No notes yet".to_string(), "Press ⌘N to start writing"),
+            FilterMode::All if mobile => ("No notes yet".to_string(), "Tap + to write a note"),
+            FilterMode::All => ("No notes yet".to_string(), ""),
         }
     };
     col()
@@ -655,7 +645,7 @@ fn empty_state(s: &AppState, t: Palette, mobile: bool) -> El {
         .items_center()
         .gap(4.0)
         .child(text(title).font(ty::SMALL_MEDIUM).color(t.ink_muted))
-        .child(text(hint).font(ty::SMALL).color(t.ink_subtle))
+        .children((!hint.is_empty()).then(|| text(hint).font(ty::SMALL).color(t.ink_subtle)))
 }
 
 /// How much is in Trash, with `Empty Trash`, which turns into an inline confirmation in place.
@@ -733,8 +723,7 @@ pub fn resting_title(note: &NoteSummary) -> String {
 }
 
 /// Two lines: title and age, then a preview, a list's progress, or the text a search matched.
-/// Selection is a tone, not a
-/// box; mobile rows are flat and divided by hairlines instead.
+/// The full second line stays available for distinguishing notes with similar names.
 fn note_row(
     note: &NoteSummary,
     hit: Option<&SearchHit>,
@@ -748,22 +737,18 @@ fn note_row(
     let title = resting_title(note);
     let age = format_relative_time(note.updated_at, now_ms);
 
-    // Checklist completion text with miniature progress bar, or the first line of body text.
-    let snippet = hit.map(|h| h.snippet.as_str()).filter(|s| !s.is_empty());
+    // Both the core and the editor omit the heading from the preview. Only a
+    // search snippet can repeat it. Keep body words that start with the title.
+    let snippet = hit
+        .map(|h| h.snippet.trim())
+        .filter(|s| !s.is_empty() && *s != title && *s != note.title.trim());
     let show_list_progress = snippet.is_none() && note.kind == "list" && note.todo_total > 0;
     let preview_text = if let Some(snippet) = snippet {
         snippet.to_string()
     } else if show_list_progress {
         format!("{} of {} done", note.todo_done, note.todo_total)
     } else {
-        let mut preview = &note.preview[..resting_text_len(&note.preview, &note.tags)];
-        if note.kind == "note"
-            && !title.is_empty()
-            && title != "Untitled"
-            && let Some(rest) = preview.strip_prefix(&title)
-        {
-            preview = rest.trim();
-        }
+        let preview = &note.preview[..resting_text_len(&note.preview, &note.tags)];
         match (preview.is_empty(), note.kind == "list") {
             (false, _) => preview.to_string(),
             (true, true) => "Empty list".to_string(),
@@ -773,7 +758,7 @@ fn note_row(
     let second = if show_list_progress {
         row()
             .w_full()
-            .h(if mobile { 22.0 } else { 18.0 })
+            .min_h(if mobile { 22.0 } else { 18.0 })
             .gap(8.0)
             .center_y()
             .child(
@@ -787,7 +772,7 @@ fn note_row(
     } else {
         row()
             .w_full()
-            .h(if mobile { 22.0 } else { 18.0 })
+            .min_h(if mobile { 22.0 } else { 18.0 })
             .center_y()
             .child(
                 text(preview_text)
@@ -804,39 +789,13 @@ fn note_row(
         .w_full()
         .cursor(Cursor::Pointer)
         .on_press(move |s: &mut AppState, tx: &mut rune::Tx| s.open_listed_note(&id, tx));
-    if mobile {
-        // Mobile uses UpNote-style 3-line generous rows so titles never fight timestamps.
-        let mut lines = col()
-            .w_full()
-            .py(15.0)
-            .gap(5.0)
-            .child(
-                text(title)
-                    .font(ty::row_title(true))
-                    .color(t.ink)
-                    .truncate()
-                    .w_full(),
-            )
-            .child(second)
-            .child(
-                text(age)
-                    .font(ty::meta(true))
-                    .font_features([(*b"tnum", 1)])
-                    .color(t.ink_subtle),
-            );
-        if !last {
-            lines = lines.border_sides([0.0, 0.0, 1.0, 0.0], t.border);
-        }
-        return card.px(gutter(true)).press_fill(t.surface).child(lines);
-    }
-
     let top = row()
         .w_full()
-        .gap(8.0)
+        .gap(if mobile { 12.0 } else { 8.0 })
         .center_y()
         .child(
             text(title)
-                .font(ty::row_title(false))
+                .font(ty::row_title(mobile))
                 .color(t.ink)
                 .truncate()
                 .grow(1.0)
@@ -844,18 +803,24 @@ fn note_row(
         )
         .child(
             text(age)
-                .font(ty::meta(false))
+                .font(ty::meta(mobile))
                 .font_features([(*b"tnum", 1)])
-                .color(if selected { t.ink_muted } else { t.ink_subtle })
+                .color(if selected && !mobile { t.ink_muted } else { t.ink_subtle })
                 .shrink_by(0.0),
         );
 
-    let lines = col()
+    let mut lines = col()
         .w_full()
-        .py(10.0)
-        .gap(3.0)
+        .py(if mobile { 12.0 } else { 10.0 })
+        .gap(if mobile { 4.0 } else { 3.0 })
         .child(top)
         .child(second);
+    if mobile {
+        if !last {
+            lines = lines.border_sides([0.0, 0.0, 1.0, 0.0], t.border);
+        }
+        return card.px(gutter(true)).press_fill(t.surface).child(lines);
+    }
     card.px(inset(false))
         .radius(radius::MD)
         .continuous_corners()

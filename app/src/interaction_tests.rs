@@ -1249,6 +1249,142 @@ fn every_mobile_control_is_at_least_44pt() {
 }
 
 #[test]
+fn matching_a_heading_keeps_the_body_preview_in_the_index() {
+    let mut state = AppState::new_empty_for_test();
+    for body in ["Booking confirmed", "June picks"] {
+        let blocks = vec![NewBlockInput::typed("h1", "Book"), NewBlockInput::paragraph(body)];
+        state.core.create_note("Book", "note", Some(blocks), false).unwrap();
+    }
+    state.refresh_lists();
+    state.return_to_list();
+    let mut rt = runtime(state, (390.0, 844.0));
+    assert!(on_screen(&rt, "Booking confirmed"));
+    click(&mut rt, "btn-mobile-search-toggle");
+    type_text(&mut rt, "book");
+    assert_eq!(rt.state.search_hits.len(), 2);
+    assert!(on_screen(&rt, "Booking confirmed") && on_screen(&rt, "June picks"));
+    let id = &rt.state.notes[0].id;
+    let height = element(&rt, &format!("note-item-{id}")).rect[3];
+    assert!((44.0..=80.0).contains(&height), "two readable lines, {height}pt");
+}
+
+#[test]
+fn empty_canvas_creates_a_focused_note_or_list() {
+    for (kind, focus) in [("note", "note-doc-input"), ("list", "note-title-input")] {
+        let mut rt = runtime(AppState::new_empty_for_test(), DESKTOP);
+        assert!(rt.find("empty-search").is_none());
+        click(&mut rt, &format!("empty-new-{kind}"));
+        assert_eq!(rt.state.active_note.as_ref().unwrap().kind, kind);
+        assert_eq!(focused(&rt), focus);
+    }
+}
+
+#[test]
+fn empty_canvas_can_search_an_existing_library() {
+    let mut state = AppState::new_empty_for_test();
+    state.core.create_note("Reading", "note", None, false).unwrap();
+    state.refresh_lists();
+    let mut rt = runtime(state, DESKTOP);
+    click(&mut rt, "empty-search");
+    assert!(rt.state.palette_open);
+    assert_eq!(focused(&rt), "palette-input");
+}
+
+#[test]
+fn first_heading_keeps_its_caret_height_through_composition() {
+    for size in [MOBILE, DESKTOP] {
+        let mut rt = runtime(AppState::new_empty_for_test(), size);
+        click(&mut rt, "btn-new-note");
+        finish_animations(&mut rt);
+        let height = |rt: &Rt| element(rt, "note-doc-input").caret.unwrap()[3];
+        let before = height(&rt);
+        rt.ime(rune::Ime::Preedit("é".into(), Some((2, 2)), vec![]));
+        settle(&mut rt);
+        assert!((before - height(&rt)).abs() < 1.0, "{before} vs {}", height(&rt));
+        rt.ime(rune::Ime::Commit("é".into()));
+        settle(&mut rt);
+        assert_eq!(rt.state.doc_edit.text, "é");
+        assert!((before - height(&rt)).abs() < 1.0);
+    }
+}
+
+#[test]
+fn quick_add_focuses_from_the_plus_and_waits_for_composition() {
+    let mut rt = demo("list-market", (390.0, 844.0));
+    let before = blocks(&rt).len();
+    assert!(rt.find("btn-quick-add").is_none());
+    let [x, y, _, h] = element(&rt, "quick-add-input").rect;
+    rt.pointer_down(x + 11.0, y + h / 2.0);
+    rt.pointer_up(x + 11.0, y + h / 2.0);
+    settle(&mut rt);
+    assert_eq!(focused(&rt), "quick-add-input");
+    type_text(&mut rt, "Caf");
+    rt.ime(rune::Ime::Preedit("é".into(), Some((2, 2)), vec![]));
+    settle(&mut rt);
+    press(&mut rt, Key::Enter);
+    assert_eq!(blocks(&rt).len(), before);
+    assert!(rt.state.quick_add_edit.preedit().is_some());
+    // A pointer press commits the marked text before invoking Add.
+    click(&mut rt, "btn-quick-add");
+    assert_eq!(contents(&rt).last().unwrap(), "Café");
+    assert_eq!(blocks(&rt).len(), before + 1);
+    rt.ime(rune::Ime::Preedit("茶".into(), Some((3, 3)), vec![]));
+    settle(&mut rt);
+    click(&mut rt, "btn-quick-add");
+    assert_eq!(contents(&rt).last().unwrap(), "茶");
+    assert_eq!(blocks(&rt).len(), before + 2);
+    assert_eq!(focused(&rt), "quick-add-input");
+    assert!(rt.find("btn-quick-add").is_none());
+}
+
+#[test]
+fn collapsing_completed_items_tucks_away_their_actions() {
+    let mut rt = demo("list-market", (320.0, 740.0));
+    let clear = element(&rt, "btn-clear-completed").rect;
+    // The label ends on the gutter. Only its 8pt touch padding extends past it.
+    assert!(clear[0] + clear[2] - 8.0 <= 320.5 - crate::theme::MOBILE_GUTTER, "{clear:?}");
+    assert!(small_targets(&rt).is_empty());
+    for expanded in [false, true] {
+        click(&mut rt, "btn-toggle-completed");
+        assert_eq!(element(&rt, "btn-toggle-completed").expanded, Some(expanded));
+        for key in ["btn-clear-completed", "btn-uncheck-all"] {
+            assert_eq!(rt.find(key).is_some(), expanded);
+        }
+    }
+}
+
+#[test]
+fn the_finished_list_has_one_header_on_a_narrow_phone() {
+    let (mut state, list, _) = long_done_list();
+    state.select_note(&list);
+    state.mobile_pane = MobilePane::Editor;
+    let mut rt = runtime(state, (320.0, 740.0));
+    let finished = element(&rt, "list-all-done");
+    let toggle = element(&rt, "btn-toggle-completed");
+    assert!(finished.path.starts_with(&toggle.path));
+    assert_eq!(toggle.label.as_deref(), Some("All done (60)"));
+    let clear = element(&rt, "btn-clear-completed").rect;
+    // The label ends on the gutter. Only its 8pt touch padding extends past it.
+    assert!(clear[0] + clear[2] - 8.0 <= 320.5 - crate::theme::MOBILE_GUTTER, "{clear:?}");
+    click(&mut rt, "btn-toggle-completed");
+    assert!(on_screen(&rt, "All done"));
+    assert!(rt.find("btn-clear-completed").is_none());
+}
+
+#[test]
+fn keyboard_leaves_room_for_the_last_open_market_item() {
+    let mut rt = real_app("list-market", (390.0, 844.0));
+    click(&mut rt, "quick-add-input");
+    rt.set_keyboard_inset(300.0);
+    finish_animations(&mut rt);
+    let last = blocks(&rt).iter().rfind(|b| !b.checked).unwrap();
+    let field = element(&rt, &block_input_key(&last.id)).rect;
+    let dock = element(&rt, "quick-add-dock").rect;
+    // Keep the entire line clear of the 12pt fade at the bottom of the page.
+    assert!(field[1] + field[3] <= dock[1] - 12.0, "{field:?} above {dock:?}");
+}
+
+#[test]
 fn mobile_quick_add_docks_above_the_keyboard_and_keeps_focus() {
     let mut rt = demo("list-market", MOBILE);
     click(&mut rt, "quick-add-input");

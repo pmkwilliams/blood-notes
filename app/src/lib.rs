@@ -463,68 +463,50 @@ fn save_error_bar(t: Palette, mobile: bool) -> El {
 
 fn empty_canvas_view(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El {
     let focus_mode = !mobile && s.sidebar_display_width() <= 0.5;
+    let action = |key: &'static str, glyph: &'static rune::Icon, label: &'static str, shortcut: &str| {
+        row()
+            .key(key)
+            .label(label)
+            .w(208.0)
+            .h(if mobile { 48.0 } else { 40.0 })
+            .px(10.0)
+            .gap(10.0)
+            .center_y()
+            .radius(radius::MD)
+            .continuous_corners()
+            .hover_fill(t.surface)
+            .press_scale(0.98)
+            .press_motion(ui::press_down(), ui::press_up())
+            .cursor(Cursor::Pointer)
+            .child(rune::icon(glyph, 18.0).color(t.ink_muted))
+            .child(text(label).font(ty::UI_MEDIUM).color(t.ink).grow(1.0))
+            .children((!mobile).then(|| ui::keycap(shortcut, t.surface, t)))
+    };
     let center_box = col()
         .w_full()
         .h_full()
         .center()
-        .gap(12.0)
         .child(
             row()
-                .gap(7.0)
-                .center_y()
-                .child(ui::brand_mark(12.0, t))
-                .child(text("Blood Notes").font(ty::H3).color(t.ink)),
-        )
-        .child(
-            text("Select a note or create something new")
-                .font(ty::SMALL)
-                .color(t.ink_muted),
-        )
-        .child(
-            row()
-                .pt(6.0)
+                .w(208.0)
+                .px(10.0)
                 .gap(8.0)
-                .child(
-                    el().h(if mobile { 44.0 } else { 34.0 })
-                        .px(14.0)
-                        .center()
-                        .radius(radius::MD)
-                        .continuous_corners()
-                        .fill(t.primary_bg)
-                        .hover_brightness(if t.dark { 0.90 } else { 1.15 })
-                        .press_scale(0.97)
-                        .press_motion(ui::press_down(), ui::press_up())
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("note", Some(tx)))
-                        .child(text("New Note").font(ty::SMALL_MEDIUM).color(t.primary_fg)),
-                )
-                .child(
-                    el().h(if mobile { 44.0 } else { 34.0 })
-                        .px(14.0)
-                        .center()
-                        .radius(radius::MD)
-                        .continuous_corners()
-                        .fill(t.surface)
-                        .border(1.0, t.border)
-                        .hover_fill(t.surface_hover)
-                        .press_scale(0.97)
-                        .press_motion(ui::press_down(), ui::press_up())
-                        .cursor(Cursor::Pointer)
-                        .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("list", Some(tx)))
-                        .child(text("New List").font(ty::SMALL_MEDIUM).color(t.ink)),
-                ),
-        )
-        .children((!mobile).then(|| {
-            row()
-                .pt(8.0)
-                .gap(6.0)
+                .pb(12.0)
                 .center_y()
-                .child(ui::keycap("⌘K", t.surface, t))
-                .child(
-                    text("to search or jump anywhere")
-                        .font(ty::MONO_XS)
-                        .color(t.ink_subtle),
-                )
+                .child(ui::brand_mark(20.0, t))
+                .child(text("Blood Notes").font(ty::H2).color(t.ink)),
+        )
+        .child(
+            action("empty-new-note", &icons::NOTE_PLUS, "New Note", "⌘N")
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("note", Some(tx))),
+        )
+        .child(
+            action("empty-new-list", &icons::LIST_PLUS, "New List", "⌘⇧L")
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.create_new_note("list", Some(tx))),
+        )
+        .children((!mobile && s.all_count > 0).then(|| {
+            action("empty-search", &icons::SEARCH, "Search", "⌘K")
+                .on_press(|s: &mut AppState, tx: &mut Tx| s.open_palette(Some(tx)))
         }));
 
     let mut pane = el().w_full().h_full().fill(t.canvas).child(center_box);
