@@ -20,6 +20,7 @@ mod empty_search;
 mod find;
 mod history;
 mod list_entry;
+mod list_focus;
 mod navigation;
 mod shared_drafts;
 

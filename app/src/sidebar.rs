@@ -146,7 +146,7 @@ fn view_menu_trigger(s: &AppState, t: Palette, mobile: bool) -> El {
                 .shrink_by(0.0),
         );
 
-    let mut group = row().gap(2.0).center_y().min_w(0.0).child(btn);
+    let mut group = row().gap(2.0).center_y().min_w(0.0).child(btn.shrink());
     if has_tag {
         let clear_size = if mobile { TOUCH_TARGET } else { 24.0 };
         let mut clear = el()
@@ -200,7 +200,8 @@ fn header_row(s: &AppState, t: Palette, mobile: bool, titlebar_inset: f32) -> El
             header = header.pt(FRAME_INSET);
         }
         return header
-            .child(view_menu_trigger(s, t, true))
+            .gap(4.0)
+            .child(view_menu_trigger(s, t, true).shrink().min_w(0.0))
             .child(chrome_button(
                 "btn-mobile-search-toggle",
                 &icons::SEARCH,

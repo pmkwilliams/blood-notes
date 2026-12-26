@@ -696,7 +696,7 @@ fn completed_row(
         .font(ty::body(mobile))
         .color(t.ink_subtle)
         .strike(0, len, Some(t.strike_color()))
-        .wrap()
+        .wrap_anywhere()
         .w_full();
 
     let size = metrics(mobile).control;

@@ -41,6 +41,10 @@ const CONTENT_KEY: &str = "app-content";
 
 /// Root responsive view function for Blood Notes.
 pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
+    // Buttons and checkboxes take focus from the keyboard only. A tapped control that
+    // then goes away (the last completed item, Restore) would otherwise hand its focus
+    // to the nearest text field, raising the phone's keyboard under the user's thumb.
+    cx.keyboard_focus_only();
     let mobile = cx.window_width() < MOBILE_BREAKPOINT;
     s.window.set(WindowFacts {
         mobile,

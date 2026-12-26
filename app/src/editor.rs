@@ -806,6 +806,7 @@ pub(crate) fn note_title_input(
         .color(t.ink)
         .caret(t.accent_red, t.selection_bg)
         .w_full()
+        .wrap_anywhere()
         .read_only(note.trashed)
         .on_edit(|s: &mut AppState| &mut s.title_edit)
         .on_input_change(move |s: &mut AppState, tx| {
@@ -920,6 +921,7 @@ pub(crate) fn block_input(
     let muted = done || blk.block_type == "quote";
 
     let mut input = text_input(edit, style)
+        .wrap_anywhere()
         .key(block_input_key(&blk.id))
         .label(label)
         .placeholder(placeholder, t.ink_subtle)
