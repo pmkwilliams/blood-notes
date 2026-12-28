@@ -6,6 +6,7 @@ pub mod doc;
 pub mod editor;
 mod find;
 pub mod icons;
+mod macos_chrome;
 mod recovery_view;
 pub mod sidebar;
 pub mod state;
@@ -107,9 +108,9 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
         // Desktop matches `shadcn-geist` `AppShell` (`src/blocks/app-shell.tsx` & `sidebar-chrome.ts`):
         // - Deep `bg-sidebar` outer host (`#FCFCFC` light / `#000000` dark)
         // - Resizable sidebar with 160ms `--geist-ease-out` snap/toggle motion (instant while dragging)
-        // - Framed `rounded-md` (6px) `bg-background` body surface with `8px` outer gutters
-        //   (`1px` left when sidebar is open so the 1px outer material shadow outline isn't clipped)
-        //   and exact 3-layer `--ds-shadow-border-small` material shadow
+        // - Framed `radius::BODY` (18pt continuous, concentric with Apple Notes' 26pt macOS Tahoe
+        //   outer window corner across the 8pt `FRAME_INSET` gutter) `bg-background` body surface
+        //   (`1px` left when sidebar is open so the 1px outer outline isn't clipped)
         // - 10px resize rail centered on the seam with a 1px cursor-centered vertical linear
         //   gradient fading ±192px (25% foreground on hover, crimson ring while dragging)
         let shown_w = s.sidebar_display_width();
@@ -220,7 +221,7 @@ pub fn view(s: &AppState, cx: &mut Cx<AppState>) -> El {
             .child(sidebar_resize_handle(s, t, window_h, shown_w, snap_anim))
             .child(pinned_toggle);
         // Pin & More float at a fixed top-right window coordinate (`top = 15pt, right = 17pt`,
-        // concentric with the 12pt inset card corner when open) so toggling Focus Mode never
+        // sitting cleanly inside the 18pt inset card corner when open) so toggling Focus Mode never
         // shifts them by a single pixel. If a top status banner (`temporary-session-bar` or
         // `save-error-bar`) is showing, step cleanly below it so Retry / Copy Markdown stay clear.
         if let Some(note) = &s.active_note {
@@ -966,9 +967,12 @@ pub fn build_app_spec() -> AppSpec<AppState> {
 
 fn build_app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
-        // Traffic lights at (17, 18) -> center y = 25pt, dead-center with the 32pt header inside
+        // Traffic lights at (19, 18) -> center (26, 25), horizontally concentric with the 26pt
+        // macOS Tahoe outer window corner and dead-center vertically with the 32pt header inside
         // the 9pt top inset (y = 9..41 -> center y = 25pt).
-        .titlebar(Titlebar::new(HEADER_HEIGHT + FRAME_INSET + 1.0).traffic_lights(17.0, 18.0))
+        .titlebar(Titlebar::new(HEADER_HEIGHT + FRAME_INSET + 1.0).traffic_lights(19.0, 18.0))
+        .on_window(macos_chrome::configure_window)
+        .on_window_released(macos_chrome::release_window)
         .on_key_capture(handle_global_key)
         .on_back_gesture(handle_back_gesture)
         .on_open_url(|s: &mut AppState, url: &str, _| s.handle_open_url(url))

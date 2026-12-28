@@ -15,13 +15,15 @@ pub const BUNDLED_FONTS: &[&[u8]] = &[
 /// Primary sans and monospace family names registered by `BUNDLED_FONTS`.
 pub const FONT_FAMILIES: (&str, &str) = ("Geist", "Geist Mono");
 
-/// Geometry radii matching DESIGN.md Section 6 (base 6px, 12px inset body card).
+/// Geometry radii matching DESIGN.md Section 6:
+/// base 6pt controls, and an 18pt inset desktop body card concentric with Apple Notes'
+/// 26pt macOS Tahoe outer window corner across the 8pt `FRAME_INSET` gutter (`26 - 8 = 18`).
 pub mod radius {
     pub const SM: f32 = 4.0;
     pub const MD: f32 = 6.0;
     pub const LG: f32 = 8.0;
     pub const XL: f32 = 12.0;
-    pub const BODY: f32 = 12.0;
+    pub const BODY: f32 = super::WINDOW_CORNER_RADIUS - super::FRAME_INSET;
     pub const PILL: f32 = 999.0;
 }
 
@@ -43,11 +45,14 @@ pub const SIDEBAR_WIDTH: f32 = 276.0;
 pub const SIDEBAR_MIN_WIDTH: f32 = 224.0;
 pub const SIDEBAR_MAX_WIDTH: f32 = 380.0;
 
+/// Outer macOS Tahoe unified-toolbar window corner radius (matching Apple Notes).
+pub const WINDOW_CORNER_RADIUS: f32 = 26.0;
+
 /// Outer window padding around the framed inset body surface on desktop (`py-2 pe-2`, `ps-2`/`ps-px`).
 pub const FRAME_INSET: f32 = 8.0;
 
 /// Desktop sidebar header and main card header height (32pt inside the 9pt top inset -> center y = 25pt,
-/// dead-center with macOS traffic lights at `(17, 18)`).
+/// dead-center with macOS traffic lights at `(19, 18)`).
 pub const HEADER_HEIGHT: f32 = 32.0;
 
 /// Mobile header height for both panes.
@@ -638,5 +643,18 @@ pub mod ty {
     /// URLs and tokens in the sync modal.
     pub const fn mono_field(mobile: bool) -> TextStyle {
         pick(mobile, MONO_FIELD_MOBILE, MONO_SM)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FRAME_INSET, WINDOW_CORNER_RADIUS, radius};
+
+    #[test]
+    fn inset_body_corner_radius_is_concentric_with_macos_tahoe_window() {
+        assert_eq!(WINDOW_CORNER_RADIUS, 26.0);
+        assert_eq!(FRAME_INSET, 8.0);
+        assert_eq!(radius::BODY, 18.0);
+        assert_eq!(radius::BODY + FRAME_INSET, WINDOW_CORNER_RADIUS);
     }
 }

@@ -185,7 +185,7 @@ Tools exposed (identical across local `stdio` and remote HTTP `/mcp`):
 ### Typography, Geometry & Layout
 
 - **Body text** uses Geist Sans at 16pt on 26pt lines on desktop and 18pt on 28pt lines on phones. Code uses Geist Mono. A new note starts with an editable heading. Its “Untitled” hint and caret match the size of the first word.
-- **Spacing** follows a 4pt grid. Controls use 4pt, 6pt or 8pt corners, and the inset desktop page uses 12pt corners.
+- **Spacing** follows a 4pt grid. Controls use 4pt, 6pt or 8pt corners, and the inset desktop page uses 18pt continuous corners concentric with Apple Notes' 26pt macOS Tahoe outer window corner across the 8pt frame inset.
 - **On desktop**, a collapsible 276pt sidebar sits beside a centered writing column up to 680pt wide. The empty page pairs New Note and New List with their shortcuts. Once the library contains notes, it also offers Search (⌘K).
 - **Below 720pt**, the library and editor occupy separate panes with 20pt side margins. A single menu switches views and filters by tag. Sync, theme and creation controls stay at the bottom. Touch targets are at least 44pt.
 - **Note rows** pair the title with the edit time on the first line. The second shows a body preview, a search match or checklist progress. A matching heading leaves the preview visible so notes with the same title remain distinguishable.
