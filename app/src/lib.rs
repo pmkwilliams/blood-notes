@@ -33,8 +33,8 @@ use crate::theme::{
 use crate::todo_list::todo_list_view;
 use crate::ui::{ghost_button, toast_view};
 use rune::{
-    Anim, App, AppSpec, BackGestureEvent, Color, Cursor, Cx, Drag, El, Key, KeyEvent, Phase,
-    TextEdit, Titlebar, Tx, col, el, row, text,
+    Anim, App, AppSpec, BackGestureEvent, Color, Cursor, Cx, Drag, El, FontSmoothing, Key,
+    KeyEvent, Phase, TextEdit, Titlebar, Tx, col, el, row, text,
 };
 
 /// The panes, inside the safe areas and above the soft keyboard.
@@ -965,8 +965,29 @@ pub fn build_app_spec() -> AppSpec<AppState> {
     }
 }
 
+/// Font smoothing mode for the host platform.
+///
+/// On macOS, Rune defaults to `FontSmoothing::On` (CoreText outline dilation), which visibly
+/// thickens and muddies Geist—especially light text on dark surfaces and small UI labels.
+/// `FontSmoothing::Off` matches `-webkit-font-smoothing: antialiased` (`ApplePipeline::UNSMOOTHED`,
+/// linear coverage with sRGB blending), keeping Geist crisp at its intended weights.
+/// On Android, Linux, and Windows, keep `FontSmoothing::WindfoilChromium` for un-dilated GPU
+/// outline rendering and vertical TrueType hinting.
+pub const fn app_font_smoothing() -> FontSmoothing {
+    app_font_smoothing_for(cfg!(target_os = "macos"))
+}
+
+const fn app_font_smoothing_for(is_macos: bool) -> FontSmoothing {
+    if is_macos {
+        FontSmoothing::Off
+    } else {
+        FontSmoothing::WindfoilChromium
+    }
+}
+
 fn build_app(spec: AppSpec<AppState>) -> App<AppState> {
     App::new(spec)
+        .font_smoothing(app_font_smoothing())
         // Traffic lights at (19, 18) -> center (26, 25), horizontally concentric with the 26pt
         // macOS Tahoe outer window corner and dead-center vertically with the 32pt header inside
         // the 9pt top inset (y = 9..41 -> center y = 25pt).
@@ -4497,5 +4518,19 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn font_smoothing_uses_antialiased_on_macos_and_windfoil_chromium_elsewhere() {
+        assert_eq!(app_font_smoothing_for(true), FontSmoothing::Off);
+        assert_eq!(app_font_smoothing_for(false), FontSmoothing::WindfoilChromium);
+
+        let spec = AppSpec {
+            setup: None,
+            poll: None,
+            ..AppSpec::new("Blood Notes", (1280.0, 800.0), AppState::new_demo, view)
+        };
+        let rt = build_app(spec).headless_runtime((1280.0, 800.0), Env::new(true, 2.0));
+        assert_eq!(rt.font_smoothing(), app_font_smoothing());
     }
 }
