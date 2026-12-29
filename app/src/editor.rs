@@ -80,6 +80,7 @@ pub fn editor_view(
     if !note.trashed {
         doc_field = doc_field
             .on_edit(|s: &mut AppState| &mut s.doc_edit)
+            .on_input_paste(|s: &mut AppState, content, tx| s.on_doc_paste(content, tx))
             .on_input_change(|s: &mut AppState, tx| s.on_doc_changed(tx))
             .on_input_selection(|s: &mut AppState, _| s.dismiss_stale_doc_slash())
             .on_input_press(|s: &mut AppState, press, tx| {

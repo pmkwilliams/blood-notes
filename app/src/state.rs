@@ -4830,6 +4830,30 @@ impl AppState {
         self.flush_pending_edits();
     }
 
+    /// Formats pasted Markdown text into rich blocks and inline marks inside the Note editor.
+    /// Leaves genuine rich HTML pastes, code-block pastes, and plain non-Markdown text to Rune.
+    pub fn on_doc_paste(&mut self, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+        if !self.active_is_editable() || self.active_is_list() {
+            return false;
+        }
+        if !content.has_plain() || content.text().is_empty() {
+            return false;
+        }
+        if let Some(html) = content.html()
+            && crate::doc::html_has_kept_formatting(html)
+        {
+            return false;
+        }
+        if !crate::doc::paste_markdown(&mut self.doc_edit, content.text()) {
+            return false;
+        }
+        self.doc_edit.mark_edited();
+        self.slash_menu = None;
+        self.slash_dismissed = None;
+        self.on_doc_changed(tx);
+        true
+    }
+
     /// Handles every keystroke, paste, format toggle, or undo/redo inside the single-document
     /// rich Note editor: live Markdown shortcuts, `/` slash menu, optimistic sidebar title/preview
     /// updates, and debounced atomic persistence to Blood Core.
