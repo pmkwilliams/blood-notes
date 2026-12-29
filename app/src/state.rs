@@ -14,7 +14,7 @@ use crate::sync_worker::{
 };
 use crate::updater::{self, CURRENT_VERSION, UpdateStatus, UpdateWorker};
 use rune::prefs::Prefs;
-use rune::{InputCause, TextEdit, Tx, WakeKey};
+use rune::{ColorScheme, InputCause, TextEdit, Tx, WakeKey};
 use std::cell::Cell;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::Path;
@@ -457,6 +457,8 @@ pub struct AppState {
     pub dark: bool,
     /// Matches the system until a theme is picked by hand.
     pub follow_system_theme: bool,
+    /// The colour scheme the native window was last asked to use.
+    native_scheme: ColorScheme,
     pub window: Cell<WindowFacts>,
     /// Saved choices; `None` in demos and tests, which never touch the disk.
     prefs: Option<Prefs>,
@@ -700,6 +702,7 @@ impl AppState {
             recovery: Default::default(),
             dark,
             follow_system_theme: false,
+            native_scheme: ColorScheme::System,
             window: Cell::default(),
             prefs: None,
             sidebar_open: true,
@@ -825,6 +828,7 @@ impl AppState {
         self.frame_seq = self.frame_seq.wrapping_add(1);
         let seq = self.frame_seq;
         self.remote_checked_flips.retain(|_, (_, at)| *at == seq);
+        self.sync_native_scheme(tx);
         let mut changed = self.poll_toast(now_secs, tx);
         if self.poll_code_copy(now_secs, tx) {
             changed = true;
@@ -2726,6 +2730,25 @@ impl AppState {
             self.return_to_list();
         }
         self.mobile_pane = MobilePane::List;
+    }
+
+    /// The colour scheme for what macOS draws around the app, such as the titlebar that slides
+    /// down in full screen.
+    pub(crate) fn window_scheme(&self) -> ColorScheme {
+        match (self.follow_system_theme, self.dark) {
+            (true, _) => ColorScheme::System,
+            (false, true) => ColorScheme::Dark,
+            (false, false) => ColorScheme::Light,
+        }
+    }
+
+    /// Keeps the native window in the theme picked in the app, on macOS.
+    fn sync_native_scheme(&mut self, tx: &mut Tx) {
+        let scheme = self.window_scheme();
+        if cfg!(target_os = "macos") && scheme != self.native_scheme {
+            self.native_scheme = scheme;
+            tx.set_color_scheme(scheme);
+        }
     }
 
     /// Goes back to following the system's theme.

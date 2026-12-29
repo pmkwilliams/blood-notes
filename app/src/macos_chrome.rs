@@ -10,6 +10,9 @@
 //! is created, and installs a pass-through `hitTest:` hook on `NSTitlebarView` so the empty toolbar
 //! never intercepts clicks or cursor hit-testing intended for Blood Notes' header buttons while
 //! keeping native traffic-light buttons, native window tabs, and full-screen behavior intact.
+//!
+//! In full screen AppKit keeps a window's toolbar on screen as an opaque band over the top of the
+//! content, so the toolbar is taken off before the window enters and put back once it has left.
 
 use rune::WindowHandle;
 
@@ -29,8 +32,8 @@ mod imp {
     use std::collections::{HashMap, HashSet};
     use std::ffi::{CStr, c_char, c_void};
     use std::ptr;
-    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Mutex, OnceLock};
 
     // Objective-C `BOOL` matches `__OBJC_BOOL_IS_BOOL`: `bool` on ARM64, `i8` on x86_64.
     #[cfg(target_arch = "aarch64")]
@@ -91,6 +94,12 @@ mod imp {
             imp: *const c_void,
             types: *const c_char,
         ) -> ObjcBool;
+        fn objc_allocateClassPair(
+            superclass: *mut c_void,
+            name: *const c_char,
+            extra_bytes: usize,
+        ) -> *mut c_void;
+        fn objc_registerClassPair(cls: *mut c_void);
         fn objc_msgSend();
     }
 
@@ -187,6 +196,52 @@ mod imp {
         let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
             unsafe { std::mem::transmute(objc_msgSend as *const ()) };
         unsafe { f(obj, s, a1) };
+    }
+
+    #[inline]
+    unsafe fn msg_void_ptr3(
+        obj: *mut c_void,
+        s: *mut c_void,
+        a1: *mut c_void,
+        a2: *mut c_void,
+        a3: *mut c_void,
+    ) {
+        let f: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1, a2, a3) };
+    }
+
+    #[inline]
+    unsafe fn msg_void_ptr4(
+        obj: *mut c_void,
+        s: *mut c_void,
+        a1: *mut c_void,
+        a2: *mut c_void,
+        a3: *mut c_void,
+        a4: *mut c_void,
+    ) {
+        let f: unsafe extern "C" fn(
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+            *mut c_void,
+        ) = unsafe { std::mem::transmute(objc_msgSend as *const ()) };
+        unsafe { f(obj, s, a1, a2, a3, a4) };
+    }
+
+    unsafe fn ns_string(text: &CStr) -> *mut c_void {
+        let cls = unsafe { objc_getClass(c"NSString".as_ptr()) };
+        if cls.is_null() {
+            return ptr::null_mut();
+        }
+        unsafe { msg_ptr_cstr(cls, sel(c"stringWithUTF8String:"), text.as_ptr()) }
     }
 
     #[inline]
@@ -399,44 +454,174 @@ mod imp {
         });
     }
 
+    /// Gives the window an empty, invisible `NSToolbar` unless it already has a toolbar.
+    unsafe fn attach_toolbar(ns_window: *mut c_void) {
+        unsafe {
+            if !msg_ptr0(ns_window, sel(c"toolbar")).is_null() {
+                return;
+            }
+            let toolbar_cls = objc_getClass(c"NSToolbar".as_ptr());
+            let ident = ns_string(c"dev.bloodnotes.toolbar");
+            if toolbar_cls.is_null() || ident.is_null() {
+                return;
+            }
+            let alloc = msg_ptr0(toolbar_cls, sel(c"alloc"));
+            if alloc.is_null() {
+                return;
+            }
+            let toolbar = msg_ptr1(alloc, sel(c"initWithIdentifier:"), ident);
+            if toolbar.is_null() {
+                return;
+            }
+            msg_void_bool(toolbar, sel(c"setAllowsUserCustomization:"), OBJC_NO);
+            msg_void_bool(toolbar, sel(c"setAutosavesConfiguration:"), OBJC_NO);
+            msg_void_usize(
+                toolbar,
+                sel(c"setDisplayMode:"),
+                NS_TOOLBAR_DISPLAY_MODE_ICON_ONLY,
+            );
+            msg_void_bool(toolbar, sel(c"setVisible:"), OBJC_YES);
+            let baseline_sel = sel(c"setShowsBaselineSeparator:");
+            if responds_to(toolbar, baseline_sel) {
+                msg_void_bool(toolbar, baseline_sel, OBJC_NO);
+            }
+            msg_void_ptr(ns_window, sel(c"setToolbar:"), toolbar);
+            msg_void0(toolbar, sel(c"release"));
+        }
+    }
+
+    /// The registered Blood Notes window a notification is about.
+    unsafe fn notified_window(notification: *mut c_void) -> Option<*mut c_void> {
+        if notification.is_null() {
+            return None;
+        }
+        let win = unsafe { msg_ptr0(notification, sel(c"object")) };
+        is_registered_window(win).then_some(win)
+    }
+
+    /// Takes the toolbar off before the transition starts, so AppKit never builds the band.
+    unsafe extern "C" fn will_enter_full_screen(
+        _this: *mut c_void,
+        _cmd: *mut c_void,
+        notification: *mut c_void,
+    ) {
+        if let Some(win) = unsafe { notified_window(notification) } {
+            unsafe { msg_void_ptr(win, sel(c"setToolbar:"), ptr::null_mut()) };
+        }
+    }
+
+    /// Puts the toolbar back only after the transition ends: any earlier and the band shows, and
+    /// the traffic lights jump, while the window animates back.
+    unsafe extern "C" fn did_exit_full_screen(
+        _this: *mut c_void,
+        _cmd: *mut c_void,
+        notification: *mut c_void,
+    ) {
+        if let Some(win) = unsafe { notified_window(notification) } {
+            unsafe { attach_toolbar(win) };
+        }
+    }
+
+    /// The one object that hears every window's full-screen notifications. It is never released.
+    fn full_screen_observer() -> *mut c_void {
+        static OBSERVER: OnceLock<usize> = OnceLock::new();
+        *OBSERVER.get_or_init(|| unsafe {
+            let ns_object = objc_getClass(c"NSObject".as_ptr());
+            if ns_object.is_null() {
+                return 0;
+            }
+            let cls =
+                objc_allocateClassPair(ns_object, c"BloodNotesFullScreenObserver".as_ptr(), 0);
+            if cls.is_null() {
+                return 0;
+            }
+            type NotificationImp = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void);
+            let methods: [(&'static CStr, NotificationImp); 2] = [
+                (c"willEnterFullScreen:", will_enter_full_screen),
+                (c"didExitFullScreen:", did_exit_full_screen),
+            ];
+            for (name, imp) in methods {
+                class_addMethod(
+                    cls,
+                    sel(name),
+                    imp as *const () as *const c_void,
+                    c"v@:@".as_ptr(),
+                );
+            }
+            objc_registerClassPair(cls);
+            msg_ptr0(cls, sel(c"new")) as usize
+        }) as *mut c_void
+    }
+
+    unsafe fn notification_center() -> *mut c_void {
+        let cls = unsafe { objc_getClass(c"NSNotificationCenter".as_ptr()) };
+        if cls.is_null() {
+            return ptr::null_mut();
+        }
+        unsafe { msg_ptr0(cls, sel(c"defaultCenter")) }
+    }
+
+    unsafe fn stop_observing_full_screen(ns_window: *mut c_void) {
+        let (center, observer) = (unsafe { notification_center() }, full_screen_observer());
+        if center.is_null() || observer.is_null() {
+            return;
+        }
+        unsafe {
+            msg_void_ptr3(
+                center,
+                sel(c"removeObserver:name:object:"),
+                observer,
+                ptr::null_mut(),
+                ns_window,
+            );
+        }
+    }
+
+    /// Follows the window in and out of full screen. Returns false when it can't be followed.
+    unsafe fn observe_full_screen(ns_window: *mut c_void) -> bool {
+        let (center, observer) = (unsafe { notification_center() }, full_screen_observer());
+        if center.is_null() || observer.is_null() {
+            return false;
+        }
+        unsafe {
+            // Configuring a window twice must not observe it twice.
+            stop_observing_full_screen(ns_window);
+            for (handler, name) in [
+                (
+                    c"willEnterFullScreen:",
+                    c"NSWindowWillEnterFullScreenNotification",
+                ),
+                (
+                    c"didExitFullScreen:",
+                    c"NSWindowDidExitFullScreenNotification",
+                ),
+            ] {
+                msg_void_ptr4(
+                    center,
+                    sel(c"addObserver:selector:name:object:"),
+                    observer,
+                    sel(handler),
+                    ns_string(name),
+                    ns_window,
+                );
+            }
+        }
+        true
+    }
+
     /// Attaches an empty unified `NSToolbar` so macOS 26 (Tahoe) renders Blood Notes with
     /// Apple Notes' 26pt continuous outer window corners, while preserving click-through to
-    /// Rune's header controls.
+    /// Rune's header controls. The toolbar is off while the window is in full screen.
     pub fn configure_window(window: &WindowHandle) {
         with_ns_window(window, |ns_window| unsafe {
             register_window(ns_window);
 
-            let existing_toolbar = msg_ptr0(ns_window, sel(c"toolbar"));
-            if existing_toolbar.is_null() {
-                let toolbar_cls = objc_getClass(c"NSToolbar".as_ptr());
-                let ns_string_cls = objc_getClass(c"NSString".as_ptr());
-                if !toolbar_cls.is_null() && !ns_string_cls.is_null() {
-                    let ident = msg_ptr_cstr(
-                        ns_string_cls,
-                        sel(c"stringWithUTF8String:"),
-                        c"dev.bloodnotes.toolbar".as_ptr(),
-                    );
-                    let alloc = msg_ptr0(toolbar_cls, sel(c"alloc"));
-                    if !alloc.is_null() && !ident.is_null() {
-                        let toolbar = msg_ptr1(alloc, sel(c"initWithIdentifier:"), ident);
-                        if !toolbar.is_null() {
-                            msg_void_bool(toolbar, sel(c"setAllowsUserCustomization:"), OBJC_NO);
-                            msg_void_bool(toolbar, sel(c"setAutosavesConfiguration:"), OBJC_NO);
-                            msg_void_usize(
-                                toolbar,
-                                sel(c"setDisplayMode:"),
-                                NS_TOOLBAR_DISPLAY_MODE_ICON_ONLY,
-                            );
-                            msg_void_bool(toolbar, sel(c"setVisible:"), OBJC_YES);
-                            let baseline_sel = sel(c"setShowsBaselineSeparator:");
-                            if responds_to(toolbar, baseline_sel) {
-                                msg_void_bool(toolbar, baseline_sel, OBJC_NO);
-                            }
-                            msg_void_ptr(ns_window, sel(c"setToolbar:"), toolbar);
-                            msg_void0(toolbar, sel(c"release"));
-                        }
-                    }
-                }
+            let followed = observe_full_screen(ns_window);
+            let mask = msg_usize0(ns_window, sel(c"styleMask"));
+            // Without the toolbar the corners are 16pt; with one it can't take off, full screen
+            // would cover the header.
+            if followed && (mask & NS_WINDOW_STYLE_MASK_FULL_SCREEN) == 0 {
+                attach_toolbar(ns_window);
             }
 
             let toolbar_style_sel = sel(c"setToolbarStyle:");
@@ -455,6 +640,9 @@ mod imp {
     /// Removes the window pointer from the pass-through registry before the native `NSWindow` is
     /// destroyed so a later window reusing the address doesn't inherit it.
     pub fn release_window(window: &WindowHandle) {
-        with_ns_window(window, unregister_window);
+        with_ns_window(window, |ns_window| {
+            unsafe { stop_observing_full_screen(ns_window) };
+            unregister_window(ns_window);
+        });
     }
 }

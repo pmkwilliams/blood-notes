@@ -9,7 +9,8 @@ use crate::sync_worker::SyncStatus;
 use crate::theme::{Palette, SIDEBAR_WIDTH};
 use crate::{build_app, build_app_spec, view};
 use rune::{
-    BackGestureEvent, Block, Color, ElementInfo, Env, Key, KeyEvent, Mark, Mods, Runtime, TextEdit,
+    BackGestureEvent, Block, Color, ColorScheme, ElementInfo, Env, Key, KeyEvent, Mark, Mods,
+    Runtime, TextEdit,
 };
 use std::sync::{Arc, Mutex};
 
@@ -2797,8 +2798,13 @@ fn palette_commands_do_what_they_say() {
     assert_eq!(rt.state.filter_mode, FilterMode::Trash);
     run(&mut rt, "Go to All Notes");
     assert_eq!(rt.state.filter_mode, FilterMode::All);
+    let before = rt.state.is_dark();
+    run(&mut rt, "Toggle Light / Dark Theme");
+    let picked = if before { ColorScheme::Light } else { ColorScheme::Dark };
+    assert_eq!(rt.state.window_scheme(), picked);
     run(&mut rt, "Use System Theme");
     assert!(rt.state.follow_system_theme);
+    assert_eq!(rt.state.window_scheme(), ColorScheme::System);
     let open = rt.state.active_note.as_ref().unwrap().id.clone();
     run(&mut rt, "Move to Trash");
     assert!(rt.state.core.get_note(&open).unwrap().trashed);
