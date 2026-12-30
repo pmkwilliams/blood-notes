@@ -857,6 +857,22 @@ pub fn html_has_kept_formatting(html: &str) -> bool {
         || filtered.blocks().iter().any(|&b| b != Block::Paragraph)
 }
 
+/// Extracts plain text from a clipboard payload, stripping HTML formatting if the clipboard
+/// holds only HTML without a plain-text representation. Returns `None` when nothing readable
+/// is present so callers leave any existing selection untouched.
+pub fn clipboard_plain_text(content: &rune::ClipboardContent) -> Option<String> {
+    if !content.text().is_empty() {
+        return Some(content.text().to_owned());
+    }
+    if let Some(html) = content.html() {
+        let parsed = TextEdit::from_html(html);
+        if !parsed.text.is_empty() {
+            return Some(parsed.text.clone());
+        }
+    }
+    None
+}
+
 /// Parses pasted Markdown (`raw`) and splices the resulting blocks and inline marks into
 /// `edit` at the current selection as a single undo step.
 ///

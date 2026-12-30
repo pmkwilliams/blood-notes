@@ -35,6 +35,7 @@ On a phone, the app opens in the library. Tap **+** for a note or the checklist 
 | All Notes, Lists or Trash | ⌘1, ⌘2 or ⌘3 |
 | Toggle a task on the current line | ⌘Return |
 | Bold, italic, inline code or strikethrough in a note | ⌘B, ⌘I, ⌘E or ⇧⌘X |
+| Paste plain text | ⇧⌘V |
 | Sync settings | ⌘, |
 
 Select text before opening Find to start on that occurrence. In a note, type `/` at the start of a line to choose a block type, or type `[]` followed by a space to make a task. In a list, press Return to add an item. Pasting several lines into Quick Add adds them immediately.

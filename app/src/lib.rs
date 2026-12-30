@@ -713,6 +713,19 @@ pub fn handle_global_key(s: &mut AppState, ev: &KeyEvent, tx: &mut Tx) -> bool {
         ('x', true) if tx.focused() == Some("note-doc-input") => {
             s.toggle_doc_mark(rune::Mark::Strike, tx);
         }
+        ('v', true)
+            if (!mods.alt || cfg!(target_os = "macos"))
+                && !(cfg!(target_os = "macos") && mods.ctrl)
+                && tx.text_focused() =>
+        {
+            if tx.focused() == Some("note-doc-input") {
+                if s.active_is_editable() && !s.active_is_list() {
+                    s.request_doc_paste_plain_text(tx);
+                }
+            } else {
+                tx.request_paste();
+            }
+        }
         ('b', false) if !tx.text_focused() => {
             tx.motion_curve(ui::sidebar_motion());
             s.toggle_sidebar();

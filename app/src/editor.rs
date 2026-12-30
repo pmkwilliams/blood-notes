@@ -12,10 +12,12 @@ use crate::ui::{
     popover_surface, press_down, press_up, selection_tick, unbounded,
 };
 use rune::{
-    Align, Anim, Block, CodeBlockStyle, Color, Curve, Cursor, Easing, El, Key, KeyEvent, Mark,
-    RichStyle, ScrollFade, ScrollSpec, Side, TextStyle, Transition, col, el, icon, row, text,
-    text_input,
+    Align, Anim, Block, CodeBlockStyle, Color, Curve, Cursor, Easing, El, FieldMenuContext, Key,
+    KeyEvent, Mark, PopupEntry, PopupItem, PopupMenu, RichStyle, ScrollFade, ScrollSpec, Shortcut,
+    Side, TextStyle, Transition, col, el, icon, row, text, text_input,
 };
+
+const PASTE_PLAIN_TEXT_MENU_ID: &str = "paste-plain-text";
 
 pub fn editor_view(
     s: &AppState,
@@ -88,6 +90,7 @@ pub fn editor_view(
                     && press.glyph_offset().is_some_and(|byte| s.toggle_doc_task(Some(byte), tx))
             })
             .on_input_key(handle_doc_key)
+            .field_menu(build_doc_field_menu, pick_doc_field_menu)
             .on_focus_change(|s: &mut AppState, focused, _| s.on_doc_focus(focused));
     }
 
@@ -116,6 +119,73 @@ pub fn editor_view(
     } else {
         pane
     }
+}
+
+fn build_doc_field_menu(
+    s: &mut AppState,
+    _ctx: &FieldMenuContext,
+    menu: PopupMenu,
+) -> PopupMenu {
+    let enabled = s.active_is_editable()
+        && !s.active_is_list()
+        && menu.find("paste").is_none_or(PopupItem::is_enabled);
+    let mut item = PopupItem::new(PASTE_PLAIN_TEXT_MENU_ID, "Paste Plain Text").enabled(enabled);
+    if let Ok(shortcut) = "mod+shift+v".parse::<Shortcut>() {
+        item = item.key_equivalent(shortcut);
+    }
+    insert_after_paste(menu, item)
+}
+
+fn pick_doc_field_menu(
+    s: &mut AppState,
+    id: &str,
+    _ctx: &FieldMenuContext,
+    tx: &mut rune::Tx,
+) {
+    if id == PASTE_PLAIN_TEXT_MENU_ID {
+        s.request_doc_paste_plain_text(tx);
+    }
+}
+
+fn insert_after_paste(menu: PopupMenu, extra: PopupItem) -> PopupMenu {
+    let mut out = PopupMenu::new();
+    if let Some(selected) = menu.selected_id() {
+        out = out.selected(selected);
+    }
+    if let Some(style) = menu.menu_style() {
+        out = out.style(style.clone());
+    }
+    if let Some(key) = menu.access_key_char() {
+        out = out.access_key(key);
+    }
+    let mut inserted = false;
+    for entry in menu.entries() {
+        match entry {
+            PopupEntry::Item(it) => {
+                let is_paste = it.id() == "paste";
+                out = out.item(it.clone());
+                if is_paste && !inserted {
+                    out = out.item(extra.clone());
+                    inserted = true;
+                }
+            }
+            PopupEntry::Separator => {
+                out = out.separator();
+            }
+            PopupEntry::Submenu {
+                title,
+                menu: sub,
+                enabled,
+            } => {
+                out = out.submenu_enabled(title.clone(), sub.clone(), *enabled);
+            }
+            _ => {}
+        }
+    }
+    if !inserted {
+        out = out.item(extra);
+    }
+    out
 }
 
 fn handle_doc_key(s: &mut AppState, ev: &KeyEvent, tx: &mut rune::Tx) -> bool {

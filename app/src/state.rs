@@ -4854,6 +4854,45 @@ impl AppState {
         true
     }
 
+    /// Reads the clipboard and pastes its plain text verbatim into the rich Note editor without
+    /// HTML or Markdown formatting (`⇧⌘V` / `Ctrl+Shift+V` or right-click → Paste Plain Text).
+    pub fn request_doc_paste_plain_text(&mut self, tx: &mut Tx) {
+        if !self.active_is_editable() || self.active_is_list() {
+            return;
+        }
+        let Some(note_id) = self.active_note.as_ref().map(|n| n.id.clone()) else {
+            return;
+        };
+        tx.read_clipboard(move |s: &mut AppState, content, tx| {
+            if !s.active_is_editable()
+                || s.active_is_list()
+                || s.active_note.as_ref().map(|n| n.id.as_str()) != Some(note_id.as_str())
+                || tx.focused() != Some("note-doc-input")
+            {
+                return;
+            }
+            s.paste_doc_plain_text(content, tx);
+        });
+    }
+
+    /// Pastes plain text from `content` verbatim into the rich Note editor as a single undo step,
+    /// bypassing both HTML rich-paste and Markdown parsing.
+    pub fn paste_doc_plain_text(&mut self, content: &rune::ClipboardContent, tx: &mut Tx) -> bool {
+        if !self.active_is_editable() || self.active_is_list() {
+            return false;
+        }
+        let Some(plain) = crate::doc::clipboard_plain_text(content) else {
+            return false;
+        };
+        self.doc_edit.paste(&plain);
+        self.doc_edit.mark_edited();
+        self.slash_menu = None;
+        self.slash_dismissed = None;
+        tx.instant();
+        self.on_doc_changed(tx);
+        true
+    }
+
     /// Handles every keystroke, paste, format toggle, or undo/redo inside the single-document
     /// rich Note editor: live Markdown shortcuts, `/` slash menu, optimistic sidebar title/preview
     /// updates, and debounced atomic persistence to Blood Core.
