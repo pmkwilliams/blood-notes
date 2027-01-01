@@ -87,7 +87,7 @@ cd app && cargo run -- --demo
 Requires Android SDK (API 35 + Build-Tools 35+), Android NDK (API 28+), and `rune-cli`:
 
 ```sh
-cargo install --locked --git https://github.com/anomalyco/rune --rev 080b6271e3f0d3e15b2d7c0a718265217a6a8084 rune-cli
+cargo install --locked --git https://github.com/anomalyco/rune --rev 08f34d9e8789480cb0285aad6dedb102ddcc7a0d rune-cli
 ./scripts/build-android.sh
 ```
 

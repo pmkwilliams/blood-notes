@@ -17,7 +17,7 @@ blood-notes/
 │   ├── mcp/                   # Local stdio MCP binary (blood-notes-mcp)
 │   └── server/                # Self-hosted Sync + Remote Streamable HTTP /mcp server (blood-notes-server)
 ├── app/                       # Rune cross-platform UI (macOS + Android + Linux headless testing)
-│   ├── Cargo.toml             # Pinned to anomalyco/rune rev 080b6271e3f0d3e15b2d7c0a718265217a6a8084
+│   ├── Cargo.toml             # Pinned to anomalyco/rune rev 08f34d9e8789480cb0285aad6dedb102ddcc7a0d
 │   ├── src/
 │   └── android/
 ├── deploy/                    # Dockerfile + railway.toml for blood-notes-server

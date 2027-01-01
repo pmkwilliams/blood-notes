@@ -1,4 +1,70 @@
 use super::*;
+use rune::{Ime, TouchPhase};
+
+fn touch_for(rt: &mut Rt, x: f32, y: f32, seconds: f64) {
+    let start = rt.clock();
+    rt.touch(1, TouchPhase::Started, x, y, start);
+    // A real tap spans frames. Sending down and up together masks menu capture.
+    rt.frame(seconds);
+    rt.touch(1, TouchPhase::Ended, x, y, start + seconds);
+    settle(rt);
+}
+
+fn mobile_word_selection() -> Rt {
+    let mut rt = runtime(doc_state_with(&[("paragraph", "Drink tea", 0)]), MOBILE);
+    rt.core_mut().host.text_menus = true;
+    focus_doc(&mut rt, "Drink ".len());
+    let [x, y, _, h] = rt.input_caret("note-doc-input").unwrap();
+    touch_for(&mut rt, x + 4.0, y + h / 2.0, 0.6);
+    assert_eq!(rt.state.doc_edit.selected(), "tea");
+    // Android takes the menu, then hides it on edit without a menu pick.
+    assert!(rt.core_mut().take_text_menu().is_some());
+    rt
+}
+
+#[test]
+fn mobile_selection_delete_allows_the_next_tap_to_move_the_caret() {
+    let mut rt = mobile_word_selection();
+    press(&mut rt, Key::Backspace);
+    assert_eq!(rt.state.doc_edit.text, "Drink ");
+    let end = "Drink ".len();
+    assert_eq!(doc_caret(&rt), (end, end));
+
+    let [left, _, _, _] = element(&rt, "note-doc-input").rect;
+    let [_, y, _, h] = rt.input_caret("note-doc-input").unwrap();
+    touch_for(&mut rt, left + 1.0, y + h / 2.0, 0.05);
+    assert_eq!(doc_caret(&rt), (0, 0));
+    rt.ime(Ime::Commit("✓ ".into()));
+    settle(&mut rt);
+    assert_eq!(rt.state.doc_edit.text, "✓ Drink ");
+}
+
+#[test]
+fn mobile_selection_replacement_keeps_done_tappable_and_saves_the_word() {
+    let word = "café";
+    let end = word.len();
+    // A soft keyboard may still be composing the replacement when Done is tapped.
+    for input in [
+        Ime::Commit(word.into()),
+        Ime::Preedit(word.into(), Some((end, end)), vec![]),
+    ] {
+        let mut rt = mobile_word_selection();
+        rt.ime(input);
+        settle(&mut rt);
+
+        let (x, y) = rt.find("btn-mob-hide-kb").unwrap();
+        touch_for(&mut rt, x, y, 0.05);
+        assert!(!rt.state.doc_focused);
+        assert!(rt.popup_menu().is_none());
+        assert!(rt.state.doc_edit.preedit().is_none());
+        assert_eq!(rt.state.doc_edit.text, "Drink café");
+        let id = &rt.state.active_note.as_ref().unwrap().id;
+        assert_eq!(
+            rt.state.core.get_note(id).unwrap().blocks[0].content,
+            "Drink café"
+        );
+    }
+}
 
 #[test]
 fn slash_only_targets_the_original_line_and_unmatched_paths_take_enter() {

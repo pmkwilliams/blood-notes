@@ -17,7 +17,7 @@ concurrency:
 
 env:
   BLOOD_VERSION: "0.0.19"
-  RUNE_REV: "080b6271e3f0d3e15b2d7c0a718265217a6a8084"
+  RUNE_REV: "08f34d9e8789480cb0285aad6dedb102ddcc7a0d"
   CARGO_TERM_COLOR: always
 
 jobs:

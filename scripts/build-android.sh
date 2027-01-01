@@ -20,7 +20,7 @@ fi
 
 if ! command -v rune >/dev/null 2>&1; then
   echo "error: 'rune' CLI not found. Install with:" >&2
-  echo "  cargo install --git https://github.com/anomalyco/rune --rev 080b6271e3f0d3e15b2d7c0a718265217a6a8084 rune-cli" >&2
+  echo "  cargo install --git https://github.com/anomalyco/rune --rev 08f34d9e8789480cb0285aad6dedb102ddcc7a0d rune-cli" >&2
   exit 1
 fi
 
